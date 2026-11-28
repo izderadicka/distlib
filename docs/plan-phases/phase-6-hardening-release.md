@@ -27,8 +27,8 @@ catalogue convergence verified by hash.*
 | Backup and restore of the data dir, documented | **Not started** — 6c, with C65. |
 | Rate limits: blob serving | **Exist**: node-wide download and upload limits (5b-2b, 5b-2c). |
 | Rate limits: challenges | **Exist** as a group setting: `probe_every_secs`. |
-| Rate limits: gossip | **Not started** — open question Q1. |
-| Disk-full handling | **In part**: the storage limit refuses and evicts (5b-3); a disk that fills below the limit is untested — open question Q2. |
+| Rate limits: gossip | **Not started** — 6b-4 (Ivan). |
+| Disk-full handling | **In part**: the storage limit refuses and evicts (5b-3); a disk that fills below the limit is untested — 6c-0, by hand first (Ivan). |
 | Graceful shutdown | **Exists**, its order load-bearing (P4-2). |
 | Docs: README, founding guide, relay and DNS guide | **README current** (#240); the guides are 6c. |
 
@@ -39,19 +39,12 @@ catalogue convergence verified by hash.*
   backup advice, which 6c writes.
 - **C46 starts with a test that reproduces it.** If the fix turns out larger than dropping the
   stale promotion state at the node's own signed demotion, stop and discuss before going on.
+- **Gossip is rate limited in v1 (Ivan):** 6b-4.
+- **A full disk is tried by hand first (Ivan):** 6c-0 records what a node does on `ENOSPC`, and
+  what needs code becomes PRs of its own.
+- **#225 and #185 are closed (Ivan):** 5i fixed what they asked for; what they left is in C-items.
 - **The compose chaos test goes last (Ivan),** after Astra's findings are fixed, so it tests the
   build that is released.
-
----
-
-## Open questions
-
-- **Q1 — gossip rate limits.** Nothing limits what a member sends on the availability topic. v1, or
-  later with C27 and C32 (heartbeat traffic at scale)?
-- **Q2 — a disk that fills below the storage limit.** What a node does on `ENOSPC` — in a fetch, a
-  catalogue write, the log — has never been tried. Try it by hand first, then decide what needs
-  code.
-- **Q3 — #225 and #185** are still open, though 5i fixed what they asked for. Close them?
 
 ---
 
@@ -85,7 +78,15 @@ Each PR ends compiling, tested, and demonstrable by hand. One PR at a time, revi
   promoted and demoted before it became a learner is a plain member after the demotion and after a
   restart.
 
-### 6c — documents and the first release
+- **6b-4 — gossip is rate limited.** Messages from one member on the availability topic beyond a
+  rate are dropped and counted, so a member that floods the topic costs others little.
+  **Acceptance:** a member sending heartbeats far faster than the interval has the excess dropped,
+  and its ordinary beats still arrive.
+
+### 6c — a full disk, documents and the first release
+
+- **6c-0 — a full disk, by hand.** A node's disk filled below its storage limit, during a fetch, an
+  add and a log write; what it does is recorded here, and what needs code is planned from it.
 
 - **6c-1 — founding guide:** found a group, admit members, choose the settings, read status.
 - **6c-2 — relay and DNS guide:** run a self-hosted relay and point a group at it.
