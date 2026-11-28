@@ -48,7 +48,7 @@ catalogue convergence verified by hash.*
   and #242.
 - **The compose chaos test goes last (Ivan),** so it tests the build that is released.
 
-### Where this plan departs from #242 — to confirm with Ivan
+### Where this plan departs from #242 — agreed with Ivan
 
 - **D1 — independent copies are an operator policy, not placement code.** #242 notes that
   placement counts member identities, so members sharing a disk or a site give fewer independent
