@@ -368,4 +368,5 @@ a timeout or an untrusted referral must not discard acknowledged Raft state or i
 
 ## Phase 6 — Hardening & release
 
-*Not started.*
+*Planned, preliminary.* The sequencing plan is
+[`plan-phases/phase-6-hardening-release.md`](plan-phases/phase-6-hardening-release.md).
