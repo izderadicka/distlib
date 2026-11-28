@@ -7,10 +7,11 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: agreed in discussion with Ivan, in progress — 5a done: 5a-1 (#134), 5a-2 (#135),
-5a-3a (#136), 5a-3b (#137); 5b-1a (#138), 5b-1b (#139), 5b-2a (#141), 5b-2b (#142), 5b-2c (#143),
-5b-3a (#144), 5b-3b (#145 to #147), 5b-3c (#148), 5b-4 (#149), 5b-5a (#150), 5b-5b (#151), 5b-6 (#152),
-5b-7 (#153); 5c-0 (#155), 5c-1a (#156), 5c-1b (#157), 5c-1c (#158), 5c-1d (#159), 5c-2a (#161), 5c-2b (#162), 5c-2c (#163), 5c-3a (#164), 5c-3b (#165), 5c-4 (#166), 5c-5a (#167); #160; 5d in progress, before 5c-5b: 5d-1 (#168), CI flakes (#169), 5d-2 (#170), 5d-3 (#171), 5d-4a (#172), 5d-4b (#173), a catalogue error says why (#174), 5d-5 (#175), 5d-6 (#176), 5d-7a (#177), 5d-7b (#178), 5d-8a (#179), 5d-8b (#180); before 5c-5b, the dry run's fixes (P5-49); 5c-5b planned from Ivan's run and #184 (P5-50); 5c-5b1 (P5-51), 5c-5b2 (P5-52), 5c-5b3 (P5-53), 5c-5b4 (P5-54); #183's fixes: 5d-9a (#191, P5-55), 5d-9b (#193, P5-56); 5e planned from #194 and #185 (P5-57); 5e-2 (#196, P5-58), 5e-3 (#197), 5e-4 (#198), 5e-5 (#199, P5-59), 5e-6 (#201), 5e-7a (#202, P5-60), 5e-7b (#203, P5-61), 5e-8 (#204); C58 closed (P5-62); 5e-9 (#206, P5-63); 5f planned from #200 (#207, P5-64); 5f-6 (#209, P5-65); 5f-2 (#213, P5-66); 5f-7 planned (P5-67), 5f-7a (#214), 5f-7b (#215), 5f-7c (#216), 5f-7d (#217); 5f-3 (#218); 5f-4 (#219, P5-68); 5f-5 (#220); 5g planned (P5-69); 5g-1 (#221); 5g-2 (#222, P5-70), ordered epochs (#223, P5-71); 5g-3 (P5-72); the mutation pass: 5h-1 (#226, P5-73), 5h-2 (#227), 5h-3a (#228), 5h-3b (#229), 5h-4 (#230), 5h-5 (#231); 5i planned (P5-74); 5i-1 (P5-75), 5i-2 (#234), 5i-3 (#235), 5i-4 (#236), 5i-5 (#237), 5i-6 (#238); tests found a group only once every node counts every pledge.** Four rounds of review on #133 shaped it;
+**Status: built.** Every sub-phase is merged, in ninety-four PRs (#134–#239), with §9's
+acceptance as one test (5c-4), the end-of-phase mutation pass (5h) and Ivan's by-hand run (5c-5b).
+5i came after both, so its six PRs were checked with hand mutations only. What the phase leaves open
+is under [Carried forward](#carried-forward--take-or-defer-explicitly): fourteen items go to phase 6
+(C41, C45, C46, C48–C52, C57, C60, C62–C65), the rest to no phase or a later version. Four rounds of review on #133 shaped it;
 what they decided is listed below, each with the facts it was decided on, and what is still a guess
 is under [Open questions](#open-questions).
 
@@ -492,6 +493,10 @@ The design is agreed; these numbers are guesses until something is measured:
 
 Twenty-six PRs — fourteen planned, 5a-3, 5b-1 and 5c-3 each split in two, 5b-2 and 5c-2 in three, 5c-1 in four, and 5c-0 and 5b-7 added in review. Each ends compiling,
 tested, and demonstrable by hand with the CLI or a page. One PR at a time, review before the next.
+
+**As built: ninety-four.** Reviews added most of the rest: 5d (#154's remainder and v1's upgrade
+hooks), 5e (#194, #185), 5f (#200), 5g (#208, #210, #211) and 5i (#225, #185's findings 10–13);
+5h is the mutation pass, and the others are the fixes and flakes each section lists.
 
 ### 5a — foundations (4 PRs)
 
@@ -1350,3 +1355,5 @@ on the phase's diff), and [`manual-check.md`](../manual-check.md) grows within i
 - bob deletes a pinned file by hand: probes from two members fail, he is red on the Node page and in
   the suspects view, and `distlib expel bob --with-evidence` proposes with the evidence as its reason
   *(P5-32: the custodian, whoever it is, moves the file aside and back, and the red clears)*.
+
+*Done:* the mutation pass as 5h (`cargo mutants`, P5-73), and the story run by Ivan in 5c-5b.

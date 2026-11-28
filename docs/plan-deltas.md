@@ -238,7 +238,7 @@ as in phase 2, deviations from the design land here, in the PR that causes them.
 
 ## Phase 4 — Availability + community metadata
 
-*In progress.* The sequencing plan is
+*Complete.* The sequencing plan is
 [`plan-phases/phase-4-availability-community.md`](plan-phases/phase-4-availability-community.md);
 as before, deviations from the design land here, in the PR that causes them.
 
@@ -251,7 +251,7 @@ as before, deviations from the design land here, in the PR that causes them.
 
 ## Phase 5 — Custodianship & quotas
 
-*In progress.* The sequencing plan is
+*Complete.* The sequencing plan is
 [`plan-phases/phase-5-custodianship-quotas.md`](plan-phases/phase-5-custodianship-quotas.md); as
 before, deviations from the design land here, in the PR that causes them. P5-1 is §9's
 reworded acceptance, recorded in 5c-4.
