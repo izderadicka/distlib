@@ -22,7 +22,7 @@ See [docs/distlib-plan.md](docs/distlib-plan.md) for the design,
 deliberately diverged from it, and [docs/plan-phases/](docs/plan-phases/) for the
 sequencing plan of the phase currently being built.
 
-> **Status: phases 1–3 complete; phase 4 (availability + community metadata) planned.**
+> **Status: phases 1–5 complete; phase 6 (hardening and release) next.**
 >
 > - **Membership:** a group can be founded, and members admitted, expelled and handed a
 >   join ticket. Every node, voting or not, derives what it will talk to from the
@@ -37,9 +37,13 @@ sequencing plan of the phase currently being built.
   keeps it for the group, online or not; the Node page shows this node's pledge against
   what its adds require, the group's load, and each member's coverage of what this node holds. Release builds and a Dockerfile exist.
 >
-> Next, phase 4: who is online and holds what, ratings, reviews, bookmarks and wishes —
-> see [its plan](docs/plan-phases/phase-4-availability-community.md). Custodianship and
-> quotas are phase 5.
+> - **Custody:** every item has custodians, computed from the membership log, that fetch
+>   and keep it; an item down to its last copy gets an emergency copy. Pledges grow with
+>   what a member adds, probes check that custodians hold what they should, and a member
+>   that fails them shows red and can be expelled with the evidence.
+>
+> Next, phase 6: hardening and release. Phase 5's plan, and what it leaves open, is
+> [here](docs/plan-phases/phase-5-custodianship-quotas.md).
 
 ## AI Usage
 

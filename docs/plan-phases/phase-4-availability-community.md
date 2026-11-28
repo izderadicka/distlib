@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: planned, not started.**
+**Status: built**, and merged before phase 5 began.
 
 Phase 3 is complete and merged: everything phase 2 built is reachable from a page, downloads stream
 their progress live, and the by-hand check has been run as one story from founding a group to losing

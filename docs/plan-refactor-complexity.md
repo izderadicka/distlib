@@ -1,6 +1,6 @@
 # Refactoring for complexity and coverage (CRAP)
 
-A plan, not done yet. **Scheduled after 4c-7, before phase 5**, as a run of small PRs that change no
+**Done** (#119–#132), after 4c-7 and before phase 5, as a run of small PRs that change no
 behaviour.
 
 ---
