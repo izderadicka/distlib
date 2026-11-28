@@ -1,0 +1,184 @@
+# Phase 6 — Hardening & release
+
+Sequencing plan for §9's Phase 6. Written before any code, and revised in place if a PR proves part
+of it wrong — an entry that turned out to be mistaken is more useful corrected than deleted.
+
+---
+
+## Context
+
+**Status: preliminary.** Agreed in outline with Ivan, and rebuilt around Astra's production
+readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
+release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
+its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
+archive; a small pilot with independent, verified backups is reasonable.
+
+Phase 6 ends with §9's acceptance, extended by #242's soak and drills:
+
+*10-node compose cluster survives scripted churn (random restarts + one partition) for 1 h with
+catalogue convergence verified by hash.*
+
+### §9's checklist against what exists
+
+| §9 item | Where it stands |
+|---|---|
+| Multi-node test harness, in-process | **Exists** (`distlib/tests/common`), used since phase 1. |
+| Compose-based chaos | **Not started** — 6h, last. |
+| Cold-start replay and `admin.reindex` | **Exist**; reindex reports done even when items failed to project — 6g. |
+| Backup and restore of the data dir, documented | **Not started** — 6g's runbook, with C65. |
+| Rate limits: blob serving, challenges | **Exist**: node-wide download and upload limits (5b-2b, 5b-2c); `probe_every_secs`. |
+| Rate limits: gossip | **Not started** — 6e (Ivan). |
+| Disk-full handling | **In part**: the storage limit refuses and evicts (5b-3); in-flight bytes and a disk that fills below the limit are not covered — 6e. |
+| Graceful shutdown | **Exists**, its order load-bearing (P4-2). |
+| Docs: README, founding guide, relay and DNS guide | **README current** (#240); the guides are 6g. |
+
+### Decided in discussion
+
+- **#242 is authoritative (Ivan).** Each gate's acceptance is taken as written unless a decision
+  below says otherwise.
+- **Taken from phase 5's carried items:** C41, C60, C51, C62, C63 and C46 (Ivan); #242 takes C1 and
+  C3 into gate 5's measurements. C45, C48, C49, C50, C52, C57 and C64 stay open past v1. C65 is
+  covered by 6g's runbook.
+- **C46 starts with a test that reproduces it.** If the fix turns out larger than dropping the
+  stale promotion state at the node's own signed demotion, stop and discuss before going on.
+- **Gossip is rate limited in v1 (Ivan).**
+- **A full disk is tried by hand first (Ivan),** at the start of 6e, so that what needs code is
+  known before it is written.
+- **#225 and #185 are closed (Ivan):** 5i fixed what they asked for; what they left is in C-items
+  and #242.
+- **The compose chaos test goes last (Ivan),** so it tests the build that is released.
+
+### Where this plan departs from #242 — agreed with Ivan
+
+- **D1 — independent copies are an operator policy, not placement code.** #242 notes that
+  placement counts member identities, so members sharing a disk or a site give fewer independent
+  copies than `replicas`. The log knows identities, not hosts or sites; placement by failure domain
+  is a design change (a member would declare its site, and the score would spread over sites), in
+  the same class as C34. v1 documents *one member per independent host and disk* in 6g's
+  deployment policy, and the drill checks independent copies under that policy.
+- **D2 — the supported size is what v1 measured.** v1 states the member, item and file counts 6f
+  measured, on stated hardware; the design target (thousands of members, millions of items)
+  is measured before it is advertised, not before v1. This is #242's own wording ("before
+  advertising it"), made explicit.
+- **D3 — "a failed migration with rollback" is drilled as what exists.** There is one data-dir format
+  version (5d-6) and no migration yet: the drill is an old or newer format refused at start with a
+  clear message, and a rollback by restoring the backup. A real migration brings its own drill.
+- **D4 — quorum lost for good is out of v1.** #242 lists it as unverified, not as a gate. The
+  runbook says what an operator can and cannot do; a recovery tool is later.
+
+---
+
+## Sub-phases
+
+Each PR ends compiling, tested, and demonstrable by hand. One PR at a time, review before the next.
+The PR counts are estimates.
+
+### 6a — the release stop (1 PR)
+
+- **6a-1 — `a_failure_another_member_recorded_is_rechecked_at_its_chunk`.** It timed out on Linux CI
+  on master (run 46161478067): the founder never recorded the failure at the chunk. Diagnose timing,
+  selection or propagation from the log, capture a deterministic regression, and get green CI on
+  the exact candidate. If the cause is gate 1's evidence clearing, the fix moves into 6b-1.
+
+### 6b — gate 1: verified repair and accurate hand-off evidence (3 PRs)
+
+- **6b-1 — a failure is cleared only by its recorded location (C62).** A probe clears a failure only
+  by passing the recorded blob and chunk. **Acceptance:** #242's two cases — a good chunk elsewhere
+  in the same item, and a repair that restores all bytes but one at the recorded chunk — leave the
+  failure in place and the custodian out of `real_holders`.
+- **6b-2 — a damaged local copy is repaired (C41, repair half).** When a local check fails, the
+  holding is withdrawn, replacement bytes are fetched from a healthy peer and verified, and the
+  holding is restored; the damaged copy is kept until the replacement is durable, as it may be the
+  only one left. **Acceptance:** single-chunk damage with one healthy peer is repaired; with no
+  healthy peer the copy is kept and reported; an interrupted repair resumes after a restart.
+- **6b-3 — kept copies are checked in the background (C41, check half).** Bounded and resumable: a
+  few blobs at a time, oldest-checked first, its position surviving a restart. `node.status` shows
+  the last success, the oldest unchecked copy and the failures outstanding. **Acceptance:** a kept
+  file damaged by hand is found and repaired within one cycle, with no download asked for.
+
+### 6c — gate 2: dependency advisories (2 PRs)
+
+- **6c-1 — update what ships.** rustls (≥ 0.23.46) and hickory-proto (≥ 0.26.2) and every other
+  advisory reachable in the node's normal graph; check transport and storage still interoperate.
+  Each exception documented with its feature or platform reachability and an expiry.
+- **6c-2 — the advisory gate.** `cargo audit` (or `cargo deny`) on every PR and on a schedule, with
+  the exceptions file; `npm audit --omit=dev` for what ships in the browser bundle, and the rest of
+  the UI toolchain triaged for CI exposure. The release attaches its dependency inventory and audit
+  result.
+
+### 6d — gate 3: safe file creation at export (1 PR)
+
+- **6d-1 — exclusive staging, no-overwrite install.** Each export stages to its own uniquely named
+  file in the destination directory and installs it with an atomic no-overwrite rename (`tempfile`'s
+  `persist_noclobber`), hashing what it installs. **Acceptance:** concurrent downloads to one
+  destination, an existing unrelated file, an interrupted export and a file created after preflight
+  all leave unrelated data intact, on Linux, macOS and Windows.
+
+### 6e — gate 4: bounded disk, memory and work (5 PRs)
+
+- **6e-0 — a full disk, by hand.** A disk filled below the storage limit during a fetch, an add and a
+  log write; what the node does is recorded here, and what needs code joins 6e-1.
+- **6e-1 — disk reserved for what is in flight (C51).** Admission accounts for in-flight bytes,
+  staging and filesystem headroom; reservations are released on completion, failure, cancellation
+  and retry. Abandoned upload staging expires while the node runs. A stopped GC stops local-write
+  protection from piling up temporary tags.
+- **6e-2 — budgets before spawning.** Emergency copies take their fetch permit before a task is
+  spawned; interactive downloads bound their export hashes; holdings bases fetched at once share an
+  aggregate byte budget.
+- **6e-3 — gossip is rate limited.** Messages from one member on the availability topic beyond a
+  rate are dropped and counted. **Acceptance:** a member beating far faster than the interval has
+  the excess dropped, and its ordinary beats still arrive.
+- **6e-4 — the bounds measured.** Simultaneous large videos, an almost-full volume, stuck GC, many
+  inventories arriving at once and a backlog of last copies; peak RSS, the disk's high-water mark,
+  foreground latency, and whether consensus and status stayed responsive, recorded here.
+
+### 6f — gate 5: the supported scale, measured (3 PRs)
+
+- **6f-1 — a measurement harness.** Release builds, a scripted group at a chosen size (D2): idle,
+  join, restart, expulsion, partition heal, bulk import and concurrent downloads; CPU, disk IOPS,
+  RSS, bytes transferred, p95 API latency, catch-up time and time back to `replicas` copies.
+- **6f-2 — status without a full count.** Incremental storage counters, so `node.status` no longer
+  walks every kept blob (23 ms at 512 items in #242, linear in items).
+- **6f-3 — idle work bounded.** A missing-entry repair queue beside a slower bounded sweep (C3), and
+  the peer offers (C1) measured; changed only where 6f-1's numbers say. The supported size is
+  written into the README and the founding guide.
+
+### 6g — gate 6: recovery, upgrades and release controls (6 PRs)
+
+- **6g-1 — the alone time survives a restart (C60).** Stored locally and read back at start.
+  **Acceptance:** a node restarted part way through the emergency delay copies at the original time.
+- **6g-2 — two files may share their bytes (C63).** An item's file list may name one blob more than
+  once, each under its own name; a catalogue encoding change, so a golden test changes with it.
+  **Acceptance:** two identical audiobook tracks download as two files.
+- **6g-3 — reindex reports what failed.** `admin.reindex` answers with the items that did not
+  project; status shows a stale projection.
+- **6g-4 — a promotion cancelled before Raft adds the node (C46).** The reproducing test first, then
+  the fix if small (see [Decided](#decided-in-discussion)).
+- **6g-5 — release controls.** The tag workflow publishes only for a SHA with green full CI and an
+  advisory disposition; the image is pushed before the GitHub Release is created, or a failed push
+  is reconciled by a documented re-run. First `v*` tag (C23).
+- **6g-6 — the documents.** Founding guide; relay and DNS guide; deployment policy (D1's one member
+  per host, Windows key and token ACLs, TLS in front of remote admin, the service account's file
+  access, protocol-lagging nodes); and the restore and upgrade runbook — stopped-directory backup,
+  `docs/` and blobs together (C65), locating orphaned media and rebuilding names, old-format start,
+  rollback from backup (D3).
+
+### 6h — §9's acceptance, drills and soak (2 PRs)
+
+- **6h-1 — the compose cluster.** 10 nodes under scripted churn — random restarts and one partition
+  — for an hour, then every catalogue compared by hash and every item's independent copies counted.
+- **6h-2 — the drills, on the release candidate.** 6g's runbook executed on a new host; a lost voter
+  with quorum surviving; catalogue loss with and without peers; a partition with disk pressure;
+  repeated observer restarts; a soak across several GC and repair cycles. Recovery time and data
+  loss stated, results attached to #242 as its sign-off evidence.
+
+---
+
+## Verification
+
+Per PR, as in phase 5: `cargo fmt --all`, `cargo clippy --workspace --all-targets --all-features --
+-D warnings`, `cargo test-all`, hand-written mutations of the PR's key behaviours, and for UI PRs
+`npm run check`, `npx vitest run` and `npm run e2e`.
+
+At the end of the phase: 6h, `manual-check.md` re-run on the release build, and #242's sign-off
+evidence attached to it.
