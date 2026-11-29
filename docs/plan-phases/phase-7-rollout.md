@@ -165,7 +165,10 @@ command beyond starting the node.
   - **each one independent** — its own keypair, its own node, its own life;
   - **working together** — every one keeps copies for the others;
   - **trusted and liked** — welcome guests, not anonymous peers;
-  - **long term** — they come back night after night, as the library is kept year after year. **Acceptance:** the mark is legible at 16 px and in both themes.
+  - **long term** — they come back night after night, as the library is kept year after year;
+  - **building together** — it is not perfect at the start, and does not pretend to be; with what
+    everybody brings, it grows richer, more useful and more delightful over time — the library one
+    item at a time, and the program one contribution at a time. **Acceptance:** the mark is legible at 16 px and in both themes.
 - **7e-1 — the site.** `site/`, published at `izderadicka.github.io/fellary` by a workflow on
   pushes to master that touch it. Pages: the landing page (pitch, screenshot, demo command, the two
   framings), *how it works* (membership log, custody, probes — told for a self-hoster, linking to
