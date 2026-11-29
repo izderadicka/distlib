@@ -23,8 +23,8 @@ use distlib_core::{
     Series, TaskId, Ticket, Wish, WishFields, WishId, WishStatus,
 };
 use distlib_custody::{
-    Coverage, Custody, PinCounts, ProbeError, Probes, Repairs, Room, Storage, StorageError,
-    Suspect, evidence_reason, suspects,
+    CheckStatus, Checks, Coverage, Custody, PinCounts, ProbeError, Probes, Repairs, Room, Storage,
+    StorageError, Suspect, evidence_reason, suspects,
 };
 use distlib_net::{Blobs, NetError, blobs::Probed};
 use distlib_store::{
@@ -104,6 +104,8 @@ pub struct Api {
     pub probes: Probes,
     /// What a download hands a damaged copy to, to be put right.
     pub repairs: Repairs,
+    /// How far the checks of this node's kept copies have got.
+    pub checks: Checks,
     /// Where the items this node keeps stand: queued, fetched, kept.
     pub pins: watch::Receiver<PinCounts>,
     /// `[storage] limit_bytes`, and the cache's eviction to stay within it.
@@ -230,6 +232,7 @@ impl Api {
             "custody": self.custody.status(),
             "pins": *self.pins.borrow(),
             "repairs": self.repairs.counts(),
+            "checks": checks_block(self.checks.status()),
             "storage": storage,
             "sync": sync_block(&self.catalogue.sync_status().borrow()),
         }))
@@ -1758,6 +1761,15 @@ fn sync_block(sync: &SyncState) -> Value {
         })
         .collect();
     json!({ "neighbours": sync.neighbours, "last_sync": last_sync })
+}
+
+/// How far the checks of kept copies have got: when the pass under way began
+/// and when the last whole one ended, each null until there is one.
+fn checks_block(status: CheckStatus) -> Value {
+    json!({
+        "pass_started_at": status.pass_started.map(micros_since_epoch),
+        "last_pass_finished_at": status.last_pass_finished.map(micros_since_epoch),
+    })
 }
 
 /// `time` in microseconds since the epoch, as every time in this API is. A

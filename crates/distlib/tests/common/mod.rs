@@ -123,6 +123,9 @@ pub fn config(core: &[MemberId]) -> Config {
     config.net.bind_addr_v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     config.net.relay_mode = distlib_core::RelayMode::Disabled;
     config.api.enabled = false;
+    // A node that does not read its copies back, so a copy a test damages
+    // stays damaged; the tests of the checks turn them on (6b-3).
+    config.storage.check_bytes_per_sec = 0;
     config.consensus.core = core
         .iter()
         .map(|member| CoreMember {
@@ -210,6 +213,7 @@ pub fn api(runtime: &Runtime, key: &SecretKey) -> Api {
         coverage: runtime.coverage().clone(),
         probes: runtime.probes().clone(),
         repairs: runtime.repairs().clone(),
+        checks: runtime.checks().clone(),
         pins: runtime.pins().counts(),
         storage: runtime.storage().clone(),
         collections: runtime.collections(),

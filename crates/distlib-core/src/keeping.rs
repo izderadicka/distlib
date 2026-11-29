@@ -100,6 +100,11 @@ pub struct Evictions {
 }
 
 impl KeptBlobs {
+    /// Each blob kept, with its size.
+    pub fn blobs(&self) -> impl Iterator<Item = (ContentHash, u64)> + '_ {
+        self.0.iter().map(|(hash, kept)| (*hash, kept.bytes))
+    }
+
     /// Adds the tag that keeps `blob`, of `bytes`, for `reason` and `item`.
     pub fn add(&mut self, reason: KeepReason, item: ItemId, blob: ContentHash, bytes: u64) {
         self.0

@@ -436,6 +436,7 @@ beat_interval_secs = 17
 [storage]
 gc_interval_secs = 19
 limit_bytes = 50000000000
+check_bytes_per_sec = 7000000
 
 [transfer]
 max_fetches = 3
@@ -487,6 +488,7 @@ fn a_config_sample_with_every_key_keeps_loading() {
         storage: StorageConfig {
             gc_interval_secs: 19.try_into().unwrap(),
             limit_bytes: Some(50_000_000_000.try_into().unwrap()),
+            check_bytes_per_sec: 7_000_000,
         },
         transfer: TransferConfig {
             max_fetches: 3.try_into().unwrap(),
