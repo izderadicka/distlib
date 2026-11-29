@@ -368,5 +368,10 @@ a timeout or an untrusted referral must not discard acknowledged Raft state or i
 
 ## Phase 6 — Hardening & release
 
-*Planned, preliminary.* The sequencing plan is
-[`plan-phases/phase-6-hardening-release.md`](plan-phases/phase-6-hardening-release.md).
+*In progress.* The sequencing plan is
+[`plan-phases/phase-6-hardening-release.md`](plan-phases/phase-6-hardening-release.md); deviations
+from it, and from #242's gates, land here in the PR that causes them.
+
+| # | §  | Plan says | We do | Why |
+|---|---|---|---|---|
+| P6-1 | 6b-2's acceptance | "an interrupted repair resumes after a restart", in 6b-2 | **Tested in 6b-3.** Nothing records a damaged copy across a restart: a repair cut short leaves the store's file still damaged, or partly put right, and 6b-3's background check finds it again and repairs it. 6b-2 is split in two: 6b-2a, `Blobs::repair`; 6b-2b, the service that withdraws the holding, retries and reports. | Until 6b-3 nothing looks at a copy after a restart, so the restart case cannot be tested before it; a record of damaged copies would duplicate what the check finds anyway (Ivan, on 6b-2's design). |

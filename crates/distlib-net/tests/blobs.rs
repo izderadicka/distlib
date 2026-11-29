@@ -497,6 +497,111 @@ async fn an_export_of_a_damaged_copy_fails_and_leaves_no_file() {
 /// Both halves matter to `library.download`: the first is how it decides
 /// whether to go to the network at all, and the second is what stands between
 /// a failed fetch and a plausible-looking file of the wrong length.
+/// 64 KiB that are not all the same: over 16 KiB, so a file of its own.
+fn book() -> Vec<u8> {
+    (0..64 * 1024u32).map(|n| (n % 251) as u8).collect()
+}
+
+/// An fs store under `dir` holding `bytes`, with one byte of its file
+/// flipped and a tail of junk after it: the store, the hash and the store's
+/// file.
+async fn damaged_store(
+    dir: &std::path::Path,
+    bytes: &[u8],
+) -> (FsStore, ContentHash, std::path::PathBuf) {
+    let root = dir.join("blobs");
+    let store = FsStore::load(&root).await.unwrap();
+    let hash = store.add_bytes(bytes.to_vec()).await.unwrap().hash;
+    let data = root.join("data").join(format!("{}.data", hash.to_hex()));
+    let mut damaged = bytes.to_vec();
+    damaged[40_000] ^= 1;
+    damaged.extend_from_slice(b"junk");
+    std::fs::write(&data, &damaged).unwrap();
+    (store, ContentHash::from_bytes(*hash.as_bytes()), data)
+}
+
+/// [`damaged_store`], and a [`Blobs`] on it that knows `providers`.
+async fn damaged_copy(
+    dir: &std::path::Path,
+    bytes: &[u8],
+    providers: &[(MemberId, &NodeAddr)],
+) -> (Blobs, ContentHash, std::path::PathBuf) {
+    let (store, hash, data) = damaged_store(dir, bytes).await;
+    let endpoint = endpoint(SecretKey::generate(), Vec::new()).await;
+    let book = AddressBook::install(&endpoint).unwrap();
+    for (provider, addr) in providers {
+        book.learn(*provider, addr);
+    }
+    let blobs = Blobs::new(&store, &endpoint).with_files_in(&dir.join("blobs"));
+    (blobs, hash, data)
+}
+
+/// How many repair staging files are beside `data`.
+fn staged(data: &std::path::Path) -> usize {
+    std::fs::read_dir(data.parent().unwrap())
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".repair")
+        })
+        .count()
+}
+
+/// A damaged copy is put right from the first provider whose copy verifies:
+/// one damaged as well is passed over, and the store's file is the blob
+/// again, exported as it was added.
+#[tokio::test]
+async fn a_damaged_copy_is_repaired_from_a_provider_whose_copy_verifies() {
+    let bytes = book();
+    let bad_dir = tempfile::TempDir::new().unwrap();
+    let (bad_store, _, _) = damaged_store(bad_dir.path(), &bytes).await;
+    let (bad_id, bad_addr, bad_router, _) = serving_judged_by(&bad_store, None, Everyone).await;
+    let good = MemStore::new();
+    good.add_bytes(bytes.clone()).await.unwrap();
+    let (good_id, good_addr, good_router) = serving(&good).await;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let providers = [(bad_id, &bad_addr), (good_id, &good_addr)];
+    let (blobs, hash, data) = damaged_copy(dir.path(), &bytes, &providers).await;
+    let target = dir.path().join("dune.epub");
+    assert!(matches!(
+        blobs.export(hash, &target).await,
+        Err(NetError::DamagedCopy { .. })
+    ));
+
+    blobs.repair(hash, &[bad_id, good_id]).await.unwrap();
+
+    assert_eq!(std::fs::read(&data).unwrap(), bytes);
+    assert_eq!(staged(&data), 0, "nothing left staged");
+    blobs.export(hash, &target).await.unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), bytes);
+    bad_router.shutdown().await.unwrap();
+    good_router.shutdown().await.unwrap();
+}
+
+/// No provider serves a copy that verifies: the repair fails, and the damaged
+/// copy is left as it was, as it may be the only one there is.
+#[tokio::test]
+async fn a_repair_nobody_can_serve_fails_and_keeps_the_damaged_copy() {
+    let bytes = book();
+    let elsewhere = MemStore::new();
+    let (other_id, other_addr, other_router) = serving(&elsewhere).await;
+    let dir = tempfile::TempDir::new().unwrap();
+    let (blobs, hash, data) = damaged_copy(dir.path(), &bytes, &[(other_id, &other_addr)]).await;
+    let damaged = std::fs::read(&data).unwrap();
+
+    let failed = blobs.repair(hash, &[other_id]).await.unwrap_err();
+
+    assert!(matches!(failed, NetError::Repair { hash: failing, .. } if failing == hash));
+    assert_eq!(std::fs::read(&data).unwrap(), damaged, "the copy is kept");
+    assert_eq!(staged(&data), 0, "nothing left staged");
+    other_router.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn a_blob_that_is_not_here_is_neither_held_nor_exportable() {
     let store = MemStore::new();

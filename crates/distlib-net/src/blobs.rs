@@ -43,7 +43,7 @@ use std::{
     time::Duration,
 };
 
-use bao_tree::ChunkNum;
+use bao_tree::{ChunkNum, io::BaoContentItem};
 use distlib_core::{ContentHash, ItemId, KeepReason, KeptBlobs, MemberId};
 use futures_lite::StreamExt as _;
 use iroh::Endpoint;
@@ -54,13 +54,14 @@ use iroh_blobs::{
         blobs::BlobStatus,
         downloader::{DownloadProgressItem, Downloader},
     },
-    get::request::get_chunk_probe,
+    get::request::{GetBlobItem, get_blob, get_chunk_probe},
     provider::events::{
         AbortReason, ConnectMode, EventMask, EventResult, EventSender, ProviderMessage,
         RequestMode, ThrottleMode,
     },
+    store::fs::options::PathOptions,
 };
-use tokio::sync::mpsc;
+use tokio::{io::AsyncWriteExt as _, sync::mpsc};
 
 use crate::{
     error::{NetError, Result},
@@ -81,6 +82,9 @@ pub struct Blobs {
     /// Every fetch through any clone of this paces here, so the limit is
     /// this node's, not each fetch's.
     download_pacer: Arc<BytePacer>,
+    /// Where an fs store keeps its files, for [`Self::repair`]; `None` for a
+    /// store in memory.
+    files: Option<PathBuf>,
 }
 
 impl Blobs {
@@ -91,7 +95,15 @@ impl Blobs {
             endpoint: endpoint.clone(),
             downloader: store.downloader(endpoint),
             download_pacer: Arc::new(BytePacer::new(None)),
+            files: None,
         }
+    }
+
+    /// The store is an fs store rooted at `root`, so a damaged copy in it can
+    /// be repaired.
+    pub fn with_files_in(mut self, root: &Path) -> Self {
+        self.files = Some(root.to_owned());
+        self
     }
 
     /// What every fetch paces through, all of them together: its rate is
@@ -426,6 +438,127 @@ impl Blobs {
         }
         std::fs::rename(partial, target).map_err(|error| failed(Box::new(error)))
     }
+}
+
+impl Blobs {
+    /// Puts right this store's damaged copy of `hash` (6b-2, C41): fetched
+    /// from the first of `providers` that serves it whole and verified, then
+    /// written over the store's file.
+    ///
+    /// **The damaged copy stays until then**, as it may be the only one left:
+    /// iroh-blobs offers no way to replace a blob it holds in full, only to
+    /// collect one nothing keeps, so the verified bytes go to a file beside
+    /// the store's and are then copied over it in place. In place, not
+    /// renamed over it: the store may hold the file open, and a handle on a
+    /// renamed file would go on reading the old bytes. The store's own
+    /// records do not change, as the bytes are the ones they describe.
+    ///
+    /// Fails if no provider served a copy that verifies, or if the store
+    /// keeps no file for it (a blob small enough to be kept inline).
+    pub async fn repair(&self, hash: ContentHash, providers: &[MemberId]) -> Result<()> {
+        let failed = |source| NetError::Repair { hash, source };
+        let root = self
+            .files
+            .as_ref()
+            .ok_or_else(|| failed("this store keeps no files".into()))?;
+        let paths = PathOptions::new(root);
+        let data = paths.data_path(&to_blobs(hash));
+        // Beside the store's file, so the copy over it stays on one disk; one
+        // of its own, so two repairs at once do not share it. Removed when
+        // dropped.
+        let staged = tempfile::Builder::new()
+            .suffix(".repair")
+            .tempfile_in(&paths.data_path)
+            .map_err(|error| failed(Box::new(error)))?;
+        self.fetch_verified(hash, providers, staged.path())
+            .await
+            .map_err(failed)?;
+        copy_over(staged.path(), &data).await.map_err(failed)
+    }
+
+    /// Fetches `hash` into `staged` from the first of `providers` whose copy
+    /// arrives whole and verified.
+    async fn fetch_verified(
+        &self,
+        hash: ContentHash,
+        providers: &[MemberId],
+        staged: &Path,
+    ) -> std::result::Result<(), BoxError> {
+        let mut last: BoxError = "no provider was offered".into();
+        for provider in providers {
+            match self.fetch_from(hash, *provider, staged).await {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    tracing::debug!(provider = %provider.fmt_short(), %hash, %error, "no verified copy to repair from");
+                    last = error;
+                }
+            }
+        }
+        Err(last)
+    }
+
+    /// Fetches `hash` from `provider` into `staged`.
+    async fn fetch_from(
+        &self,
+        hash: ContentHash,
+        provider: MemberId,
+        staged: &Path,
+    ) -> std::result::Result<(), BoxError> {
+        let connection = self
+            .endpoint
+            .connect(provider.endpoint_id(), iroh_blobs::ALPN)
+            .await?;
+        let written = self.write_blob(&connection, hash, staged).await;
+        connection.close(0u32.into(), b"repaired");
+        written
+    }
+
+    /// Writes `hash`, as `connection`'s provider serves it, to `staged`,
+    /// paced as every fetch is. Each piece is verified against the hash as it
+    /// arrives, and the length with it, so a stream that ends done is the
+    /// blob.
+    async fn write_blob(
+        &self,
+        connection: &iroh::endpoint::Connection,
+        hash: ContentHash,
+        staged: &Path,
+    ) -> std::result::Result<(), BoxError> {
+        let mut file = tokio::fs::File::create(staged).await?;
+        let mut items = get_blob(connection.clone(), to_blobs(hash));
+        while let Some(item) = items.next().await {
+            match item {
+                // In order, for a whole blob: each one follows the last.
+                GetBlobItem::Item(BaoContentItem::Leaf(leaf)) => {
+                    self.download_pacer.pace(leaf.data.len() as u64).await;
+                    file.write_all(&leaf.data).await?;
+                }
+                GetBlobItem::Item(BaoContentItem::Parent(_)) => {}
+                GetBlobItem::Done(_) => {
+                    file.sync_all().await?;
+                    return Ok(());
+                }
+                GetBlobItem::Error(error) => return Err(error.into()),
+            }
+        }
+        Err("the provider's stream ended before the blob did".into())
+    }
+}
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Copies `staged` over the store's file `data`, in place, cut to its
+/// length, and syncs it.
+async fn copy_over(staged: &Path, data: &Path) -> std::result::Result<(), BoxError> {
+    let (staged, data) = (staged.to_owned(), data.to_owned());
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let mut from = std::fs::File::open(&staged)?;
+        let mut into = std::fs::OpenOptions::new().write(true).open(&data)?;
+        let length = std::io::copy(&mut from, &mut into)?;
+        into.set_len(length)?;
+        into.sync_all()
+    })
+    .await??;
+    Ok(())
 }
 
 /// The BLAKE3 hash of the file at `path`, off the runtime.
