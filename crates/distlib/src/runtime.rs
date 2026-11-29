@@ -121,7 +121,7 @@ impl Runtime {
         // land it in the very store `Catalogue::protocols`' `BlobsProtocol`
         // answers from, or a node would download a file and still not be a
         // provider of it.
-        let media = Blobs::new(&blobs, &transport.endpoint);
+        let media = Blobs::new(&blobs, &transport.endpoint).with_files_in(&data_dir.blobs_dir());
         let (upload_pacer, transfer_limits) =
             limit_transfers(&config.transfer, &media, node.subscribe());
         // The read model before the catalogue it derives from: serving asks it.

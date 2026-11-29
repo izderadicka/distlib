@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1.** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -102,6 +102,18 @@ The PR counts are estimates.
   holding is restored; the damaged copy is kept until the replacement is durable, as it may be the
   only one left. **Acceptance:** single-chunk damage with one healthy peer is repaired; with no
   healthy peer the copy is kept and reported; an interrupted repair resumes after a restart.
+  *Split in two, and the restart case moved to 6b-3 (P6-1):*
+  - **6b-2a — `Blobs::repair`.** *Done.* iroh-blobs cannot replace a blob it holds in full, only
+    collect one nothing keeps, so (Ivan's choice, of that or releasing the copy and waiting for a
+    collection): the blob is fetched from the first provider whose copy verifies, chunk by chunk as
+    it arrives, into a file beside the store's, then copied over the store's file in place — in
+    place, since the store may hold it open. The damaged copy stays until then.
+    `a_damaged_copy_is_repaired_from_a_provider_whose_copy_verifies` (a damaged provider passed
+    over), `a_repair_nobody_can_serve_fails_and_keeps_the_damaged_copy`.
+  - **6b-2b — the repair service.** A download whose export finds the copy damaged hands it over:
+    the item is withdrawn from this node's holdings, repaired from its other holders, retried on
+    5i-4's backoff while none serves it, counted in `node.status`, and announced again once put
+    right.
 - **6b-3 — kept copies are checked in the background (C41, check half).** Bounded and resumable: a
   few blobs at a time, oldest-checked first, its position surviving a restart. `node.status` shows
   the last success, the oldest unchecked copy and the failures outstanding. **Acceptance:** a kept

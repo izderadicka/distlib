@@ -155,6 +155,15 @@ pub enum NetError {
     /// damaged, and nothing was left at the target.
     #[error("this node's stored copy of {hash} is damaged: its bytes do not match their hash")]
     DamagedCopy { hash: ContentHash },
+
+    /// A damaged copy could not be put right: no provider served a copy that
+    /// verifies, or it could not be written over the store's.
+    #[error("could not repair this node's copy of {hash}")]
+    Repair {
+        hash: ContentHash,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
 }
 
 // `BindError` is large enough that returning it unboxed would bloat every
