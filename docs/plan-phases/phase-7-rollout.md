@@ -8,7 +8,7 @@ be mistaken is more useful corrected than deleted.
 
 ## Context
 
-**Status: preliminary; proposed, not yet agreed with Ivan.** Phase 6 makes v1 safe to rely on;
+**Status: preliminary; agreed in outline with Ivan, starts after phase 6.** Phase 6 makes v1 safe to rely on;
 nothing makes anybody run it. This phase is the work between a release that is ready and a handful
 of groups using it, and the feedback loop with them.
 
@@ -70,17 +70,18 @@ What exists today, read against those two moments:
   the reviewed PR history are an asset with this audience, presented as engineering rather than as a
   disclaimer before the first sentence.
 
-### Open questions — for Ivan
+### Decided in discussion
 
-- **Q1 — rename before or after v1?** Proposed: **7a before phase 6's first tag (6g-5)**, so v1,
-  its image and its documents are Fellary from the start. It touches nearly every file, so it
-  lands between two phase-6 PRs, not beside one.
-- **Q2 — how far does inviting go in the UI?** Proposed in 7b; the ticket stays directions, not a
-  credential (§4.3), so an invite is still two messages.
-- **Q3 — site generator.** Proposed: hand-written static HTML and CSS in `site/`, no build step.
-  Alternatives: Zola (one Rust binary, Markdown pages, worth it once there are more than a few
-  pages) or the existing Svelte toolchain (no new tool, but a JavaScript build for a mostly text
-  site).
+- **Q1 — the rename comes after phase 6 (Ivan).** Phase 6 finishes and tags as distlib; 7a is the
+  first work of this phase, so the release that is announced (7g) is Fellary's, under its new
+  image name. Phase 6's tag is the hardened build, not the public launch.
+- **Q2 — founding and inviting are done in the browser (Ivan).** Founding a group has to be easy
+  and painless: nobody edits TOML or exchanges ids on a command line to found a group or join one.
+  The ticket stays directions, not a credential (§4.3), so an invite is still two messages — the UI
+  makes both a copy and a paste.
+- **Q3 — the site is hand-written HTML, CSS and JavaScript, and it is fancy (Ivan).** No generator
+  and no framework, but not plain either: it has to look cool, with animation that explains — see
+  7e.
 
 ---
 
@@ -106,18 +107,26 @@ The PR counts are estimates.
 Ivan renames the repository in GitHub settings between the two, so 7a-2's links point at the new
 name.
 
-### 7b — founding alone, inviting from the UI (2–3 PRs)
+### 7b — founding and inviting in the browser (3 PRs)
+
+The goal is the whole path, from a fresh node to a friend joined, without a file edited or a
+command beyond starting the node.
 
 - **7b-1 — `fellary found`.** Founds a group whose core is this node alone, writing its own core
   entry instead of asking for TOML; `run --found-group` with a hand-written core stays for groups
-  that start with several voters. Promotion to core later is what exists today.
-  **Acceptance:** `init`, `found`, `ticket` on a fresh data dir, no file edited.
-- **7b-2 — invite in the UI.** The UI has no members page and no first-run page yet; the Node page
-  gets *Invite*: paste the friend's id (or the line `whoami` prints), name them, admit, and the page
-  shows the ticket to send back. A node in no group opens on a new first-run page instead of the
-  library: paste a ticket, see "waiting to be admitted", then "joined". May split in two, one PR
-  per side.
-  **Acceptance:** the e2e test admits and joins a second node through the browser alone.
+  that start with several voters. Promotion to core later is what exists today. This is the call
+  7b-2's page makes. **Acceptance:** `init`, `found`, `ticket` on a fresh data dir, no file edited.
+- **7b-2 — the first-run page.** The UI has no first-run page yet. A node in no group opens on one
+  instead of the library, with two choices: *Found a group* (pick the group settings that
+  matter — replicas, minimum pledge — with the defaults explained, then this node's own pledge) or
+  *Join a group* (show this node's id to send to a member, paste the ticket they send back, see
+  "waiting to be admitted", then "joined"). **Acceptance:** an e2e test founds a group from a fresh
+  node through the browser alone.
+- **7b-3 — invite from the UI.** The UI has no members page yet; one is added, listing members, and
+  with *Invite*: paste the friend's id (or the line `whoami` prints), name them, admit, and copy the
+  ticket to send back. **Acceptance:** an e2e test founds, invites and joins a second node through
+  the browser alone.
+
 ### 7c — try it alone (1 PR)
 
 - **7c-1 — the demo.** `demo/compose.yaml` starts three nodes on one machine, founds the group,
@@ -139,12 +148,19 @@ name.
 
 ### 7e — the website on GitHub Pages (2 PRs)
 
-- **7e-1 — the site.** `site/` (Q3), published at `izderadicka.github.io/fellary` by a workflow on
+- **7e-1 — the site.** `site/`, published at `izderadicka.github.io/fellary` by a workflow on
   pushes to master that touch it. Pages: the landing page (pitch, screenshot, demo command, the two
   framings), *how it works* (membership log, custody, probes — told for a self-hoster, linking to
   the design), *get started* (the demo, a real group, Docker, binaries), the founding guide and
   runbook from 6g-6, an FAQ (what it is not, legal use, the AI origin, why no central server) and
-  a link to Discussions. Light and dark, readable on a phone, no tracking, no external fonts.
+  a link to Discussions.
+  **Fancy, by hand (Q3).** Hand-written HTML, CSS and a little vanilla JavaScript, no build step and
+  no framework. Animation that explains rather than decorates: a hero where nodes join a ring and
+  an item's copies spread to its custodians; a node dropping out and the next custodian picking its
+  copy up; a probe going out and coming back red; sections that reveal on scroll. Inline SVG with
+  CSS animations, a few lines of JavaScript where scroll or timing needs it. Under
+  `prefers-reduced-motion` everything is still and still makes sense. Light and dark, readable on a
+  phone, fast on a slow connection, no tracking, fonts served from the site itself.
 - **7e-2 — screenshots that stay true.** A Playwright script, beside the UI's e2e tests, drives the
   demo cluster and writes the site's screenshots and a short GIF, so a UI change is a re-run rather
   than a stale picture.
