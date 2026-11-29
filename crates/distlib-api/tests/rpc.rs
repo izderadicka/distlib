@@ -27,8 +27,8 @@ use distlib_core::{
     WishStatus,
 };
 use distlib_custody::{
-    Coverage, CoverageSources, Custody, CustodySources, PinCounts, ProbeSources, Probes, Storage,
-    StorageSources,
+    Coverage, CoverageSources, Custody, CustodySources, PinCounts, ProbeSources, Probes,
+    RepairSources, Repairs, Storage, StorageSources,
 };
 use distlib_net::{AllowlistHooks, Transport, allowlist, endpoint::configure};
 use distlib_store::{
@@ -117,16 +117,16 @@ fn availability(
     )
 }
 
-/// The coverage `Api` reports, from `custody`, and the probes `group.check`
-/// makes.
-fn coverage_and_probes(
+/// The coverage `Api` reports, from `custody`, the probes `group.check`
+/// makes, and the repairs a download hands a damaged copy to.
+fn coverage_probes_and_repairs(
     custody: &Custody,
     node: &MembershipNode,
     store: &Store,
     blobs: &distlib_net::Blobs,
     availability: &Availability,
     catalogue: &Catalogue,
-) -> (Coverage, Probes) {
+) -> (Coverage, Probes, Repairs) {
     let coverage = Coverage::start(
         CoverageSources {
             custody: custody.clone(),
@@ -148,7 +148,15 @@ fn coverage_and_probes(
         holdings: catalogue.holdings().clone(),
         catalogue: catalogue.clone(),
     });
-    (coverage, probes)
+    let repairs = Repairs::start(RepairSources {
+        me: node.id(),
+        membership: node.subscribe(),
+        store: store.clone(),
+        blobs: blobs.clone(),
+        availability: availability.clone(),
+        holdings: catalogue.holdings().clone(),
+    });
+    (coverage, probes, repairs)
 }
 
 /// The custody `Api` reports. No projection runs here, so nothing replays.
@@ -307,8 +315,8 @@ impl Harness {
         let tasks = Tasks::new(distlib_api::events::bus());
         let availability = availability(&transport, &secret, &node, &catalogue, &tasks);
         let custody = custody(&node, &store, &tasks);
-        let (coverage, probes) =
-            coverage_and_probes(&custody, &node, &store, &blobs, &availability, &catalogue);
+        let (coverage, probes, repairs) =
+            coverage_probes_and_repairs(&custody, &node, &store, &blobs, &availability, &catalogue);
         let storage = unlimited_storage(&node, &blobs, &store, &catalogue, &availability);
         let server = serve(
             SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
@@ -328,6 +336,7 @@ impl Harness {
                 custody,
                 coverage,
                 probes,
+                repairs,
                 pins: tokio::sync::watch::channel(PinCounts::default()).1,
                 storage,
                 collections: tokio::sync::watch::channel(None).1,
@@ -495,7 +504,7 @@ impl Harness {
         let blobs = blobs.expect("node 0 built one above");
         let availability = heartbeat.expect("node 0 built one above");
         let custody = custody(&nodes[0], &store, &tasks);
-        let (coverage, probes) = coverage_and_probes(
+        let (coverage, probes, repairs) = coverage_probes_and_repairs(
             &custody,
             &nodes[0],
             &store,
@@ -522,6 +531,7 @@ impl Harness {
                 custody,
                 coverage,
                 probes,
+                repairs,
                 pins: tokio::sync::watch::channel(PinCounts::default()).1,
                 storage,
                 collections: tokio::sync::watch::channel(None).1,

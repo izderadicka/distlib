@@ -16,8 +16,8 @@
 //! replay at every start fills it again.
 
 use std::{
-    collections::HashSet,
-    sync::{Arc, Mutex, PoisonError},
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use distlib_core::{Item, ItemId, KeepReason};
@@ -38,16 +38,26 @@ pub use ask_order::ask_order;
 pub use heartbeat::{Availability, Sources, topic_for};
 pub use holders::SoleHolder;
 
-/// The items every one of whose files is complete in this node's store.
+/// The items every one of whose files is complete in this node's store, and
+/// whether each is announced.
 ///
 /// Cheap to clone; every clone is the same set.
 #[derive(Debug, Clone)]
 pub struct Holdings {
     blobs: BlobStore,
-    held: Arc<Mutex<HashSet<ItemId>>>,
+    held: Arc<Mutex<HashMap<ItemId, Copy>>>,
     /// When the set last changed — what the heartbeat waits on to say so,
     /// and how long it has been quiet (D5).
     changed: Arc<watch::Sender<Instant>>,
+}
+
+/// Whether a held item's copy is announced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Copy {
+    Announced,
+    /// Damaged and being repaired (6b-2): still held and kept here, but not
+    /// announced, so no other member counts it.
+    Withheld,
 }
 
 impl Holdings {
@@ -96,11 +106,13 @@ impl Holdings {
         }
 
         // One insert or remove: a panic elsewhere cannot leave this half done.
-        let mut set = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut set = self.lock();
         let changed = if held {
-            set.insert(item.id)
+            let new = !set.contains_key(&item.id);
+            set.entry(item.id).or_insert(Copy::Announced);
+            new
         } else {
-            set.remove(&item.id)
+            set.remove(&item.id).is_some()
         };
         drop(set);
         if changed {
@@ -131,30 +143,59 @@ impl Holdings {
     /// Records that `item` is no longer held: its blobs are let go of, and
     /// go at the next collection.
     pub fn forget(&self, item: ItemId) {
-        let removed = self
-            .held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&item);
+        let removed = self.lock().remove(&item).is_some();
         if removed {
+            self.changed.send_replace(Instant::now());
+        }
+    }
+
+    /// Stops announcing each of `items` held here, as its copy is damaged
+    /// (6b-2); it is still held, and kept.
+    pub fn withhold(&self, items: &[ItemId]) {
+        self.set_copies(items, Copy::Withheld);
+    }
+
+    /// Announces each of `items` held here again, its copy put right.
+    pub fn announce_again(&self, items: &[ItemId]) {
+        self.set_copies(items, Copy::Announced);
+    }
+
+    /// Sets each of `items` held here to `copy`, telling a change once.
+    fn set_copies(&self, items: &[ItemId], copy: Copy) {
+        let mut set = self.lock();
+        let changed = items.iter().fold(false, |changed, item| {
+            let replaced = set
+                .get_mut(item)
+                .is_some_and(|held| std::mem::replace(held, copy) != copy);
+            changed | replaced
+        });
+        drop(set);
+        if changed {
             self.changed.send_replace(Instant::now());
         }
     }
 
     /// Whether this node holds `item`, as last worked out.
     pub fn holds(&self, item: ItemId) -> bool {
-        self.held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(&item)
+        self.lock().contains_key(&item)
     }
 
     /// Every item held, as last worked out.
     pub fn held(&self) -> HashSet<ItemId> {
-        self.held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.lock().keys().copied().collect()
+    }
+
+    /// Every item held whose copy is announced: what the heartbeat says.
+    pub fn announced(&self) -> HashSet<ItemId> {
+        self.lock()
+            .iter()
+            .filter(|(_, copy)| **copy == Copy::Announced)
+            .map(|(item, _)| *item)
+            .collect()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<ItemId, Copy>> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// When the set last changed; wakes whoever waits on it at each change,
@@ -208,6 +249,42 @@ mod tests {
         changes.borrow_and_update();
         holdings.forget(item.id);
         assert!(!changes.has_changed().unwrap(), "forgotten again: none");
+    }
+
+    /// A damaged copy is withheld from what is announced, and held still;
+    /// put right, it is announced again. Each is one change, and an item not
+    /// held is neither.
+    #[tokio::test]
+    async fn a_withheld_copy_is_held_but_not_announced_until_announced_again() {
+        let store = MemStore::new();
+        let holdings = Holdings::new((*store).clone());
+        let content = store.add_bytes(b"dune".to_vec()).await.unwrap().hash;
+        let hash = ContentHash::from_bytes(*content.as_bytes());
+        let mut item = Item::new(ItemId::from_content_hashes(&[*hash.as_bytes()]));
+        item.files.insert(hash, file_record("dune.epub"));
+        let tag = KeepReason::Cache.tag(item.id, hash);
+        store.tags().set(tag, content).await.unwrap();
+        assert!(holdings.recheck(&item).await.unwrap());
+        let mut changes = holdings.changes();
+        let stranger = ItemId::from_bytes([9; 32]);
+
+        holdings.withhold(&[item.id, stranger]);
+        assert!(changes.has_changed().unwrap(), "withheld: a change");
+        changes.borrow_and_update();
+        assert!(holdings.holds(item.id));
+        assert!(holdings.announced().is_empty());
+        holdings.withhold(&[item.id]);
+        assert!(!changes.has_changed().unwrap(), "withheld again: none");
+        assert!(holdings.recheck(&item).await.unwrap());
+        assert!(
+            holdings.announced().is_empty(),
+            "a recheck keeps it withheld"
+        );
+
+        holdings.announce_again(&[item.id]);
+        assert!(changes.has_changed().unwrap(), "announced again: a change");
+        assert_eq!(holdings.announced(), HashSet::from([item.id]));
+        assert!(!holdings.holds(stranger), "an item not held stays so");
     }
 
     fn file_record(filename: &str) -> FileRecord {

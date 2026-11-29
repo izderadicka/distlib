@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a.** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -114,6 +114,15 @@ The PR counts are estimates.
     the item is withdrawn from this node's holdings, repaired from its other holders, retried on
     5i-4's backoff while none serves it, counted in `node.status`, and announced again once put
     right.
+    *Done:* `Repairs` in distlib-custody. A download whose export says `DamagedCopy` hands the blob
+    over; the items it is a file of are withheld from the heartbeat (P6-2) and repaired from their
+    holders first, in ask order, one at a time. A provider that does not connect within 10 s, or
+    stalls for 30 s, is passed over. While none serves a copy that verifies, the copy is kept and
+    tried again on 5i-4's backoff; once the blob is no longer kept here it is dropped. Once put
+    right its items are announced again. `node.status` has `repairs` (`damaged`, `repaired`), and
+    `distlib status` a line and a warning while any waits.
+    `a_damaged_copy_a_download_finds_is_repaired_from_a_holder`,
+    `a_damaged_copy_nobody_can_repair_is_withheld_and_kept`.
 - **6b-3 — kept copies are checked in the background (C41, check half).** Bounded and resumable: a
   few blobs at a time, oldest-checked first, its position surviving a restart. `node.status` shows
   the last success, the oldest unchecked copy and the failures outstanding. **Acceptance:** a kept

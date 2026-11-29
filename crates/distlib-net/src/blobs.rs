@@ -497,17 +497,18 @@ impl Blobs {
         Err(last)
     }
 
-    /// Fetches `hash` from `provider` into `staged`.
+    /// Fetches `hash` from `provider` into `staged`, giving up on one that
+    /// does not connect within [`REPAIR_CONNECT_WITHIN`].
     async fn fetch_from(
         &self,
         hash: ContentHash,
         provider: MemberId,
         staged: &Path,
     ) -> std::result::Result<(), BoxError> {
-        let connection = self
+        let connecting = self
             .endpoint
-            .connect(provider.endpoint_id(), iroh_blobs::ALPN)
-            .await?;
+            .connect(provider.endpoint_id(), iroh_blobs::ALPN);
+        let connection = tokio::time::timeout(REPAIR_CONNECT_WITHIN, connecting).await??;
         let written = self.write_blob(&connection, hash, staged).await;
         connection.close(0u32.into(), b"repaired");
         written
@@ -516,7 +517,7 @@ impl Blobs {
     /// Writes `hash`, as `connection`'s provider serves it, to `staged`,
     /// paced as every fetch is. Each piece is verified against the hash as it
     /// arrives, and the length with it, so a stream that ends done is the
-    /// blob.
+    /// blob. One that sends nothing for [`REPAIR_STALLED_AFTER`] has failed.
     async fn write_blob(
         &self,
         connection: &iroh::endpoint::Connection,
@@ -525,7 +526,7 @@ impl Blobs {
     ) -> std::result::Result<(), BoxError> {
         let mut file = tokio::fs::File::create(staged).await?;
         let mut items = get_blob(connection.clone(), to_blobs(hash));
-        while let Some(item) = items.next().await {
+        while let Some(item) = tokio::time::timeout(REPAIR_STALLED_AFTER, items.next()).await? {
             match item {
                 // In order, for a whole blob: each one follows the last.
                 GetBlobItem::Item(BaoContentItem::Leaf(leaf)) => {
@@ -545,6 +546,13 @@ impl Blobs {
 }
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// How long a repair waits for a provider to connect before asking the next.
+const REPAIR_CONNECT_WITHIN: Duration = Duration::from_secs(10);
+
+/// How long a repair waits for the next piece before asking the next
+/// provider.
+const REPAIR_STALLED_AFTER: Duration = Duration::from_secs(30);
 
 /// Copies `staged` over the store's file `data`, in place, cut to its
 /// length, and syncs it.

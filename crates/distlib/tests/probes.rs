@@ -9,7 +9,9 @@
 //! one prober's alone does not; check now probes a member at once. 5c-3b's:
 //! an expulsion with evidence names the failures, within `MAX_REASON`.
 //! 5f-4's: a pass clears only the failure of the item that passed. 6b-1's:
-//! and only at the chunk the failure was recorded at.
+//! and only at the chunk the failure was recorded at. 6b-2b's: a damaged copy
+//! a download finds is put right from a holder, and withheld and kept while
+//! no holder can serve it.
 //!
 //! The founder adds a book; the second member, the only other with a weight,
 //! is its custodian and keeps it, and the founder probes it every second.
@@ -99,6 +101,24 @@ impl Node {
         api(&self.runtime, &self.key)
             .call(method, Some(params))
             .await
+    }
+
+    /// Downloads `item` into a directory of its own under `dir`, and answers
+    /// with the task as it ended.
+    async fn download(&self, item: ItemId, dir: &Path, name: &str) -> Value {
+        let dest = dir.join(name);
+        std::fs::create_dir_all(&dest).unwrap();
+        let started = self
+            .call("library.download", json!({ "item_id": item, "dest": dest }))
+            .await
+            .unwrap();
+        let task = json!({ "task_id": started["task_id"] });
+        until(
+            "the download ends",
+            || async { self.call("library.task", task.clone()).await.unwrap() },
+            |state| state["state"] != "running",
+        )
+        .await
     }
 
     /// Whether its `group.members` says `member` is red.
@@ -322,6 +342,107 @@ async fn a_pass_elsewhere_in_the_item_leaves_a_failure_at_a_chunk_still_wrong() 
     .expect("the founder passes five probes within a minute");
 
     for node in [founder, second, third] {
+        node.runtime.shutdown().await;
+    }
+}
+
+/// **A damaged copy a download finds is put right from a holder** (6b-2b,
+/// C41, #242's gate 1). The custodian's copy has one byte flipped: its
+/// download fails, the copy is repaired from the founder's and announced
+/// again, and the next download succeeds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_copy_a_download_finds_is_repaired_from_a_holder() {
+    init_logging();
+    let dir = TempDir::new().unwrap();
+    let probes_off = GroupSettings {
+        probes: false,
+        ..settings()
+    };
+    let ([founder, second, third], book, blob) =
+        a_book_kept(dir.path(), &probes_off, PLEDGES).await;
+    let bytes = second.bytes_of(blob);
+    let book_bytes = std::fs::read(&bytes).unwrap();
+    let mut damaged = book_bytes.clone();
+    damaged[BOOK / 2] ^= 1;
+    std::fs::write(&bytes, &damaged).unwrap();
+
+    let failed = second.download(book, dir.path(), "first").await;
+    assert_eq!(failed["state"], "failed", "{failed}");
+    assert!(failed["error"].to_string().contains("damaged"), "{failed}");
+    until(
+        "the custodian's copy is put right",
+        || async { second.runtime.repairs().counts() },
+        |counts| (counts.damaged, counts.repaired) == (0, 1),
+    )
+    .await;
+    assert_eq!(std::fs::read(&bytes).unwrap(), book_bytes);
+    let done = second.download(book, dir.path(), "second").await;
+    assert_eq!(done["state"], "finished", "{done}");
+    until(
+        "the third member counts the custodian a holder again",
+        || async { third.runtime.availability().holders(&book) },
+        |holders| holders.contains(&second.id),
+    )
+    .await;
+
+    for node in [founder, second, third] {
+        node.runtime.shutdown().await;
+    }
+}
+
+/// **With no holder to repair from, a damaged copy is withheld and kept.**
+/// The founder, the book's other holder, is stopped: the custodian's damaged
+/// copy waits, counted, its bytes left as they are, and the third member no
+/// longer counts the custodian a holder.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_copy_nobody_can_repair_is_withheld_and_kept() {
+    init_logging();
+    let dir = TempDir::new().unwrap();
+    let probes_off = GroupSettings {
+        probes: false,
+        ..settings()
+    };
+    let ([founder, second, third], book, blob) =
+        a_book_kept(dir.path(), &probes_off, PLEDGES).await;
+    let holds = |node: &Node| {
+        node.runtime
+            .availability()
+            .holders(&book)
+            .contains(&second.id)
+    };
+    until(
+        "the third member counts the custodian a holder",
+        || async { holds(&third) },
+        |holds| *holds,
+    )
+    .await;
+    founder.stop().await;
+    let bytes = second.bytes_of(blob);
+    let mut damaged = std::fs::read(&bytes).unwrap();
+    damaged[BOOK / 2] ^= 1;
+    std::fs::write(&bytes, &damaged).unwrap();
+
+    let failed = second.download(book, dir.path(), "first").await;
+    assert_eq!(failed["state"], "failed", "{failed}");
+    until(
+        "the damaged copy waits",
+        || async { second.runtime.repairs().counts() },
+        |counts| (counts.damaged, counts.repaired) == (1, 0),
+    )
+    .await;
+    until(
+        "the third member no longer counts the custodian a holder",
+        || async { holds(&third) },
+        |holds| !*holds,
+    )
+    .await;
+    assert!(
+        second.runtime.catalogue().holdings().holds(book),
+        "held and kept here still"
+    );
+    assert_eq!(std::fs::read(&bytes).unwrap(), damaged, "the copy is kept");
+
+    for node in [second, third] {
         node.runtime.shutdown().await;
     }
 }

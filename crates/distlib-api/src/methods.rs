@@ -23,8 +23,8 @@ use distlib_core::{
     Series, TaskId, Ticket, Wish, WishFields, WishId, WishStatus,
 };
 use distlib_custody::{
-    Coverage, Custody, PinCounts, ProbeError, Probes, Room, Storage, StorageError, Suspect,
-    evidence_reason, suspects,
+    Coverage, Custody, PinCounts, ProbeError, Probes, Repairs, Room, Storage, StorageError,
+    Suspect, evidence_reason, suspects,
 };
 use distlib_net::{Blobs, NetError, blobs::Probed};
 use distlib_store::{
@@ -102,6 +102,8 @@ pub struct Api {
     pub coverage: Coverage,
     /// This node's probes, for `group.check`.
     pub probes: Probes,
+    /// What a download hands a damaged copy to, to be put right.
+    pub repairs: Repairs,
     /// Where the items this node keeps stand: queued, fetched, kept.
     pub pins: watch::Receiver<PinCounts>,
     /// `[storage] limit_bytes`, and the cache's eviction to stay within it.
@@ -227,6 +229,7 @@ impl Api {
             // Null until custody has been computed.
             "custody": self.custody.status(),
             "pins": *self.pins.borrow(),
+            "repairs": self.repairs.counts(),
             "storage": storage,
             "sync": sync_block(&self.catalogue.sync_status().borrow()),
         }))
@@ -1487,7 +1490,12 @@ impl Api {
                     .map_err(net_error)?;
             }
             done += record.size;
-            self.blobs.export(hash, &path).await.map_err(net_error)?;
+            if let Err(error) = self.blobs.export(hash, &path).await {
+                if matches!(error, NetError::DamagedCopy { .. }) {
+                    self.repairs.damaged(hash);
+                }
+                return Err(net_error(error));
+            }
             task.file_written(done);
             files.push(Downloaded {
                 file: hash,

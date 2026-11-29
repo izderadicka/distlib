@@ -201,6 +201,7 @@ async fn start_local_api(
         custody: runtime.custody().clone(),
         coverage: runtime.coverage().clone(),
         probes: runtime.probes().clone(),
+        repairs: runtime.repairs().clone(),
         pins: runtime.pins().counts(),
         storage: runtime.storage().clone(),
         collections: runtime.collections(),
@@ -1464,6 +1465,9 @@ fn print_live_status(live: &Value) {
     if let Some(lines) = pins_lines(&live["pins"]) {
         println!("{lines}");
     }
+    if let Some(lines) = repairs_lines(&live["repairs"]) {
+        println!("{lines}");
+    }
     print_storage(&live["storage"]);
     println!("node        running");
 }
@@ -2064,6 +2068,25 @@ fn pins_lines(pins: &Value) -> Option<String> {
     })
 }
 
+/// Damaged copies found and put right, and a warning while any waits. None
+/// before any was found.
+fn repairs_lines(repairs: &Value) -> Option<String> {
+    let damaged = repairs["damaged"].as_u64().unwrap_or(0);
+    let repaired = repairs["repaired"].as_u64().unwrap_or(0);
+    if damaged == 0 && repaired == 0 {
+        return None;
+    }
+    let line = format!("repairs     {damaged} damaged, {repaired} repaired");
+    Some(if damaged > 0 {
+        format!(
+            "{line}\nWARNING     {damaged} damaged copies are withheld and kept until a member \
+             serves one that verifies"
+        )
+    } else {
+        line
+    })
+}
+
 /// The warning for custody that does not fit within the storage limit, if
 /// any waits.
 fn waiting_for_room_warning(waiting: u64) -> Option<String> {
@@ -2268,6 +2291,20 @@ mod tests {
         let waiting = pins_lines(&json!({ "waiting_for_room": 2 })).expect("two waiting");
         let warning = waiting_for_room_warning(2).expect("two waiting warn");
         assert!(waiting.ends_with(&format!("\n{warning}")), "{waiting}");
+    }
+
+    #[test]
+    fn repairs_are_a_line_once_any_was_found_and_warn_while_any_waits() {
+        assert_eq!(repairs_lines(&json!({ "damaged": 0, "repaired": 0 })), None);
+        assert_eq!(
+            repairs_lines(&json!({ "damaged": 0, "repaired": 2 })).as_deref(),
+            Some("repairs     0 damaged, 2 repaired")
+        );
+        let waiting = repairs_lines(&json!({ "damaged": 1, "repaired": 0 })).expect("one waits");
+        assert!(
+            waiting.starts_with("repairs     1 damaged, 0 repaired\nWARNING     1 damaged"),
+            "{waiting}"
+        );
     }
 
     #[test]

@@ -868,7 +868,7 @@ async fn a_blob_served_before_its_item_is_projected_counts_once_it_is() {
 
 /// An item's file is told apart from a blob no item names.
 #[tokio::test]
-async fn an_items_file_is_told_apart_from_a_stranger() {
+async fn an_items_file_is_told_apart_from_a_stranger_and_names_its_item() {
     let store = empty().await;
     let [file, stranger] = [1, 2].map(|seed| ContentHash::from_bytes([seed; 32]));
     store
@@ -898,4 +898,15 @@ async fn an_items_file_is_told_apart_from_a_stranger() {
 
     assert!(store.is_item_file(file).await.expect("read"));
     assert!(!store.is_item_file(stranger).await.expect("read"));
+    assert_eq!(
+        store.items_of_file(file).await.expect("read"),
+        [ItemId::from_bytes([7; 32])]
+    );
+    assert!(
+        store
+            .items_of_file(stranger)
+            .await
+            .expect("read")
+            .is_empty()
+    );
 }

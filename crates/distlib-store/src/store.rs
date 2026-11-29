@@ -497,6 +497,16 @@ impl Store {
         .await
     }
 
+    /// The items `blob` is a file of.
+    pub async fn items_of_file(&self, blob: ContentHash) -> Result<Vec<ItemId>> {
+        self.read(move |conn| {
+            conn.prepare("SELECT DISTINCT item FROM item_files WHERE blob = ?1 ORDER BY item")?
+                .query_map(params![blob.to_string()], |row| identifier(row, 0, "item"))?
+                .collect()
+        })
+        .await
+    }
+
     /// One item's own fields, `files`, `ratings` and `reviews` always empty.
     ///
     /// [`Store::item`] minus the queries that read an item's details — its
