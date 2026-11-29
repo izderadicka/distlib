@@ -376,3 +376,12 @@ from it, and from #242's gates, land here in the PR that causes them.
 |---|---|---|---|---|
 | P6-1 | 6b-2's acceptance | "an interrupted repair resumes after a restart", in 6b-2 | **Tested in 6b-3.** Nothing records a damaged copy across a restart: a repair cut short leaves the store's file still damaged, or partly put right, and 6b-3's background check finds it again and repairs it. 6b-2 is split in two: 6b-2a, `Blobs::repair`; 6b-2b, the service that withdraws the holding, retries and reports. | Until 6b-3 nothing looks at a copy after a restart, so the restart case cannot be tested before it; a record of damaged copies would duplicate what the check finds anyway (Ivan, on 6b-2's design). |
 | P6-2 | 6b-2b | "the item is withdrawn from this node's holdings" | **Withheld from what the heartbeat announces, held and kept here still.** `Holdings` records the damaged blob with its items, at once when a download finds it, and again for an item held anew; an item is announced only while none of its files is damaged; the heartbeat states only announced items; the pin manager, the emergency copy, probes and coverage go on reading it as held. | Read as not held, the pin manager would fetch it again and the emergency copy would copy it, both into a store that already calls the blob complete: a fetch that does nothing, over and over. What other members must not do is count the copy, and they learn holdings only from the heartbeat. |
+
+## Phase 7 — Roll-out
+
+*Proposed.* §9 ends at phase 6; nothing in the design gets the program to its first groups. The
+sequencing plan is [`plan-phases/phase-7-rollout.md`](plan-phases/phase-7-rollout.md).
+
+| # | §  | Plan says | We do | Why |
+|---|---|---|---|---|
+| P7-1 | §9; §1 | six phases, the last "Hardening & release"; the program is `distlib` | **A seventh phase, roll-out:** the rename to Fellary, protocol tags included; founding alone and inviting from the UI; a demo; a README and a site on GitHub Pages; a launch. | A release nobody runs makes no progress, and the program is useful only to a group, so the first-run path decides whether it is tried at all. `distlib` is already a well-known Python library. Proposed to Ivan on 2026-11-29. |
