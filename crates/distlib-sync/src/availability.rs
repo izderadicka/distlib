@@ -20,7 +20,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-use distlib_core::{Item, ItemId, KeepReason};
+use distlib_core::{ContentHash, Item, ItemId, KeepReason};
 use futures_lite::stream::StreamExt as _;
 use iroh_blobs::{Hash, api::Store as BlobStore, api::proto::BlobStatus};
 use tokio::{sync::watch, time::Instant};
@@ -39,25 +39,31 @@ pub use heartbeat::{Availability, Sources, topic_for};
 pub use holders::SoleHolder;
 
 /// The items every one of whose files is complete in this node's store, and
-/// whether each is announced.
+/// which of them are announced.
 ///
 /// Cheap to clone; every clone is the same set.
 #[derive(Debug, Clone)]
 pub struct Holdings {
     blobs: BlobStore,
-    held: Arc<Mutex<HashMap<ItemId, Copy>>>,
+    state: Arc<Mutex<State>>,
     /// When the set last changed — what the heartbeat waits on to say so,
     /// and how long it has been quiet (D5).
     changed: Arc<watch::Sender<Instant>>,
 }
 
-/// Whether a held item's copy is announced.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Copy {
-    Announced,
-    /// Damaged and being repaired (6b-2): still held and kept here, but not
-    /// announced, so no other member counts it.
-    Withheld,
+#[derive(Debug, Default)]
+struct State {
+    held: HashSet<ItemId>,
+    /// Blobs found damaged and not put right yet (6b-2), with the items they
+    /// are files of: those are held and kept here still, but not announced,
+    /// so no other member counts them.
+    damaged: HashMap<ContentHash, HashSet<ItemId>>,
+}
+
+impl State {
+    fn withheld(&self) -> HashSet<ItemId> {
+        self.damaged.values().flatten().copied().collect()
+    }
 }
 
 impl Holdings {
@@ -68,7 +74,7 @@ impl Holdings {
     pub fn new(blobs: BlobStore) -> Self {
         Self {
             blobs,
-            held: Arc::default(),
+            state: Arc::default(),
             changed: Arc::new(watch::Sender::new(Instant::now())),
         }
     }
@@ -106,15 +112,20 @@ impl Holdings {
         }
 
         // One insert or remove: a panic elsewhere cannot leave this half done.
-        let mut set = self.lock();
+        let mut state = self.lock();
         let changed = if held {
-            let new = !set.contains_key(&item.id);
-            set.entry(item.id).or_insert(Copy::Announced);
-            new
+            // A file found damaged before stays so, whatever happened to the
+            // item since.
+            for (blob, items) in &mut state.damaged {
+                if item.files.contains_key(blob) {
+                    items.insert(item.id);
+                }
+            }
+            state.held.insert(item.id)
         } else {
-            set.remove(&item.id).is_some()
+            state.held.remove(&item.id)
         };
-        drop(set);
+        drop(state);
         if changed {
             tracing::debug!(item = %item.id, held, "holdings changed");
             self.changed.send_replace(Instant::now());
@@ -143,59 +154,51 @@ impl Holdings {
     /// Records that `item` is no longer held: its blobs are let go of, and
     /// go at the next collection.
     pub fn forget(&self, item: ItemId) {
-        let removed = self.lock().remove(&item).is_some();
+        let removed = self.lock().held.remove(&item);
         if removed {
             self.changed.send_replace(Instant::now());
         }
     }
 
-    /// Stops announcing each of `items` held here, as its copy is damaged
-    /// (6b-2); it is still held, and kept.
-    pub fn withhold(&self, items: &[ItemId]) {
-        self.set_copies(items, Copy::Withheld);
+    /// Records `blob`, a file of `items`, as damaged (6b-2): until
+    /// [`Self::repaired`], none of them is announced, though each is still
+    /// held, and kept.
+    pub fn damaged(&self, blob: ContentHash, items: &[ItemId]) {
+        self.lock()
+            .damaged
+            .entry(blob)
+            .or_default()
+            .extend(items.iter().copied());
+        self.changed.send_replace(Instant::now());
     }
 
-    /// Announces each of `items` held here again, its copy put right.
-    pub fn announce_again(&self, items: &[ItemId]) {
-        self.set_copies(items, Copy::Announced);
-    }
-
-    /// Sets each of `items` held here to `copy`, telling a change once.
-    fn set_copies(&self, items: &[ItemId], copy: Copy) {
-        let mut set = self.lock();
-        let changed = items.iter().fold(false, |changed, item| {
-            let replaced = set
-                .get_mut(item)
-                .is_some_and(|held| std::mem::replace(held, copy) != copy);
-            changed | replaced
-        });
-        drop(set);
-        if changed {
+    /// Records `blob` as put right, or no longer here: its items are announced
+    /// again, unless another of their files is damaged.
+    pub fn repaired(&self, blob: ContentHash) {
+        if self.lock().damaged.remove(&blob).is_some() {
             self.changed.send_replace(Instant::now());
         }
     }
 
     /// Whether this node holds `item`, as last worked out.
     pub fn holds(&self, item: ItemId) -> bool {
-        self.lock().contains_key(&item)
+        self.lock().held.contains(&item)
     }
 
     /// Every item held, as last worked out.
     pub fn held(&self) -> HashSet<ItemId> {
-        self.lock().keys().copied().collect()
+        self.lock().held.clone()
     }
 
-    /// Every item held whose copy is announced: what the heartbeat says.
+    /// Every item held and announced: what the heartbeat says.
     pub fn announced(&self) -> HashSet<ItemId> {
-        self.lock()
-            .iter()
-            .filter(|(_, copy)| **copy == Copy::Announced)
-            .map(|(item, _)| *item)
-            .collect()
+        let state = self.lock();
+        let withheld = state.withheld();
+        state.held.difference(&withheld).copied().collect()
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<ItemId, Copy>> {
-        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// When the set last changed; wakes whoever waits on it at each change,
@@ -251,40 +254,75 @@ mod tests {
         assert!(!changes.has_changed().unwrap(), "forgotten again: none");
     }
 
-    /// A damaged copy is withheld from what is announced, and held still;
-    /// put right, it is announced again. Each is one change, and an item not
-    /// held is neither.
+    /// An item with a file found damaged is held but not announced until
+    /// every damaged file of it is put right, and stays so through being
+    /// forgotten and held again (6b-2b).
     #[tokio::test]
-    async fn a_withheld_copy_is_held_but_not_announced_until_announced_again() {
+    async fn an_item_with_a_damaged_file_is_held_but_not_announced_until_each_is_repaired() {
         let store = MemStore::new();
         let holdings = Holdings::new((*store).clone());
-        let content = store.add_bytes(b"dune".to_vec()).await.unwrap().hash;
-        let hash = ContentHash::from_bytes(*content.as_bytes());
-        let mut item = Item::new(ItemId::from_content_hashes(&[*hash.as_bytes()]));
-        item.files.insert(hash, file_record("dune.epub"));
-        let tag = KeepReason::Cache.tag(item.id, hash);
-        store.tags().set(tag, content).await.unwrap();
+        let mut item = Item::new(ItemId::from_bytes([1; 32]));
+        let mut files = Vec::new();
+        for content in [b"dune".as_slice(), b"dune, read aloud"] {
+            let added = store.add_bytes(content.to_vec()).await.unwrap().hash;
+            let hash = ContentHash::from_bytes(*added.as_bytes());
+            item.files.insert(hash, file_record("dune.epub"));
+            store
+                .tags()
+                .set(KeepReason::Cache.tag(item.id, hash), added)
+                .await
+                .unwrap();
+            files.push(hash);
+        }
+        let [text, audio] = files[..] else {
+            unreachable!("two files")
+        };
         assert!(holdings.recheck(&item).await.unwrap());
         let mut changes = holdings.changes();
-        let stranger = ItemId::from_bytes([9; 32]);
 
-        holdings.withhold(&[item.id, stranger]);
-        assert!(changes.has_changed().unwrap(), "withheld: a change");
-        changes.borrow_and_update();
-        assert!(holdings.holds(item.id));
+        holdings.damaged(text, &[item.id]);
+        holdings.damaged(audio, &[item.id]);
+        assert!(changes.has_changed().unwrap(), "damaged: a change");
+        assert!(holdings.holds(item.id), "held and kept still");
         assert!(holdings.announced().is_empty());
-        holdings.withhold(&[item.id]);
-        assert!(!changes.has_changed().unwrap(), "withheld again: none");
+
+        holdings.forget(item.id);
         assert!(holdings.recheck(&item).await.unwrap());
+        holdings.repaired(text);
         assert!(
             holdings.announced().is_empty(),
-            "a recheck keeps it withheld"
+            "held again, and its other file still damaged"
         );
 
-        holdings.announce_again(&[item.id]);
-        assert!(changes.has_changed().unwrap(), "announced again: a change");
+        changes.borrow_and_update();
+        holdings.repaired(audio);
+        assert!(changes.has_changed().unwrap(), "repaired: a change");
         assert_eq!(holdings.announced(), HashSet::from([item.id]));
-        assert!(!holdings.holds(stranger), "an item not held stays so");
+        changes.borrow_and_update();
+        holdings.repaired(audio);
+        assert!(!changes.has_changed().unwrap(), "repaired again: none");
+    }
+
+    /// A file found damaged before its item is held keeps that item from
+    /// being announced once it is.
+    #[tokio::test]
+    async fn an_item_held_after_its_file_was_found_damaged_is_not_announced() {
+        let store = MemStore::new();
+        let holdings = Holdings::new((*store).clone());
+        let added = store.add_bytes(b"dune".to_vec()).await.unwrap().hash;
+        let hash = ContentHash::from_bytes(*added.as_bytes());
+        let mut item = Item::new(ItemId::from_bytes([1; 32]));
+        item.files.insert(hash, file_record("dune.epub"));
+        holdings.damaged(hash, &[]);
+        store
+            .tags()
+            .set(KeepReason::Cache.tag(item.id, hash), added)
+            .await
+            .unwrap();
+
+        assert!(holdings.recheck(&item).await.unwrap());
+
+        assert!(holdings.announced().is_empty());
     }
 
     fn file_record(filename: &str) -> FileRecord {

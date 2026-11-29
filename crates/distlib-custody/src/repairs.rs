@@ -56,6 +56,9 @@ pub struct Repairs {
 #[derive(Debug)]
 struct Inner {
     found: mpsc::Sender<ContentHash>,
+    /// Which items a damaged blob is a file of, to withhold them at once.
+    store: Store,
+    holdings: Holdings,
     counts: watch::Receiver<RepairCounts>,
     task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -77,18 +80,32 @@ impl Repairs {
     pub fn start(sources: RepairSources) -> Self {
         let (found, found_rx) = mpsc::channel(FOUND_WAITING);
         let (counts_tx, counts) = watch::channel(RepairCounts::default());
+        let (store, holdings) = (sources.store.clone(), sources.holdings.clone());
         let task = tokio::spawn(run(sources, found_rx, counts_tx).in_current_span());
         Self {
             inner: Arc::new(Inner {
                 found,
+                store,
+                holdings,
                 counts,
                 task: Mutex::new(Some(task)),
             }),
         }
     }
 
-    /// Hands over this node's copy of `hash`, found damaged.
-    pub fn damaged(&self, hash: ContentHash) {
+    /// Hands over this node's copy of `hash`, found damaged: the items it is
+    /// a file of are withheld at once, and it is repaired in turn.
+    pub async fn damaged(&self, hash: ContentHash) {
+        let items = self
+            .inner
+            .store
+            .items_of_file(hash)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%hash, %error, "could not read which items a damaged file is of; each is withheld once held again");
+                Vec::new()
+            });
+        self.inner.holdings.damaged(hash, &items);
         if self.inner.found.try_send(hash).is_err() {
             tracing::debug!(%hash, "too many damaged copies waiting; this one is left for the next look");
         }
@@ -115,8 +132,6 @@ impl Repairs {
 
 /// A damaged copy not put right yet.
 struct Waiting {
-    /// Withheld from what this node announces.
-    items: Vec<ItemId>,
     failures: Failures,
     retry_at: Instant,
 }
@@ -136,8 +151,8 @@ enum RepairError {
     Blobs(#[from] NetError),
 }
 
-/// Repairs each copy handed over at once, and each that failed when its
-/// retry is due.
+/// Repairs each copy handed over, one at a time, and each that failed when
+/// its retry is due.
 async fn run(
     sources: RepairSources,
     mut found: mpsc::Receiver<ContentHash>,
@@ -147,57 +162,36 @@ async fn run(
     let mut repaired = 0;
     loop {
         let next_retry = waiting.values().map(|waiting| waiting.retry_at).min();
-        let due = tokio::select! {
+        let (hash, failures) = tokio::select! {
             hash = found.recv() => {
                 let Some(hash) = hash else { return };
                 if waiting.contains_key(&hash) { continue; }
-                vec![(hash, Failures::default(), Vec::new())]
+                (hash, Failures::default())
             }
             () = tokio::time::sleep_until(next_retry.unwrap_or_else(Instant::now)), if next_retry.is_some() => {
-                let now = Instant::now();
-                let due: Vec<ContentHash> = waiting
+                let Some(hash) = waiting
                     .iter()
-                    .filter(|(_, waiting)| waiting.retry_at <= now)
+                    .min_by_key(|(_, waiting)| waiting.retry_at)
                     .map(|(hash, _)| *hash)
-                    .collect();
-                due.into_iter()
-                    .filter_map(|hash| {
-                        waiting
-                            .remove(&hash)
-                            .map(|waiting| (hash, waiting.failures, waiting.items))
-                    })
-                    .collect()
+                else {
+                    continue;
+                };
+                let failures = waiting.remove(&hash).map(|waiting| waiting.failures).unwrap_or_default();
+                (hash, failures)
             }
         };
-        for (hash, failures, withheld) in due {
-            match try_once(&sources, hash, withheld).await {
-                Ok((tried, items)) => {
-                    if matches!(tried, Tried::Repaired) {
-                        repaired += 1;
-                        tracing::info!(%hash, "a damaged copy was put right");
-                    }
-                    let still_withheld: BTreeSet<ItemId> = waiting
-                        .values()
-                        .flat_map(|waiting| waiting.items.iter().copied())
-                        .collect();
-                    let sound: Vec<ItemId> = items
-                        .into_iter()
-                        .filter(|item| !still_withheld.contains(item))
-                        .collect();
-                    sources.holdings.announce_again(&sound);
+        match try_once(&sources, hash).await {
+            Ok(tried) => {
+                if matches!(tried, Tried::Repaired) {
+                    repaired += 1;
+                    tracing::info!(%hash, "a damaged copy was put right");
                 }
-                Err((error, items)) => {
-                    let (failures, retry_at) = failures.one_more(Instant::now());
-                    tracing::warn!(%hash, %error, "could not put a damaged copy right; it is kept, and tried again");
-                    waiting.insert(
-                        hash,
-                        Waiting {
-                            items,
-                            failures,
-                            retry_at,
-                        },
-                    );
-                }
+                sources.holdings.repaired(hash);
+            }
+            Err(error) => {
+                let (failures, retry_at) = failures.one_more(Instant::now());
+                tracing::warn!(%hash, %error, "could not put a damaged copy right; it is kept, and tried again");
+                waiting.insert(hash, Waiting { failures, retry_at });
             }
         }
         counts.send_replace(RepairCounts {
@@ -207,34 +201,17 @@ async fn run(
     }
 }
 
-/// Withholds the items `hash` is a file of and repairs it from their holders
-/// first: how it came out, with the items withheld for it — `withheld`, those
-/// of the try before, until they are read again.
-async fn try_once(
-    sources: &RepairSources,
-    hash: ContentHash,
-    withheld: Vec<ItemId>,
-) -> Result<(Tried, Vec<ItemId>), (RepairError, Vec<ItemId>)> {
-    let kept = match sources.blobs.has(hash).await {
-        Ok(kept) => kept,
-        Err(error) => return Err((error.into(), withheld)),
-    };
-    if !kept {
-        return Ok((Tried::Gone, withheld));
+/// Repairs `hash` from the holders of the items it is a file of first.
+async fn try_once(sources: &RepairSources, hash: ContentHash) -> Result<Tried, RepairError> {
+    if !sources.blobs.has(hash).await? {
+        return Ok(Tried::Gone);
     }
-    let items = match sources.store.items_of_file(hash).await {
-        Ok(items) => items,
-        Err(error) => return Err((error.into(), withheld)),
-    };
-    sources.holdings.withhold(&items);
-    match sources
+    let items = sources.store.items_of_file(hash).await?;
+    sources
         .blobs
         .repair(hash, &providers(sources, &items))
-        .await
-    {
-        Ok(()) => Ok((Tried::Repaired, items)),
-        Err(error) => Err((error.into(), items)),
-    }
+        .await?;
+    Ok(Tried::Repaired)
 }
 
 /// Every other member, the holders of any of `items` first, in the order to

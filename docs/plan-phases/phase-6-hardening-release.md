@@ -115,8 +115,9 @@ The PR counts are estimates.
     5i-4's backoff while none serves it, counted in `node.status`, and announced again once put
     right.
     *Done:* `Repairs` in distlib-custody. A download whose export says `DamagedCopy` hands the blob
-    over; the items it is a file of are withheld from the heartbeat (P6-2) and repaired from their
-    holders first, in ask order, one at a time. A provider that does not connect within 10 s, or
+    over, and the items it is a file of are withheld from the heartbeat at once (P6-2) — by blob,
+    so an item with two damaged files waits for both, and one evicted and kept again stays
+    withheld. Repairs run one at a time, from those items' holders first, in ask order. A provider that does not connect within 10 s, or
     stalls for 30 s, is passed over. While none serves a copy that verifies, the copy is kept and
     tried again on 5i-4's backoff; once the blob is no longer kept here it is dropped. Once put
     right its items are announced again. `node.status` has `repairs` (`damaged`, `repaired`), and

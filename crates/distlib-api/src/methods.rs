@@ -1492,7 +1492,7 @@ impl Api {
             done += record.size;
             if let Err(error) = self.blobs.export(hash, &path).await {
                 if matches!(error, NetError::DamagedCopy { .. }) {
-                    self.repairs.damaged(hash);
+                    self.repairs.damaged(hash).await;
                 }
                 return Err(net_error(error));
             }
