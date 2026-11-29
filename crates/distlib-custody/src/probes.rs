@@ -474,7 +474,8 @@ fn may_probe(
 
 /// Records how probing `target` came out: a failure written, counting those
 /// in a row, or this node's failure of that custodian's copy of that item
-/// cleared by a pass (#200's finding 2: a pass of another item clears none).
+/// cleared by a pass at the failure's blob and chunk (#200's finding 2: a pass
+/// of another item clears none; C62: nor does a pass elsewhere in the item).
 async fn record(
     catalogue: &Catalogue,
     mine: &mut OwnFailures,
@@ -489,7 +490,12 @@ async fn record(
     } = target;
     match probed {
         Probed::Passed => {
-            if mine.remove(&(custodian, item)).is_some() {
+            let key = (custodian, item);
+            if mine
+                .get(&key)
+                .is_some_and(|failure| (failure.blob, failure.chunk) == (blob, chunk))
+            {
+                mine.remove(&key);
                 catalogue.clear_probe_failure(custodian, item).await?;
             }
         }

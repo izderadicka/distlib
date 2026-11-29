@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1.** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -92,6 +92,11 @@ The PR counts are estimates.
   by passing the recorded blob and chunk. **Acceptance:** #242's two cases — a good chunk elsewhere
   in the same item, and a repair that restores all bytes but one at the recorded chunk — leave the
   failure in place and the custodian out of `real_holders`.
+  *Done:* `record` clears this node's own failure only on a pass at its blob and chunk; the
+  suspect share's re-check of its own failures is what clears one. The second case is
+  `a_pass_elsewhere_in_the_item_leaves_a_failure_at_a_chunk_still_wrong`; the first is the same
+  rule, so one test covers both. A failure kept means the copy stays out of `real_holders`
+  (`failed_copies`).
 - **6b-2 — a damaged local copy is repaired (C41, repair half).** When a local check fails, the
   holding is withdrawn, replacement bytes are fetched from a healthy peer and verified, and the
   holding is restored; the damaged copy is kept until the replacement is durable, as it may be the
