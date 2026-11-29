@@ -23,11 +23,12 @@ it running for a month, and each one has been asked what got in its way.*
 
 ### Who it is for
 
-**Always-on machines: home servers, NAS boxes and cloud VMs (Ivan).** The audience is self-hosters
-who already run services and keep them up. Laptops and desktops are not a target: a group of nodes
-going on and off all day churns availability, custody and emergency copies, and makes the group
-worse for everybody else. The site, README and demo say so plainly, and nothing in this phase is
-built for an occasional node.
+**Long-running computers (Ivan).** Any machine that stays on and online for days at a time: a
+home server or NAS, a Raspberry Pi or mini PC, a desktop that is never switched off, a cloud VM. The
+audience is people who already keep such a machine running. What is not a target is a node that
+comes and goes — a laptop that sleeps, travels and changes networks: a group of those churns
+availability, custody and emergency copies, and makes the group worse for everybody else. The site,
+README and demo say so plainly, and nothing in this phase is built for an occasional node.
 
 ### The problem this phase solves
 
@@ -36,7 +37,7 @@ useful only to a **group** — one enthusiast has to persuade two to five friend
 every extra person who has to say yes divides the chance it happens. So this phase optimises two
 moments above everything else:
 
-1. **Trying it alone** — judging the program in five minutes on one's own server, before asking
+1. **Trying it alone** — judging the program in five minutes on the machine one would run it on, before asking
    anybody.
 2. **Inviting friends** — one person founds, the others paste one thing and are in.
 
@@ -122,7 +123,7 @@ name.
 - **7c-1 — the demo.** `demo/compose.yaml` starts three nodes on one machine, founds the group,
   admits the other two, pledges and adds a few public-domain items (Project Gutenberg
   books, a LibriVox audiobook, a short public-domain film), then prints the link to each node's UI.
-  It runs on the server the visitor would use for real, and sets a small `min_pledge_bytes` in
+  It runs on the machine the visitor would use for real, and sets a small `min_pledge_bytes` in
   its own `[group]` section (founders can already set it), so the three nodes fit on one disk.
   One command, about five minutes, nothing to configure. The same script feeds 7e's screenshots.
   **Acceptance:** on a clean machine with Docker, `docker compose up` ends with three UIs showing the
@@ -132,7 +133,7 @@ name.
 
 - **7d-1.** One sentence on what Fellary is; a screenshot; the demo command; the Docker quickstart;
   *why not Syncthing, Nextcloud, Calibre-web or BitTorrent* in a short paragraph each; what a node
-  needs (an always-on machine with disk to pledge, not a laptop); what v1
+  needs (a computer that stays on, with disk to pledge — not a laptop that comes and goes); what v1
   supports (6f's measured size) and what it does not. Build from source, the full CLI walk-through
   and the AI usage section move below, or to the site.
 
