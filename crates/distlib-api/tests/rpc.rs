@@ -161,7 +161,7 @@ fn coverage_probes_and_repairs(
         blobs: blobs.clone(),
         repairs: repairs.clone(),
         progress_file: std::path::PathBuf::from("unused"),
-        bytes_per_sec: 0,
+        percent_per_week: 0,
     });
     (coverage, probes, repairs, checks)
 }

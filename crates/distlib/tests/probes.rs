@@ -74,16 +74,16 @@ impl Node {
         Self::start_checking(key, core, dir, 0).await
     }
 
-    /// [`Self::start`], reading its kept copies back at `check_bytes_per_sec`.
+    /// [`Self::start`], reading its kept copies back at `check_percent_per_week`.
     async fn start_checking(
         key: SecretKey,
         core: &[MemberId],
         dir: DataDir,
-        check_bytes_per_sec: u64,
+        check_percent_per_week: u32,
     ) -> Self {
         let mut config = config(core);
         config.availability.beat_interval_secs = NonZeroU32::MIN;
-        config.storage.check_bytes_per_sec = check_bytes_per_sec;
+        config.storage.check_percent_per_week = check_percent_per_week;
         let runtime = Runtime::start(&key, &config, &dir).await.unwrap();
         Self {
             runtime,
@@ -177,19 +177,19 @@ async fn three_nodes(dir: &Path, settings: &GroupSettings, pledges: [u64; 3]) ->
 }
 
 /// [`three_nodes`], each reading its kept copies back at
-/// `check_bytes_per_sec`.
+/// `check_percent_per_week`.
 async fn three_nodes_checking(
     dir: &Path,
     settings: &GroupSettings,
     pledges: [u64; 3],
-    check_bytes_per_sec: u64,
+    check_percent_per_week: u32,
 ) -> [Node; 3] {
     let keys: Vec<SecretKey> = (0..3).map(|_| SecretKey::generate()).collect();
     let ids: Vec<MemberId> = keys.iter().map(|key| key.public().into()).collect();
     let mut nodes = Vec::new();
     for (index, key) in keys.into_iter().enumerate() {
         let dir = DataDir::new(dir.join(index.to_string()));
-        nodes.push(Node::start_checking(key, &ids, dir, check_bytes_per_sec).await);
+        nodes.push(Node::start_checking(key, &ids, dir, check_percent_per_week).await);
     }
     let runtimes: Vec<&Runtime> = nodes.iter().map(|node| &node.runtime).collect();
     let pledges: Vec<(&SecretKey, u64)> = nodes.iter().map(|node| &node.key).zip(pledges).collect();
@@ -470,9 +470,9 @@ async fn a_damaged_copy_nobody_can_repair_is_withheld_and_kept() {
     }
 }
 
-/// How fast the checks tests read copies back: a book a second, the least
-/// time between two checks.
-const CHECKING: u64 = 1_000_000_000;
+/// How much the checks tests read back a week: so much that a book's check
+/// waits only the least time between two checks, a second.
+const CHECKING: u32 = 100_000_000;
 
 /// [`a_book_kept`] with probes off, every node reading its kept copies back.
 async fn a_book_kept_and_checked(dir: &Path) -> ([Node; 3], ItemId, ContentHash) {

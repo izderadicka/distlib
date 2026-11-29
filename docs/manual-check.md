@@ -90,7 +90,7 @@ beat_interval_secs = 5
 [storage]
 # No reading back of kept copies, which would put section 8's missing copy
 # right before the probes find it.
-check_bytes_per_sec = 0
+check_percent_per_week = 0
 EOF
   i=$((i+1))
 done

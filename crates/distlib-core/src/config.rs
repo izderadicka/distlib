@@ -168,10 +168,11 @@ pub struct StorageConfig {
     /// blob counted once. Never shared with the group, and must be above this
     /// node's pledge. No limit when absent.
     pub limit_bytes: Option<NonZeroU64>,
-    /// How fast, in bytes per second, the blobs this node keeps are read back
-    /// and checked against their hashes, one after another (6b-3). 0 checks
-    /// nothing.
-    pub check_bytes_per_sec: u64,
+    /// About how much of what this node keeps, in percent of its bytes, is
+    /// read back and checked against its hashes each week, one blob after
+    /// another (6b-3): a light check, bit rot being the file system's
+    /// business. 0 checks nothing.
+    pub check_percent_per_week: u32,
 }
 
 impl Default for StorageConfig {
@@ -179,7 +180,7 @@ impl Default for StorageConfig {
         Self {
             gc_interval_secs: NonZeroU32::new(10 * 60).expect("ten minutes is not zero"),
             limit_bytes: None,
-            check_bytes_per_sec: 20_000_000,
+            check_percent_per_week: 10,
         }
     }
 }
@@ -414,10 +415,10 @@ impl Config {
              # blob counted once. Must be above your pledge. No limit when unset.\n\
              {limit_bytes}\n\
              \n\
-             # How fast, in bytes per second, what this node keeps is read back\n\
-             # and checked; a damaged copy is fetched again from the group. 0\n\
-             # checks nothing.\n\
-             check_bytes_per_sec = {check_rate}\n\
+             # About how much of what this node keeps, in percent, is read back\n\
+             # and checked each week; a damaged copy is fetched again from the\n\
+             # group. 0 checks nothing.\n\
+             check_percent_per_week = {check_percent}\n\
              \n\
              [transfer]\n\
              # How many items this node fetches at once for the group's custody.\n\
@@ -446,7 +447,7 @@ impl Config {
             gc_interval = self.storage.gc_interval_secs,
             limit_bytes =
                 optional_setting("limit_bytes", self.storage.limit_bytes, 100_000_000_000),
-            check_rate = self.storage.check_bytes_per_sec,
+            check_percent = self.storage.check_percent_per_week,
             max_fetches = self.transfer.max_fetches,
             max_download_rate = optional_setting(
                 "max_download_rate",

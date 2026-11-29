@@ -1,7 +1,8 @@
 //! Kept copies checked in the background (6b-3, C41, #242's gate 1): each blob
-//! this node keeps is read back and hashed in turn, in hash order and paced by
-//! bytes, and a damaged one is handed to [`Repairs`]. Where a pass has got to
-//! is saved, so a restart picks it up there.
+//! this node keeps is read back and hashed in turn, in hash order, and a
+//! damaged one is handed to [`Repairs`]. A light check: paced to read about a
+//! set share of the kept bytes a week, bit rot being the file system's
+//! business. Where a pass has got to is saved, so a restart picks it up there.
 
 use std::{
     path::{Path, PathBuf},
@@ -24,8 +25,9 @@ pub struct CheckSources {
     pub repairs: Repairs,
     /// Where a pass's progress is saved.
     pub progress_file: PathBuf,
-    /// How fast copies are read back; 0 checks nothing.
-    pub bytes_per_sec: u64,
+    /// About how much of the kept bytes, in percent, is read back a week;
+    /// 0 checks nothing.
+    pub percent_per_week: u32,
 }
 
 /// How far the checks have got, for `node.status`.
@@ -67,11 +69,11 @@ const CHECK_AT_MOST_EVERY: Duration = Duration::from_secs(1);
 const LOOK_AGAIN_AFTER: Duration = Duration::from_secs(10);
 
 impl Checks {
-    /// Starts checking, unless `sources.bytes_per_sec` is 0.
+    /// Starts checking, unless `sources.percent_per_week` is 0.
     pub fn start(sources: CheckSources) -> Self {
         let progress = Progress::load(&sources.progress_file);
         let (status_tx, status) = watch::channel(progress.status());
-        let task = (sources.bytes_per_sec > 0)
+        let task = (sources.percent_per_week > 0)
             .then(|| tokio::spawn(run(sources, progress, status_tx).in_current_span()));
         Self {
             inner: Arc::new(Inner {
@@ -174,10 +176,14 @@ fn next_to_check(kept: &[(ContentHash, u64)], after: Option<ContentHash>) -> Opt
     })
 }
 
-/// How long reading `bytes` at `bytes_per_sec` takes, and at least
+const WEEK: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// How long to rest after checking `bytes` of `kept_bytes`, so that about
+/// `percent_per_week` of them is checked a week; at least
 /// [`CHECK_AT_MOST_EVERY`].
-fn paced(bytes: u64, bytes_per_sec: u64) -> Duration {
-    let nanos = u128::from(bytes) * 1_000_000_000 / u128::from(bytes_per_sec.max(1));
+fn paced(bytes: u64, kept_bytes: u64, percent_per_week: u32) -> Duration {
+    let nanos = u128::from(bytes) * 100 * WEEK.as_nanos()
+        / (u128::from(kept_bytes) * u128::from(percent_per_week)).max(1);
     Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX)).max(CHECK_AT_MOST_EVERY)
 }
 
@@ -198,6 +204,7 @@ async fn run(sources: CheckSources, mut progress: Progress, status: watch::Sende
             tokio::time::sleep(LOOK_AGAIN_AFTER).await;
             continue;
         };
+        let kept_bytes = kept.iter().map(|(_, bytes)| bytes).sum();
         for (index, (hash, bytes)) in kept[from..].iter().copied().enumerate() {
             check(&sources, hash).await;
             progress.checked(hash, wrapped && index == 0, SystemTime::now());
@@ -205,7 +212,7 @@ async fn run(sources: CheckSources, mut progress: Progress, status: watch::Sende
                 tracing::warn!(file = %sources.progress_file.display(), %error, "could not save where the checks have got to");
             }
             status.send_replace(progress.status());
-            tokio::time::sleep(paced(bytes, sources.bytes_per_sec)).await;
+            tokio::time::sleep(paced(bytes, kept_bytes, sources.percent_per_week)).await;
         }
     }
 }
@@ -303,8 +310,9 @@ mod tests {
     }
 
     #[test]
-    fn a_check_waits_for_its_bytes_at_the_rate_and_at_least_a_second() {
-        assert_eq!(paced(40_000_000, 20_000_000), Duration::from_secs(2));
-        assert_eq!(paced(1_000, 20_000_000), CHECK_AT_MOST_EVERY);
+    fn a_check_rests_for_its_share_of_the_week_and_at_least_a_second() {
+        assert_eq!(paced(10, 100, 10), WEEK, "10% of the kept bytes a week");
+        assert_eq!(paced(10, 100, 100), WEEK / 10);
+        assert_eq!(paced(1, 1_000_000_000, 10), CHECK_AT_MOST_EVERY);
     }
 }

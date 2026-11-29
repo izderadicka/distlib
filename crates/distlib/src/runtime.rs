@@ -674,7 +674,7 @@ fn start_repairs(me: MemberId, inputs: &CustodyInputs<'_>) -> (Repairs, Checks) 
         blobs: inputs.blobs.clone(),
         repairs: repairs.clone(),
         progress_file: inputs.data_dir.checks_file(),
-        bytes_per_sec: inputs.config.storage.check_bytes_per_sec,
+        percent_per_week: inputs.config.storage.check_percent_per_week,
     });
     (repairs, checks)
 }

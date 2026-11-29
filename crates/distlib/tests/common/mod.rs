@@ -125,7 +125,7 @@ pub fn config(core: &[MemberId]) -> Config {
     config.api.enabled = false;
     // A node that does not read its copies back, so a copy a test damages
     // stays damaged; the tests of the checks turn them on (6b-3).
-    config.storage.check_bytes_per_sec = 0;
+    config.storage.check_percent_per_week = 0;
     config.consensus.core = core
         .iter()
         .map(|member| CoreMember {

@@ -130,8 +130,10 @@ The PR counts are estimates.
   file damaged by hand is found and repaired within one cycle, with no download asked for.
   *Done (P6-3):* `Checks` in distlib-custody. Each kept blob in hash order, listed once a pass,
   is read back and hashed (`Blobs::verify`; a file gone counts as damage unless the blob is small
-  enough to be kept inline) and a damaged one handed to 6b-2b's repairs. Paced by
-  `[storage] check_bytes_per_sec` (20 MB/s, at most a blob a second; 0 checks nothing). The last
+  enough to be kept inline) and a damaged one handed to 6b-2b's repairs. A light check, bit rot
+  being the file system's business: paced by `[storage] check_percent_per_week` to read about
+  that share of the kept bytes a week (10%, so a pass in some ten weeks; at most a blob a second;
+  0 checks nothing). The last
   blob checked and the pass's times are saved in `checks.json` after each check, so a restart
   goes on from there. `node.status` has `checks` (`pass_started_at`, `last_pass_finished_at`);
   `distlib status` says how long ago each was. Outstanding damage is 6b-2b's `repairs.damaged`.
