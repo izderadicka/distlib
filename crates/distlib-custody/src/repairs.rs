@@ -4,8 +4,11 @@
 //! verifies, it is kept and tried again on 5i-4's backoff.
 
 use std::{
-    collections::{BTreeSet, HashMap},
-    sync::{Arc, Mutex, PoisonError},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use distlib_consensus::MembershipState;
@@ -59,7 +62,6 @@ struct Inner {
     /// Which items a damaged blob is a file of, to withhold them at once.
     store: Store,
     holdings: Holdings,
-    counts: watch::Receiver<RepairCounts>,
     task: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -71,12 +73,13 @@ impl Drop for Inner {
     }
 }
 
-/// Damaged copies handed over and not tried yet: each once, however often
-/// it is found.
+/// Damaged copies handed over and not tried yet, each once however often it
+/// is found; and how many were put right.
 #[derive(Debug, Default)]
 struct Found {
     hashes: Mutex<BTreeSet<ContentHash>>,
     added: Notify,
+    repaired: AtomicU64,
 }
 
 impl Found {
@@ -89,15 +92,13 @@ impl Repairs {
     /// Starts repairing what is handed over.
     pub fn start(sources: RepairSources) -> Self {
         let found = Arc::new(Found::default());
-        let (counts_tx, counts) = watch::channel(RepairCounts::default());
         let (store, holdings) = (sources.store.clone(), sources.holdings.clone());
-        let task = tokio::spawn(run(sources, Arc::clone(&found), counts_tx).in_current_span());
+        let task = tokio::spawn(run(sources, Arc::clone(&found)).in_current_span());
         Self {
             inner: Arc::new(Inner {
                 found,
                 store,
                 holdings,
-                counts,
                 task: Mutex::new(Some(task)),
             }),
         }
@@ -125,9 +126,13 @@ impl Repairs {
         found.added.notify_one();
     }
 
-    /// The damaged copies, as last counted.
+    /// The damaged copies: every one found and not put right yet, whether it
+    /// waits, is being repaired or failed.
     pub fn counts(&self) -> RepairCounts {
-        *self.inner.counts.borrow()
+        RepairCounts {
+            damaged: self.inner.holdings.damaged_blobs(),
+            repaired: self.inner.found.repaired.load(Ordering::Relaxed),
+        }
     }
 
     /// Stops the task. Dropping the last handle does the same.
@@ -167,9 +172,8 @@ enum RepairError {
 
 /// Repairs each copy handed over, one at a time, and each that failed when
 /// its retry is due.
-async fn run(sources: RepairSources, found: Arc<Found>, counts: watch::Sender<RepairCounts>) {
+async fn run(sources: RepairSources, found: Arc<Found>) {
     let mut waiting: HashMap<ContentHash, Waiting> = HashMap::new();
-    let mut repaired = 0;
     loop {
         let next_retry = waiting.values().map(|waiting| waiting.retry_at).min();
         tokio::select! {
@@ -182,7 +186,7 @@ async fn run(sources: RepairSources, found: Arc<Found>, counts: watch::Sender<Re
             .filter(|(_, waiting)| waiting.retry_at <= now)
             .map(|(hash, _)| *hash)
             .collect();
-        let mut tries: Vec<(ContentHash, Failures)> = due
+        let mut tries: BTreeMap<ContentHash, Failures> = due
             .into_iter()
             .filter_map(|hash| {
                 waiting
@@ -190,19 +194,18 @@ async fn run(sources: RepairSources, found: Arc<Found>, counts: watch::Sender<Re
                     .map(|waiting| (hash, waiting.failures))
             })
             .collect();
-        // One found again while it waits keeps its place on the backoff.
-        tries.extend(
-            found
-                .take()
-                .into_iter()
-                .filter(|hash| !waiting.contains_key(hash))
-                .map(|hash| (hash, Failures::default())),
-        );
+        // One found again while it waits keeps its place on the backoff, and
+        // its failures.
+        for hash in found.take() {
+            if !waiting.contains_key(&hash) {
+                tries.entry(hash).or_default();
+            }
+        }
         for (hash, failures) in tries {
             match try_once(&sources, hash).await {
                 Ok(tried) => {
                     if matches!(tried, Tried::Repaired) {
-                        repaired += 1;
+                        found.repaired.fetch_add(1, Ordering::Relaxed);
                         tracing::info!(%hash, "a damaged copy was put right");
                     }
                     sources.holdings.repaired(hash);
@@ -214,10 +217,6 @@ async fn run(sources: RepairSources, found: Arc<Found>, counts: watch::Sender<Re
                 }
             }
         }
-        counts.send_replace(RepairCounts {
-            damaged: waiting.len(),
-            repaired,
-        });
     }
 }
 

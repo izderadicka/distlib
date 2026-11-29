@@ -180,6 +180,11 @@ impl Holdings {
         }
     }
 
+    /// How many blobs are recorded damaged and not put right yet.
+    pub fn damaged_blobs(&self) -> usize {
+        self.lock().damaged.len()
+    }
+
     /// Whether this node holds `item`, as last worked out.
     pub fn holds(&self, item: ItemId) -> bool {
         self.lock().held.contains(&item)
@@ -283,6 +288,7 @@ mod tests {
         holdings.damaged(text, &[item.id]);
         holdings.damaged(audio, &[item.id]);
         assert!(changes.has_changed().unwrap(), "damaged: a change");
+        assert_eq!(holdings.damaged_blobs(), 2);
         assert!(holdings.holds(item.id), "held and kept still");
         assert!(holdings.announced().is_empty());
 
