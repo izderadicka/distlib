@@ -21,6 +21,14 @@ Phase 7 ends when:
 *Five independent groups that the project does not run have founded a group, added items and kept
 it running for a month, and each one has been asked what got in its way.*
 
+### Who it is for
+
+**Always-on machines: home servers, NAS boxes and cloud VMs (Ivan).** The audience is self-hosters
+who already run services and keep them up. Laptops and desktops are not a target: a group of nodes
+going on and off all day churns availability, custody and emergency copies, and makes the group
+worse for everybody else. The site, README and demo say so plainly, and nothing in this phase is
+built for an occasional node.
+
 ### The problem this phase solves
 
 Most self-hosted programs need one curious person: `docker run`, and it is useful. distlib is
@@ -28,7 +36,8 @@ useful only to a **group** — one enthusiast has to persuade two to five friend
 every extra person who has to say yes divides the chance it happens. So this phase optimises two
 moments above everything else:
 
-1. **Trying it alone** — judging the program in five minutes, before asking anybody.
+1. **Trying it alone** — judging the program in five minutes on one's own server, before asking
+   anybody.
 2. **Inviting friends** — one person founds, the others paste one thing and are in.
 
 What exists today, read against those two moments:
@@ -38,7 +47,6 @@ What exists today, read against those two moments:
 | Try it alone | Build from source, or the image; two data dirs by hand (README quickstart) | Seven steps, TOML edits, and an empty library at the end. |
 | Found a group | `[consensus] core` written by hand, identical on every founder | A group of one core node works, but the founder still edits TOML to list itself. |
 | Admit a friend | Friend runs `whoami`, sends the id; a member runs `admit`, then `ticket`; friend runs `join`, `run` | Two round trips, all on the CLI. The UI cannot do it. |
-| First download | `min_pledge_bytes` (100 GB) must be pledged first | A trial on a laptop is refused until it pledges 100 GB. |
 | Find the project | The name `distlib` is already a well-known Python packaging library | Search results, package names and "the Python thing?" |
 
 ### Positioning — decided in discussion
@@ -97,7 +105,7 @@ The PR counts are estimates.
 Ivan renames the repository in GitHub settings between the two, so 7a-2's links point at the new
 name.
 
-### 7b — founding alone, inviting from the UI (3 PRs)
+### 7b — founding alone, inviting from the UI (2–3 PRs)
 
 - **7b-1 — `fellary found`.** Founds a group whose core is this node alone, writing its own core
   entry instead of asking for TOML; `run --found-group` with a hand-written core stays for groups
@@ -109,16 +117,13 @@ name.
   library: paste a ticket, see "waiting to be admitted", then "joined". May split in two, one PR
   per side.
   **Acceptance:** the e2e test admits and joins a second node through the browser alone.
-- **7b-3 — a trial pledge.** The founder chooses `min_pledge_bytes` at founding (`found --min-pledge`,
-  and the UI's first-run page), with the demo's small value documented as a trial setting, so that
-  trying the program on a laptop does not first need 100 GB. **Acceptance:** a group founded with a
-  1 GB minimum downloads after a 1 GB pledge.
-
 ### 7c — try it alone (1 PR)
 
 - **7c-1 — the demo.** `demo/compose.yaml` starts three nodes on one machine, founds the group,
-  admits the other two, pledges trial amounts and adds a few public-domain items (Project Gutenberg
+  admits the other two, pledges and adds a few public-domain items (Project Gutenberg
   books, a LibriVox audiobook, a short public-domain film), then prints the link to each node's UI.
+  It runs on the server the visitor would use for real, and sets a small `min_pledge_bytes` in
+  its own `[group]` section (founders can already set it), so the three nodes fit on one disk.
   One command, about five minutes, nothing to configure. The same script feeds 7e's screenshots.
   **Acceptance:** on a clean machine with Docker, `docker compose up` ends with three UIs showing the
   same library and an item downloadable from each.
@@ -126,7 +131,8 @@ name.
 ### 7d — the README as a front door (1 PR)
 
 - **7d-1.** One sentence on what Fellary is; a screenshot; the demo command; the Docker quickstart;
-  *why not Syncthing, Nextcloud, Calibre-web or BitTorrent* in a short paragraph each; what v1
+  *why not Syncthing, Nextcloud, Calibre-web or BitTorrent* in a short paragraph each; what a node
+  needs (an always-on machine with disk to pledge, not a laptop); what v1
   supports (6f's measured size) and what it does not. Build from source, the full CLI walk-through
   and the AI usage section move below, or to the site.
 
