@@ -8,7 +8,8 @@
 //! 5c-3a's: failures from two probers turn a member red on every node, and
 //! one prober's alone does not; check now probes a member at once. 5c-3b's:
 //! an expulsion with evidence names the failures, within `MAX_REASON`.
-//! 5f-4's: a pass clears only the failure of the item that passed.
+//! 5f-4's: a pass clears only the failure of the item that passed. 6b-1's:
+//! and only at the chunk the failure was recorded at.
 //!
 //! The founder adds a book; the second member, the only other with a weight,
 //! is its custodian and keeps it, and the founder probes it every second.
@@ -263,6 +264,62 @@ async fn a_custodian_fails_once_its_bytes_are_not_the_book_until_its_next_pass()
         )
         .await;
     }
+
+    for node in [founder, second, third] {
+        node.runtime.shutdown().await;
+    }
+}
+
+/// **A pass elsewhere in the item clears no failure** (C62, #242's gate 1).
+/// The custodian's copy is put right but for the chunk the founder recorded
+/// its failure at: the founder's random probes of other chunks pass, and its
+/// failure stays, so the copy still counts as missing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_elsewhere_in_the_item_leaves_a_failure_at_a_chunk_still_wrong() {
+    init_logging();
+    let dir = TempDir::new().unwrap();
+    let ([founder, second, third], book, blob) =
+        a_book_kept(dir.path(), &settings(), PLEDGES).await;
+
+    let bytes = second.bytes_of(blob);
+    let book_bytes = std::fs::read(&bytes).unwrap();
+    std::fs::write(&bytes, vec![0; book_bytes.len()]).unwrap();
+    let founders_failure = |failures: &[RecordedFailure]| {
+        failures
+            .iter()
+            .find(|recorded| {
+                (recorded.custodian, recorded.prober, recorded.item)
+                    == (second.id, founder.id, book)
+            })
+            .map(|recorded| recorded.failure.chunk)
+    };
+    let failures = until(
+        "the founder fails the custodian",
+        || founder.failures(),
+        |failures| founders_failure(failures).is_some(),
+    )
+    .await;
+    let chunk = founders_failure(&failures).unwrap();
+
+    let mut all_but_that_chunk = book_bytes.clone();
+    let start = usize::try_from(chunk * 1024).unwrap();
+    let end = (start + 1024).min(all_but_that_chunk.len());
+    all_but_that_chunk[start..end].fill(0);
+    std::fs::write(&bytes, &all_but_that_chunk).unwrap();
+
+    // Each read in between, so a clearing undone by the next failure is seen.
+    let passed_before = founder.probed().passed;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while founder.probed().passed < passed_before + 5 {
+            assert!(
+                founders_failure(&founder.failures().await).is_some(),
+                "a pass at another chunk cleared the founder's failure at chunk {chunk}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the founder passes five probes within a minute");
 
     for node in [founder, second, third] {
         node.runtime.shutdown().await;
