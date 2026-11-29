@@ -3399,6 +3399,11 @@ async fn a_raise_waits_for_a_voter_that_is_leaving_the_core() {
         m.is_member(&bystander_id)
     })
     .await;
+    // Proposed against what it has seen, so it must have seen the admission.
+    wait_for(&successor, "the successor to see the bystander", |m| {
+        m.is_member(&bystander_id)
+    })
+    .await;
     successor
         .node
         .propose(

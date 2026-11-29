@@ -420,7 +420,7 @@ async fn beat(beating: Beating, mut neighbours: watch::Receiver<usize>) {
         if let Some(address) = address {
             let changed_at = *changes.borrow_and_update();
             match statement
-                .holdings(&holdings.held(), changed_at, Instant::now())
+                .holdings(&holdings.announced(), changed_at, Instant::now())
                 .await
             {
                 Ok(stated) => {

@@ -28,7 +28,7 @@ use distlib_core::{
 };
 use distlib_custody::{
     COVERAGE_EVERY, Coverage, CoverageSources, Custody, CustodySources, PinManager, PinSources,
-    PledgedOnly, ProbeSources, Probes, Storage, StorageSources,
+    PledgedOnly, ProbeSources, Probes, RepairSources, Repairs, Storage, StorageSources,
 };
 use distlib_net::{
     AllowlistHooks, Blobs, BytePacer, Transport, allowlist, blobs::serving_events, build_endpoint,
@@ -262,6 +262,11 @@ impl Runtime {
         &self.keeping.probes
     }
 
+    /// What puts right a copy this node found damaged.
+    pub fn repairs(&self) -> &Repairs {
+        &self.keeping.repairs
+    }
+
     /// What keeps this node's custody in its blob store.
     pub fn pins(&self) -> &PinManager {
         &self.keeping.pins
@@ -321,6 +326,7 @@ impl Runtime {
         self.projection.shutdown();
         self.keeping.coverage.shutdown();
         self.keeping.probes.shutdown();
+        self.keeping.repairs.shutdown();
         self.keeping.pins.shutdown();
         self.keeping.custody.shutdown();
         if let Some(transfer_limits) = &self.transfer_limits {
@@ -467,6 +473,8 @@ struct Keeping {
     coverage: Coverage,
     /// Whether they hold it, a chunk at a time.
     probes: Probes,
+    /// Damaged copies put right from the others.
+    repairs: Repairs,
     pins: PinManager,
     /// `[storage] limit_bytes`, and the cache's eviction to stay within it.
     storage: Storage,
@@ -627,10 +635,19 @@ fn start_keeping(me: MemberId, inputs: &CustodyInputs<'_>) -> Keeping {
         holdings: inputs.catalogue.holdings().clone(),
         catalogue: inputs.catalogue.clone(),
     });
+    let repairs = Repairs::start(RepairSources {
+        me,
+        membership: inputs.node.subscribe(),
+        store: inputs.store.clone(),
+        blobs: inputs.blobs.clone(),
+        availability: inputs.availability.clone(),
+        holdings: inputs.catalogue.holdings().clone(),
+    });
     Keeping {
         custody,
         coverage,
         probes,
+        repairs,
         pins,
         storage,
     }
