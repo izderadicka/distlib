@@ -595,14 +595,16 @@ async fn copy_over(staged: &Path, data: &Path) -> std::result::Result<(), BoxErr
     Ok(())
 }
 
-/// The BLAKE3 hash of the file at `path`, off the runtime.
+/// The BLAKE3 hash of the file at `path`, off the runtime. Read, not mapped:
+/// a repair may shorten a store file while it is hashed, and a mapped page
+/// past its new end would kill the node (SIGBUS).
 async fn hash_of_file(
     path: &Path,
 ) -> std::result::Result<ContentHash, Box<dyn std::error::Error + Send + Sync>> {
     let path = path.to_owned();
     let hashed = tokio::task::spawn_blocking(move || {
         blake3::Hasher::new()
-            .update_mmap_rayon(&path)
+            .update_reader(std::fs::File::open(&path)?)
             .map(|hasher| hasher.finalize())
     })
     .await??;

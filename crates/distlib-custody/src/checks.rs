@@ -291,6 +291,18 @@ mod tests {
     }
 
     #[test]
+    fn progress_is_saved_in_its_golden_encoding() {
+        const GOLDEN: &str = r#"{"after":"0707070707070707070707070707070707070707070707070707070707070707","pass_started":1700000000000000,"last_pass_finished":null}"#;
+        let progress = Progress {
+            after: Some(hash(7)),
+            pass_started: Some(1_700_000_000_000_000),
+            last_pass_finished: None,
+        };
+        assert_eq!(serde_json::to_string(&progress).unwrap(), GOLDEN);
+        assert_eq!(serde_json::from_str::<Progress>(GOLDEN).unwrap(), progress);
+    }
+
+    #[test]
     fn a_check_waits_for_its_bytes_at_the_rate_and_at_least_a_second() {
         assert_eq!(paced(40_000_000, 20_000_000), Duration::from_secs(2));
         assert_eq!(paced(1_000, 20_000_000), CHECK_AT_MOST_EVERY);
