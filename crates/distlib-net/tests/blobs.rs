@@ -503,7 +503,8 @@ fn book() -> Vec<u8> {
 }
 
 /// An fs store under `dir` holding `bytes`, with one byte of its file
-/// flipped: the store, the hash and the store's file.
+/// flipped and a tail of junk after it: the store, the hash and the store's
+/// file.
 async fn damaged_store(
     dir: &std::path::Path,
     bytes: &[u8],
@@ -514,6 +515,7 @@ async fn damaged_store(
     let data = root.join("data").join(format!("{}.data", hash.to_hex()));
     let mut damaged = bytes.to_vec();
     damaged[40_000] ^= 1;
+    damaged.extend_from_slice(b"junk");
     std::fs::write(&data, &damaged).unwrap();
     (store, ContentHash::from_bytes(*hash.as_bytes()), data)
 }
@@ -532,6 +534,21 @@ async fn damaged_copy(
     }
     let blobs = Blobs::new(&store, &endpoint).with_files_in(&dir.join("blobs"));
     (blobs, hash, data)
+}
+
+/// How many repair staging files are beside `data`.
+fn staged(data: &std::path::Path) -> usize {
+    std::fs::read_dir(data.parent().unwrap())
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".repair")
+        })
+        .count()
 }
 
 /// A damaged copy is put right from the first provider whose copy verifies:
@@ -559,10 +576,7 @@ async fn a_damaged_copy_is_repaired_from_a_provider_whose_copy_verifies() {
     blobs.repair(hash, &[bad_id, good_id]).await.unwrap();
 
     assert_eq!(std::fs::read(&data).unwrap(), bytes);
-    assert!(
-        !data.with_extension("repair").exists(),
-        "nothing left staged"
-    );
+    assert_eq!(staged(&data), 0, "nothing left staged");
     blobs.export(hash, &target).await.unwrap();
     assert_eq!(std::fs::read(&target).unwrap(), bytes);
     bad_router.shutdown().await.unwrap();
@@ -584,10 +598,7 @@ async fn a_repair_nobody_can_serve_fails_and_keeps_the_damaged_copy() {
 
     assert!(matches!(failed, NetError::Repair { hash: failing, .. } if failing == hash));
     assert_eq!(std::fs::read(&data).unwrap(), damaged, "the copy is kept");
-    assert!(
-        !data.with_extension("repair").exists(),
-        "nothing left staged"
-    );
+    assert_eq!(staged(&data), 0, "nothing left staged");
     other_router.shutdown().await.unwrap();
 }
 

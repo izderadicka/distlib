@@ -461,16 +461,19 @@ impl Blobs {
             .files
             .as_ref()
             .ok_or_else(|| failed("this store keeps no files".into()))?;
-        let data = PathOptions::new(root).data_path(&to_blobs(hash));
-        // Beside the store's file, so the copy over it stays on one disk.
-        let staged = data.with_extension("repair");
-        let mut repaired = self.fetch_verified(hash, providers, &staged).await;
-        if repaired.is_ok() {
-            repaired = copy_over(&staged, &data).await;
-        }
-        // Best effort: the error being returned is the one worth reading.
-        let _ = tokio::fs::remove_file(&staged).await;
-        repaired.map_err(failed)
+        let paths = PathOptions::new(root);
+        let data = paths.data_path(&to_blobs(hash));
+        // Beside the store's file, so the copy over it stays on one disk; one
+        // of its own, so two repairs at once do not share it. Removed when
+        // dropped.
+        let staged = tempfile::Builder::new()
+            .suffix(".repair")
+            .tempfile_in(&paths.data_path)
+            .map_err(|error| failed(Box::new(error)))?;
+        self.fetch_verified(hash, providers, staged.path())
+            .await
+            .map_err(failed)?;
+        copy_over(staged.path(), &data).await.map_err(failed)
     }
 
     /// Fetches `hash` into `staged` from the first of `providers` whose copy
@@ -543,13 +546,15 @@ impl Blobs {
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// Copies `staged` over the store's file `data`, in place, and syncs it.
+/// Copies `staged` over the store's file `data`, in place, cut to its
+/// length, and syncs it.
 async fn copy_over(staged: &Path, data: &Path) -> std::result::Result<(), BoxError> {
     let (staged, data) = (staged.to_owned(), data.to_owned());
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
         let mut from = std::fs::File::open(&staged)?;
         let mut into = std::fs::OpenOptions::new().write(true).open(&data)?;
-        std::io::copy(&mut from, &mut into)?;
+        let length = std::io::copy(&mut from, &mut into)?;
+        into.set_len(length)?;
         into.sync_all()
     })
     .await??;
