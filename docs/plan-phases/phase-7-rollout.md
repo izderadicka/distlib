@@ -1,0 +1,181 @@
+# Phase 7 — Roll-out
+
+Sequencing plan for a phase §9 does not have: getting the first groups to run the program. Written
+before any code, and revised in place if a PR proves part of it wrong — an entry that turned out to
+be mistaken is more useful corrected than deleted.
+
+---
+
+## Context
+
+**Status: preliminary; proposed, not yet agreed with Ivan.** Phase 6 makes v1 safe to rely on;
+nothing makes anybody run it. This phase is the work between a release that is ready and a handful
+of groups using it, and the feedback loop with them.
+
+The budget is **zero money** (Ivan): GitHub Pages, GitHub Discussions, GitHub Releases and ghcr.io,
+nothing paid. A domain is optional and comes last, if ever. Like the rest of the project, the work
+is done with coding agents and is part of that exercise.
+
+Phase 7 ends when:
+
+*Five independent groups that the project does not run have founded a group, added items and kept
+it running for a month, and each one has been asked what got in its way.*
+
+### The problem this phase solves
+
+Most self-hosted programs need one curious person: `docker run`, and it is useful. distlib is
+useful only to a **group** — one enthusiast has to persuade two to five friends to run a node, and
+every extra person who has to say yes divides the chance it happens. So this phase optimises two
+moments above everything else:
+
+1. **Trying it alone** — judging the program in five minutes, before asking anybody.
+2. **Inviting friends** — one person founds, the others paste one thing and are in.
+
+What exists today, read against those two moments:
+
+| Moment | Today | Friction |
+|---|---|---|
+| Try it alone | Build from source, or the image; two data dirs by hand (README quickstart) | Seven steps, TOML edits, and an empty library at the end. |
+| Found a group | `[consensus] core` written by hand, identical on every founder | A group of one core node works, but the founder still edits TOML to list itself. |
+| Admit a friend | Friend runs `whoami`, sends the id; a member runs `admit`, then `ticket`; friend runs `join`, `run` | Two round trips, all on the CLI. The UI cannot do it. |
+| First download | `min_pledge_bytes` (100 GB) must be pledged first | A trial on a laptop is refused until it pledges 100 GB. |
+| Find the project | The name `distlib` is already a well-known Python packaging library | Search results, package names and "the Python thing?" |
+
+### Positioning — decided in discussion
+
+- **The name is Fellary** — *fellow(ship)* + *(libr)ary* (Ivan). Free on crates.io; the GitHub
+  account `fellary` is a dormant user (one repo, 2018), so the repository stays
+  `izderadicka/fellary` and the image `ghcr.io/izderadicka/fellary`. An org can come later;
+  GitHub redirects a moved repository.
+- **The protocol is renamed with it (Ivan):** nobody runs a group yet, so group ids, item ids and
+  signatures change now, while it is free, rather than carry `distlib` in every signature forever.
+- **Legitimate collections lead the framing.** "Share books and video in a closed group with no
+  server" reads as a private piracy tool and draws the wrong users, hostile comments and legal
+  attention. The site and README talk about DRM-free purchases, family media and home video,
+  public-domain libraries, a club's archive.
+- **Two pitches are tested, not argued:** *a library your friends keep together* (the media
+  angle), and *your friends' servers are your off-site backup, and the system proves they hold your
+  files* (custody — for backup-minded self-hosters and data hoarders). Both lead the same site; the
+  launch posts try each and the one that gets answers wins the front page.
+- **The AI origin stays disclosed, below the pitch.** Honest disclosure, the design documents and
+  the reviewed PR history are an asset with this audience, presented as engineering rather than as a
+  disclaimer before the first sentence.
+
+### Open questions — for Ivan
+
+- **Q1 — rename before or after v1?** Proposed: **7a before phase 6's first tag (6g-5)**, so v1,
+  its image and its documents are Fellary from the start. It touches nearly every file, so it
+  lands between two phase-6 PRs, not beside one.
+- **Q2 — how far does inviting go in the UI?** Proposed in 7b; the ticket stays directions, not a
+  credential (§4.3), so an invite is still two messages.
+- **Q3 — site generator.** Proposed: hand-written static HTML and CSS in `site/`, no build step.
+  Alternatives: Zola (one Rust binary, Markdown pages, worth it once there are more than a few
+  pages) or the existing Svelte toolchain (no new tool, but a JavaScript build for a mostly text
+  site).
+
+---
+
+## Sub-phases
+
+Each PR ends compiling, tested, and demonstrable by hand. One PR at a time, review before the next.
+The PR counts are estimates.
+
+### 7a — the rename to Fellary (2 PRs)
+
+- **7a-1 — names, no protocol change.** Crate directories and names (`fellary-core`, …), the
+  binary (`fellary`), the `FELLARY_*` environment variables, the Dockerfile and its labels, the
+  image name in the release workflow, scripts, UI text and the documents. Historical documents
+  (`distlib-plan.md`, reviews, deltas) keep the old name where they quote the past, and say once at
+  the top that distlib is now Fellary. Existing data dirs keep working. **Acceptance:** `git grep
+  -i distlib` finds only the protocol constants and the historical notes.
+- **7a-2 — protocol tags.** Signing domains, hash tags (group id, item fingerprint, catalogue,
+  availability, custody) and ALPNs move from `distlib.*` / `distlib/*` to `fellary.*` / `fellary/*`;
+  the ticket prefix `distlib1` becomes `fellary1`. Every golden encoding test changes in this PR;
+  a delta row records that existing groups are not readable. **Acceptance:** `git grep -i distlib`
+  finds only the historical notes.
+
+Ivan renames the repository in GitHub settings between the two, so 7a-2's links point at the new
+name.
+
+### 7b — founding alone, inviting from the UI (3 PRs)
+
+- **7b-1 — `fellary found`.** Founds a group whose core is this node alone, writing its own core
+  entry instead of asking for TOML; `run --found-group` with a hand-written core stays for groups
+  that start with several voters. Promotion to core later is what exists today.
+  **Acceptance:** `init`, `found`, `ticket` on a fresh data dir, no file edited.
+- **7b-2 — invite in the UI.** The UI has no members page and no first-run page yet; the Node page
+  gets *Invite*: paste the friend's id (or the line `whoami` prints), name them, admit, and the page
+  shows the ticket to send back. A node in no group opens on a new first-run page instead of the
+  library: paste a ticket, see "waiting to be admitted", then "joined". May split in two, one PR
+  per side.
+  **Acceptance:** the e2e test admits and joins a second node through the browser alone.
+- **7b-3 — a trial pledge.** The founder chooses `min_pledge_bytes` at founding (`found --min-pledge`,
+  and the UI's first-run page), with the demo's small value documented as a trial setting, so that
+  trying the program on a laptop does not first need 100 GB. **Acceptance:** a group founded with a
+  1 GB minimum downloads after a 1 GB pledge.
+
+### 7c — try it alone (1 PR)
+
+- **7c-1 — the demo.** `demo/compose.yaml` starts three nodes on one machine, founds the group,
+  admits the other two, pledges trial amounts and adds a few public-domain items (Project Gutenberg
+  books, a LibriVox audiobook, a short public-domain film), then prints the link to each node's UI.
+  One command, about five minutes, nothing to configure. The same script feeds 7e's screenshots.
+  **Acceptance:** on a clean machine with Docker, `docker compose up` ends with three UIs showing the
+  same library and an item downloadable from each.
+
+### 7d — the README as a front door (1 PR)
+
+- **7d-1.** One sentence on what Fellary is; a screenshot; the demo command; the Docker quickstart;
+  *why not Syncthing, Nextcloud, Calibre-web or BitTorrent* in a short paragraph each; what v1
+  supports (6f's measured size) and what it does not. Build from source, the full CLI walk-through
+  and the AI usage section move below, or to the site.
+
+### 7e — the website on GitHub Pages (2 PRs)
+
+- **7e-1 — the site.** `site/` (Q3), published at `izderadicka.github.io/fellary` by a workflow on
+  pushes to master that touch it. Pages: the landing page (pitch, screenshot, demo command, the two
+  framings), *how it works* (membership log, custody, probes — told for a self-hoster, linking to
+  the design), *get started* (the demo, a real group, Docker, binaries), the founding guide and
+  runbook from 6g-6, an FAQ (what it is not, legal use, the AI origin, why no central server) and
+  a link to Discussions. Light and dark, readable on a phone, no tracking, no external fonts.
+- **7e-2 — screenshots that stay true.** A Playwright script, beside the UI's e2e tests, drives the
+  demo cluster and writes the site's screenshots and a short GIF, so a UI change is a re-run rather
+  than a stale picture.
+
+### 7f — a place to talk (1 PR)
+
+- **7f-1.** GitHub Discussions on (Ivan, in settings), with categories for questions, groups
+  running Fellary, and ideas; issue templates for bugs (version, platform, `fellary status`) and
+  for "what got in your way"; `CONTRIBUTING.md` saying how the project is built with agents and how
+  a change is reviewed; `SECURITY.md` with a private reporting route. A Matrix room only if Ivan
+  wants to staff it.
+
+### 7g — the launch (no code; drafts in `docs/launch/`)
+
+Ordered so that each step's feedback is fixed before the next, larger audience sees it:
+
+1. **Soft launch, the iroh community** (n0's Discord, its showcase): a warm, technical audience;
+   collect the onboarding pain and fix it.
+2. **A design post for This Week in Rust and r/rust:** the signed membership log folded the same
+   on every node, custody by rendezvous hashing and probes — the engineering, not the product.
+3. **v1 launch day:** a Show HN, and posts in r/selfhosted and r/DataHoarder — each with the demo
+   command, the GIF, and its own framing (the library for the first two, custody for the third).
+   Each community's current rules are read first; r/selfhosted's on AI-built projects especially.
+4. **The selfh.st newsletter,** submitted on launch day.
+5. **Later:** awesome-selfhosted, once the project is old enough for its listing rules; the app
+   catalogues (Unraid, YunoHost, Umbrel, CasaOS) once the image and config are stable, each one
+   install button for its own audience.
+
+Each early group is talked to directly, and what got in its way is an issue. A short account of
+how one group uses Fellary is worth more on the site than any feature list.
+
+---
+
+## Verification
+
+Code PRs, as in phase 6: `cargo fmt --all`, `cargo clippy --workspace --all-targets --all-features
+-- -D warnings`, `cargo test-all`, and for UI PRs `npm run check`, `npx vitest run` and
+`npm run e2e`. 7c and 7e are also checked by hand on a clean machine. The site is checked at phone
+width and in both themes, and its links by a link checker in its workflow.
+
+At the end of the phase: the five groups of the acceptance, and what each said, recorded here.
