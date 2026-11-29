@@ -2509,12 +2509,33 @@ fn parse<T: for<'de> Deserialize<'de>>(params: Option<Value>) -> Result<T, Error
 
 #[cfg(test)]
 mod tests {
-    use std::net::SocketAddr;
+    use std::{net::SocketAddr, time::Duration};
 
     use distlib_consensus::{SignedEvent, Timestamp};
     use distlib_core::GroupSettings;
 
     use super::*;
+
+    #[test]
+    fn the_checks_block_has_its_golden_encoding() {
+        let at = |micros| UNIX_EPOCH + Duration::from_micros(micros);
+        let status = CheckStatus {
+            pass_started: Some(at(1_700_000_000_000_000)),
+            last_pass_finished: None,
+        };
+        assert_eq!(
+            checks_block(status).to_string(),
+            r#"{"last_pass_finished_at":null,"pass_started_at":1700000000000000}"#
+        );
+        let status = CheckStatus {
+            last_pass_finished: Some(at(1_600_000_000_000_000)),
+            ..status
+        };
+        assert_eq!(
+            checks_block(status).to_string(),
+            r#"{"last_pass_finished_at":1600000000000000,"pass_started_at":1700000000000000}"#
+        );
+    }
 
     /// A group founded by `founders`: each a key, a display name and an
     /// address.
