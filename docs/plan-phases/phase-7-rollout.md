@@ -146,8 +146,16 @@ command beyond starting the node.
   supports (6f's measured size) and what it does not. Build from source, the full CLI walk-through
   and the AI usage section move below, or to the site.
 
-### 7e — the website on GitHub Pages (2 PRs)
+### 7e — the website on GitHub Pages (3 PRs)
 
+- **7e-0 — the logo and the mascot.** Personality, as the Octocat gives GitHub and Ferris gives
+  Rust. Proposed: **a hedgehog carrying books on its spines** — every spike keeps a copy, which is
+  custody as a character; homely and burrow-dwelling without borrowing Tolkien's imagery; nobody's
+  mascot yet. Alternatives: a ring of book spines leaning on each other, a lantern passed between
+  hands, an "F" built from books on a shelf. Two forms: the full mascot for the site, README and
+  posts, and a reduced mark that reads at 16 px for the favicon, the GitHub avatar and app icons.
+  Hand-drawn SVG, no budget, and drawn so 7e-1 can animate it. Two or three sketches go to Ivan
+  before one is finished. **Acceptance:** the mark is legible at 16 px and in both themes.
 - **7e-1 — the site.** `site/`, published at `izderadicka.github.io/fellary` by a workflow on
   pushes to master that touch it. Pages: the landing page (pitch, screenshot, demo command, the two
   framings), *how it works* (membership log, custody, probes — told for a self-hoster, linking to
@@ -160,7 +168,8 @@ command beyond starting the node.
   copy up; a probe going out and coming back red; sections that reveal on scroll. Inline SVG with
   CSS animations, a few lines of JavaScript where scroll or timing needs it. Under
   `prefers-reduced-motion` everything is still and still makes sense. Light and dark, readable on a
-  phone, fast on a slow connection, no tracking, fonts served from the site itself.
+  phone, fast on a slow connection, no tracking, fonts served from the site itself. The hero's
+  custody animation can be the mascot collecting an item's copies. A press page holds 7g's kit.
 - **7e-2 — screenshots that stay true.** A Playwright script, beside the UI's e2e tests, drives the
   demo cluster and writes the site's screenshots and a short GIF, so a UI change is a re-run rather
   than a stale picture.
@@ -174,6 +183,32 @@ command beyond starting the node.
   wants to staff it.
 
 ### 7g — the launch (no code; drafts in `docs/launch/`)
+
+#### The PR strategy — simple, and the same everywhere
+
+- **One message,** the first line of the README, the site's hero and every post:
+  *Fellary — a library you and your friends keep together. No server, no company, no account.*
+  Raft and custody are for whoever clicks, not for the first sentence.
+- **Two stories, kept apart.** For self-hosters, the problem: friends sharing their collections
+  without a central server or a company, and the program checking that everybody holds what they
+  promised. For developers, the making: one person and coding agents building a real distributed
+  system — Raft, peer to peer, signed membership, hundreds of reviewed PRs, a design document and
+  its deltas — what worked and what did not. Most AI-built projects are toys; this one shows its
+  work, which also answers "was this vibe-coded?" before it is asked. Product posts go to
+  self-hosters, the making to developers; mixed, each muddies the other.
+- **A steady rhythm, not one big bang.** Before the launch, short progress notes in the iroh
+  community and a building-in-public thread on Mastodon or Bluesky; launch week as below; after it,
+  one post a month — a release note with a GIF, how a group uses Fellary, or an essay on building
+  it with agents. The essays may travel further than the product.
+- **A real voice.** First person, by Ivan, honest about what is rough. Every comment in a launch
+  thread answered within the first day. No hype words — no "revolutionary", no "decentralised
+  future" — only concrete claims: "survives a member disappearing", "proves your friends hold your
+  files". The mascot signs every release note.
+- **A kit, made once:** the logo and mascot, a 30-second GIF of the demo, three screenshots, a
+  one-paragraph description and the one-line message, on the site's press page.
+- **Measured by groups, not stars:** groups that post in Discussions, and their issues.
+
+#### The order
 
 Ordered so that each step's feedback is fixed before the next, larger audience sees it:
 
