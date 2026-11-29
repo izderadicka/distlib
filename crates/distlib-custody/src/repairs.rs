@@ -16,7 +16,7 @@ use distlib_sync::{Availability, Holdings, availability::ask_order};
 use serde::Serialize;
 use thiserror::Error;
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{Notify, watch},
     task::JoinHandle,
     time::Instant,
 };
@@ -55,7 +55,7 @@ pub struct Repairs {
 
 #[derive(Debug)]
 struct Inner {
-    found: mpsc::Sender<ContentHash>,
+    found: Arc<Found>,
     /// Which items a damaged blob is a file of, to withhold them at once.
     store: Store,
     holdings: Holdings,
@@ -71,17 +71,27 @@ impl Drop for Inner {
     }
 }
 
-/// How many damaged copies may wait to be handed over; more are dropped, and
-/// found again by the next look at them.
-const FOUND_WAITING: usize = 64;
+/// Damaged copies handed over and not tried yet: each once, however often
+/// it is found.
+#[derive(Debug, Default)]
+struct Found {
+    hashes: Mutex<BTreeSet<ContentHash>>,
+    added: Notify,
+}
+
+impl Found {
+    fn take(&self) -> BTreeSet<ContentHash> {
+        std::mem::take(&mut *self.hashes.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
 
 impl Repairs {
     /// Starts repairing what is handed over.
     pub fn start(sources: RepairSources) -> Self {
-        let (found, found_rx) = mpsc::channel(FOUND_WAITING);
+        let found = Arc::new(Found::default());
         let (counts_tx, counts) = watch::channel(RepairCounts::default());
         let (store, holdings) = (sources.store.clone(), sources.holdings.clone());
-        let task = tokio::spawn(run(sources, found_rx, counts_tx).in_current_span());
+        let task = tokio::spawn(run(sources, Arc::clone(&found), counts_tx).in_current_span());
         Self {
             inner: Arc::new(Inner {
                 found,
@@ -106,9 +116,13 @@ impl Repairs {
                 Vec::new()
             });
         self.inner.holdings.damaged(hash, &items);
-        if self.inner.found.try_send(hash).is_err() {
-            tracing::debug!(%hash, "too many damaged copies waiting; this one is left for the next look");
-        }
+        let found = &self.inner.found;
+        found
+            .hashes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(hash);
+        found.added.notify_one();
     }
 
     /// The damaged copies, as last counted.
@@ -153,45 +167,51 @@ enum RepairError {
 
 /// Repairs each copy handed over, one at a time, and each that failed when
 /// its retry is due.
-async fn run(
-    sources: RepairSources,
-    mut found: mpsc::Receiver<ContentHash>,
-    counts: watch::Sender<RepairCounts>,
-) {
+async fn run(sources: RepairSources, found: Arc<Found>, counts: watch::Sender<RepairCounts>) {
     let mut waiting: HashMap<ContentHash, Waiting> = HashMap::new();
     let mut repaired = 0;
     loop {
         let next_retry = waiting.values().map(|waiting| waiting.retry_at).min();
-        let (hash, failures) = tokio::select! {
-            hash = found.recv() => {
-                let Some(hash) = hash else { return };
-                if waiting.contains_key(&hash) { continue; }
-                (hash, Failures::default())
-            }
-            () = tokio::time::sleep_until(next_retry.unwrap_or_else(Instant::now)), if next_retry.is_some() => {
-                let Some(hash) = waiting
-                    .iter()
-                    .min_by_key(|(_, waiting)| waiting.retry_at)
-                    .map(|(hash, _)| *hash)
-                else {
-                    continue;
-                };
-                let failures = waiting.remove(&hash).map(|waiting| waiting.failures).unwrap_or_default();
-                (hash, failures)
-            }
-        };
-        match try_once(&sources, hash).await {
-            Ok(tried) => {
-                if matches!(tried, Tried::Repaired) {
-                    repaired += 1;
-                    tracing::info!(%hash, "a damaged copy was put right");
+        tokio::select! {
+            () = found.added.notified() => {}
+            () = tokio::time::sleep_until(next_retry.unwrap_or_else(Instant::now)), if next_retry.is_some() => {}
+        }
+        let now = Instant::now();
+        let due: Vec<ContentHash> = waiting
+            .iter()
+            .filter(|(_, waiting)| waiting.retry_at <= now)
+            .map(|(hash, _)| *hash)
+            .collect();
+        let mut tries: Vec<(ContentHash, Failures)> = due
+            .into_iter()
+            .filter_map(|hash| {
+                waiting
+                    .remove(&hash)
+                    .map(|waiting| (hash, waiting.failures))
+            })
+            .collect();
+        // One found again while it waits keeps its place on the backoff.
+        tries.extend(
+            found
+                .take()
+                .into_iter()
+                .filter(|hash| !waiting.contains_key(hash))
+                .map(|hash| (hash, Failures::default())),
+        );
+        for (hash, failures) in tries {
+            match try_once(&sources, hash).await {
+                Ok(tried) => {
+                    if matches!(tried, Tried::Repaired) {
+                        repaired += 1;
+                        tracing::info!(%hash, "a damaged copy was put right");
+                    }
+                    sources.holdings.repaired(hash);
                 }
-                sources.holdings.repaired(hash);
-            }
-            Err(error) => {
-                let (failures, retry_at) = failures.one_more(Instant::now());
-                tracing::warn!(%hash, %error, "could not put a damaged copy right; it is kept, and tried again");
-                waiting.insert(hash, Waiting { failures, retry_at });
+                Err(error) => {
+                    let (failures, retry_at) = failures.one_more(Instant::now());
+                    tracing::warn!(%hash, %error, "could not put a damaged copy right; it is kept, and tried again");
+                    waiting.insert(hash, Waiting { failures, retry_at });
+                }
             }
         }
         counts.send_replace(RepairCounts {
