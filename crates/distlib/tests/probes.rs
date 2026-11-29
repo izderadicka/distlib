@@ -159,18 +159,18 @@ async fn add_a_book(founder: &Node, second: &Node, dir: &Path) -> (ItemId, Conte
     add_a_book_called("Dune", founder, second, dir).await
 }
 
-/// [`add_a_book`], the book called `title`.
+/// `adder` adds a book called `title`, which it and `other` have projected.
 async fn add_a_book_called(
     title: &str,
-    founder: &Node,
-    second: &Node,
+    adder: &Node,
+    other: &Node,
     dir: &Path,
 ) -> (ItemId, ContentHash) {
-    founder.runtime.catalogue().ready().await;
+    adder.runtime.catalogue().ready().await;
     let file = dir.join(format!("{title}.epub"));
     let line = format!("{title}\n");
     std::fs::write(&file, line.repeat(BOOK / line.len())).unwrap();
-    let added = api(&founder.runtime, &founder.key)
+    let added = api(&adder.runtime, &adder.key)
         .call(
             "library.add",
             Some(json!({ "kind": "ebook", "files": [&file], "title": title })),
@@ -178,9 +178,9 @@ async fn add_a_book_called(
         .await
         .unwrap();
     let book: ItemId = serde_json::from_value(added["item_id"].clone()).unwrap();
-    until_projected(&founder.runtime, book, 1, "the founder").await;
-    until_projected(&second.runtime, book, 1, "the second member").await;
-    let stored = founder.runtime.store().item(book).await.unwrap().unwrap();
+    until_projected(&adder.runtime, book, 1, "the adder").await;
+    until_projected(&other.runtime, book, 1, "the other member").await;
+    let stored = adder.runtime.store().item(book).await.unwrap().unwrap();
     (book, *stored.item.files.keys().next().unwrap())
 }
 
@@ -480,33 +480,43 @@ async fn a_failed_copy_that_was_the_last_real_one_gets_an_emergency_copy() {
 const CHUNK: u64 = 500;
 
 /// The custodian's copy is wrong in one chunk of the book's 977, and the
-/// third member has recorded a failure there. Random probes would come to that
-/// chunk once in 977; the founder's suspect share re-checks it in seconds,
-/// fails it too, and records its own failure at it.
+/// third member, the book's creator, has recorded a failure there. The
+/// founder pledges nothing, so it holds no copy and makes no random probe: its
+/// only probe of the book is its suspect share's re-check, which fails at that
+/// chunk and records its own failure there. The third's probes are stopped,
+/// as a random one failing elsewhere in the chunk's group of 16 would record
+/// that chunk instead (seen on CI).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failure_another_member_recorded_is_rechecked_at_its_chunk() {
     init_logging();
     let dir = TempDir::new().unwrap();
-    let ([founder, second, third], book, blob) =
-        a_book_kept(dir.path(), &settings(), PLEDGES).await;
+    let [founder, second, third] =
+        three_nodes(dir.path(), &settings(), [0, 100 * GB, 100 * GB]).await;
+    let (book, blob) = add_a_book_called("Dune", &third, &second, dir.path()).await;
+    until(
+        "the custodian holds the book",
+        || async { second.runtime.catalogue().holdings().holds(book) },
+        |held| *held,
+    )
+    .await;
+    third.runtime.probes().shutdown();
 
-    let bytes = second.bytes_of(blob);
-    let mut book_bytes = std::fs::read(&bytes).unwrap();
-    let start = usize::try_from(CHUNK * 1024).unwrap();
-    book_bytes[start..start + 1024].fill(0);
-    std::fs::write(&bytes, &book_bytes).unwrap();
     let failure = ProbeFailure {
         blob,
         chunk: CHUNK,
         in_a_row: 1,
     };
-    third.runtime.catalogue().ready().await;
     third
         .runtime
         .catalogue()
         .record_probe_failure(second.id, book, &failure)
         .await
         .unwrap();
+    let bytes = second.bytes_of(blob);
+    let mut book_bytes = std::fs::read(&bytes).unwrap();
+    let start = usize::try_from(CHUNK * 1024).unwrap();
+    book_bytes[start..start + 1024].fill(0);
+    std::fs::write(&bytes, &book_bytes).unwrap();
 
     until(
         "the founder fails the custodian at that chunk",
@@ -519,6 +529,10 @@ async fn a_failure_another_member_recorded_is_rechecked_at_its_chunk() {
         },
     )
     .await;
+    assert!(
+        !founder.runtime.catalogue().holdings().holds(book),
+        "the founder probes only what others recorded"
+    );
 
     for node in [founder, second, third] {
         node.runtime.shutdown().await;

@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary.** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -79,6 +79,12 @@ The PR counts are estimates.
   on master (run 46161478067): the founder never recorded the failure at the chunk. Diagnose timing,
   selection or propagation from the log, capture a deterministic regression, and get green CI on
   the exact candidate. If the cause is gate 1's evidence clearing, the fix moves into 6b-1.
+  *Done:* not gate 1's clearing, and not a production fault. A probe verifies a whole group of
+  16 chunks, so the founder's random probe failed at chunk 509, next to the test's 500; the third's
+  random probes did too, and its record at 509 replaced the one the test wrote. Every re-check then
+  went to 509. The test now has the book added by the third, and the founder pledges nothing:
+  it holds no copy, so its only probe of the book is the re-check, and the third's probes are
+  stopped before the failure is written.
 
 ### 6b — gate 1: verified repair and accurate hand-off evidence (3 PRs)
 
