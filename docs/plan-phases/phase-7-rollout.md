@@ -155,7 +155,17 @@ command beyond starting the node.
   hands, an "F" built from books on a shelf. Two forms: the full mascot for the site, README and
   posts, and a reduced mark that reads at 16 px for the favicon, the GitHub avatar and app icons.
   Hand-drawn SVG, no budget, and drawn so 7e-1 can animate it. Two or three sketches go to Ivan
-  before one is finished. **Acceptance:** the mark is legible at 16 px and in both themes.
+  before one is finished.
+  **Chosen: the hedgehog (Ivan).** Its origin story is true and goes on the site's About page: it is
+  modelled on the hedgehogs that come to Ivan's garden at night and eat the cat food on the
+  terrace — cute, liked, and leaving something behind. Ivan's photos of them are the reference for
+  the sketches. What the mascot stands for, and what the group is:
+  - **a common interest** — they come for the same thing, and share it;
+  - **beings together** — a group, not a crowd of strangers;
+  - **each one independent** — its own keypair, its own node, its own life;
+  - **working together** — every one keeps copies for the others;
+  - **trusted and liked** — welcome guests, not anonymous peers;
+  - **long term** — they come back night after night, as the library is kept year after year. **Acceptance:** the mark is legible at 16 px and in both themes.
 - **7e-1 — the site.** `site/`, published at `izderadicka.github.io/fellary` by a workflow on
   pushes to master that touch it. Pages: the landing page (pitch, screenshot, demo command, the two
   framings), *how it works* (membership log, custody, probes — told for a self-hoster, linking to
