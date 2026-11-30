@@ -27,8 +27,9 @@ use distlib_core::{
     Config, ContentHash, DataDir, Event, MemberId, NodeAddr, TransferConfig, identity::member_id,
 };
 use distlib_custody::{
-    COVERAGE_EVERY, Coverage, CoverageSources, Custody, CustodySources, PinManager, PinSources,
-    PledgedOnly, ProbeSources, Probes, RepairSources, Repairs, Storage, StorageSources,
+    COVERAGE_EVERY, CheckSources, Checks, Coverage, CoverageSources, Custody, CustodySources,
+    PinManager, PinSources, PledgedOnly, ProbeSources, Probes, RepairSources, Repairs, Storage,
+    StorageSources,
 };
 use distlib_net::{
     AllowlistHooks, Blobs, BytePacer, Transport, allowlist, blobs::serving_events, build_endpoint,
@@ -181,6 +182,7 @@ impl Runtime {
                 blobs: &media,
                 events: tasks.events(),
                 config,
+                data_dir,
             },
         );
 
@@ -262,6 +264,11 @@ impl Runtime {
         &self.keeping.probes
     }
 
+    /// What reads back the copies this node keeps.
+    pub fn checks(&self) -> &Checks {
+        &self.keeping.checks
+    }
+
     /// What puts right a copy this node found damaged.
     pub fn repairs(&self) -> &Repairs {
         &self.keeping.repairs
@@ -326,6 +333,7 @@ impl Runtime {
         self.projection.shutdown();
         self.keeping.coverage.shutdown();
         self.keeping.probes.shutdown();
+        self.keeping.checks.shutdown();
         self.keeping.repairs.shutdown();
         self.keeping.pins.shutdown();
         self.keeping.custody.shutdown();
@@ -462,6 +470,8 @@ struct CustodyInputs<'a> {
     events: &'a broadcast::Sender<Event>,
     /// For the storage limit, the fetches at once, and the beat interval.
     config: &'a Config,
+    /// Where the checks of kept copies save how far they have got.
+    data_dir: &'a DataDir,
 }
 
 /// What keeps this node's custody: working it out, keeping it within the
@@ -475,6 +485,8 @@ struct Keeping {
     probes: Probes,
     /// Damaged copies put right from the others.
     repairs: Repairs,
+    /// Kept copies read back, a damaged one handed to `repairs`.
+    checks: Checks,
     pins: PinManager,
     /// `[storage] limit_bytes`, and the cache's eviction to stay within it.
     storage: Storage,
@@ -635,6 +647,21 @@ fn start_keeping(me: MemberId, inputs: &CustodyInputs<'_>) -> Keeping {
         holdings: inputs.catalogue.holdings().clone(),
         catalogue: inputs.catalogue.clone(),
     });
+    let (repairs, checks) = start_repairs(me, inputs);
+    Keeping {
+        custody,
+        coverage,
+        probes,
+        repairs,
+        checks,
+        pins,
+        storage,
+    }
+}
+
+/// What puts this node's damaged copies right, and what reads its kept
+/// copies back to find them.
+fn start_repairs(me: MemberId, inputs: &CustodyInputs<'_>) -> (Repairs, Checks) {
     let repairs = Repairs::start(RepairSources {
         me,
         membership: inputs.node.subscribe(),
@@ -643,14 +670,13 @@ fn start_keeping(me: MemberId, inputs: &CustodyInputs<'_>) -> Keeping {
         availability: inputs.availability.clone(),
         holdings: inputs.catalogue.holdings().clone(),
     });
-    Keeping {
-        custody,
-        coverage,
-        probes,
-        repairs,
-        pins,
-        storage,
-    }
+    let checks = Checks::start(CheckSources {
+        blobs: inputs.blobs.clone(),
+        repairs: repairs.clone(),
+        progress_file: inputs.data_dir.checks_file(),
+        percent_per_week: inputs.config.storage.check_percent_per_week,
+    });
+    (repairs, checks)
 }
 
 async fn open_blobs(

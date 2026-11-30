@@ -27,7 +27,7 @@ bao-tree = { workspace = true }
 tokio = { workspace = true }
 # Checking an export against its hash: `mmap` and `rayon` hash a large file in
 # parallel without reading it into memory.
-blake3 = { workspace = true, features = ["mmap", "rayon"] }
+blake3 = { workspace = true }
 # `StreamExt` over the downloader's progress stream.
 futures-lite = { workspace = true }
 # A staging file of its own for each repair, removed when it is dropped.

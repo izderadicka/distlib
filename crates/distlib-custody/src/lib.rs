@@ -4,6 +4,7 @@
 //! Nothing here is stored: custody is a function of the log's members and
 //! pledges and the catalogue's items, computed again at every start.
 
+mod checks;
 mod coverage;
 mod emergency;
 mod failed_copies;
@@ -33,6 +34,7 @@ use tokio::{
 };
 use tracing::Instrument as _;
 
+pub use checks::{CheckSources, CheckStatus, Checks};
 pub use coverage::{COVERAGE_EVERY, Coverage, CoverageSources, MemberCoverage};
 pub use pins::{PinCounts, PinManager, PinSources};
 pub use probes::{PROBE_WITHIN, ProbeCounts, ProbeError, ProbeSources, Probes};

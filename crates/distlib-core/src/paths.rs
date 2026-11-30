@@ -127,6 +127,12 @@ impl DataDir {
         self.0.join("index")
     }
 
+    /// `<root>/checks.json` — how far the checks of kept copies have got
+    /// (6b-3).
+    pub fn checks_file(&self) -> PathBuf {
+        self.0.join("checks.json")
+    }
+
     /// `<root>/format` — [`DATA_FORMAT`] as the directory was last written.
     pub fn format_file(&self) -> PathBuf {
         self.0.join("format")

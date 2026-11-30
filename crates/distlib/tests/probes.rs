@@ -11,7 +11,8 @@
 //! 5f-4's: a pass clears only the failure of the item that passed. 6b-1's:
 //! and only at the chunk the failure was recorded at. 6b-2b's: a damaged copy
 //! a download finds is put right from a holder, and withheld and kept while
-//! no holder can serve it.
+//! no holder can serve it. 6b-3's: the checks of kept copies find one damaged
+//! or deleted, with no download, and after a restart.
 //!
 //! The founder adds a book; the second member, the only other with a weight,
 //! is its custodian and keeps it, and the founder probes it every second.
@@ -70,8 +71,19 @@ struct Node {
 
 impl Node {
     async fn start(key: SecretKey, core: &[MemberId], dir: DataDir) -> Self {
+        Self::start_checking(key, core, dir, 0).await
+    }
+
+    /// [`Self::start`], reading its kept copies back at `check_percent_per_week`.
+    async fn start_checking(
+        key: SecretKey,
+        core: &[MemberId],
+        dir: DataDir,
+        check_percent_per_week: u32,
+    ) -> Self {
         let mut config = config(core);
         config.availability.beat_interval_secs = NonZeroU32::MIN;
+        config.storage.check_percent_per_week = check_percent_per_week;
         let runtime = Runtime::start(&key, &config, &dir).await.unwrap();
         Self {
             runtime,
@@ -161,12 +173,23 @@ impl Node {
 /// The founder, its book's custodian, and a member with no weight, founded
 /// with `settings` and `pledges`.
 async fn three_nodes(dir: &Path, settings: &GroupSettings, pledges: [u64; 3]) -> [Node; 3] {
+    three_nodes_checking(dir, settings, pledges, 0).await
+}
+
+/// [`three_nodes`], each reading its kept copies back at
+/// `check_percent_per_week`.
+async fn three_nodes_checking(
+    dir: &Path,
+    settings: &GroupSettings,
+    pledges: [u64; 3],
+    check_percent_per_week: u32,
+) -> [Node; 3] {
     let keys: Vec<SecretKey> = (0..3).map(|_| SecretKey::generate()).collect();
     let ids: Vec<MemberId> = keys.iter().map(|key| key.public().into()).collect();
     let mut nodes = Vec::new();
     for (index, key) in keys.into_iter().enumerate() {
         let dir = DataDir::new(dir.join(index.to_string()));
-        nodes.push(Node::start(key, &ids, dir).await);
+        nodes.push(Node::start_checking(key, &ids, dir, check_percent_per_week).await);
     }
     let runtimes: Vec<&Runtime> = nodes.iter().map(|node| &node.runtime).collect();
     let pledges: Vec<(&SecretKey, u64)> = nodes.iter().map(|node| &node.key).zip(pledges).collect();
@@ -443,6 +466,87 @@ async fn a_damaged_copy_nobody_can_repair_is_withheld_and_kept() {
     assert_eq!(std::fs::read(&bytes).unwrap(), damaged, "the copy is kept");
 
     for node in [second, third] {
+        node.runtime.shutdown().await;
+    }
+}
+
+/// How much the checks tests read back a week: so much that a book's check
+/// waits only the least time between two checks, a second.
+const CHECKING: u32 = 100_000_000;
+
+/// [`a_book_kept`] with probes off, every node reading its kept copies back.
+async fn a_book_kept_and_checked(dir: &Path) -> ([Node; 3], ItemId, ContentHash) {
+    let probes_off = GroupSettings {
+        probes: false,
+        ..settings()
+    };
+    let [founder, second, third] = three_nodes_checking(dir, &probes_off, PLEDGES, CHECKING).await;
+    let (book, blob) = add_a_book(&founder, &second, dir).await;
+    until(
+        "the custodian holds the book",
+        || async { second.runtime.catalogue().holdings().holds(book) },
+        |held| *held,
+    )
+    .await;
+    ([founder, second, third], book, blob)
+}
+
+/// **A kept copy damaged by hand is found and put right, with no download**
+/// (6b-3, #242's gate 1).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_copy_damaged_by_hand_is_found_and_repaired_with_no_download() {
+    init_logging();
+    let dir = TempDir::new().unwrap();
+    let ([founder, second, third], _book, blob) = a_book_kept_and_checked(dir.path()).await;
+    until(
+        "the custodian's checks begin a pass",
+        || async { second.runtime.checks().status() },
+        |status| status.pass_started.is_some(),
+    )
+    .await;
+    let bytes = second.bytes_of(blob);
+    let book_bytes = std::fs::read(&bytes).unwrap();
+    let mut damaged = book_bytes.clone();
+    damaged[BOOK / 2] ^= 1;
+    std::fs::write(&bytes, &damaged).unwrap();
+
+    until(
+        "the custodian's copy is put right",
+        || async { second.runtime.repairs().counts() },
+        |counts| (counts.damaged, counts.repaired) == (0, 1),
+    )
+    .await;
+    assert_eq!(std::fs::read(&bytes).unwrap(), book_bytes);
+
+    for node in [founder, second, third] {
+        node.runtime.shutdown().await;
+    }
+}
+
+/// **A copy deleted while its node was stopped is put right once it starts**
+/// (6b-3, P6-1): what a repair cut short by a stop leaves is found by the
+/// next check.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_deleted_while_its_node_was_stopped_is_repaired_once_it_starts() {
+    init_logging();
+    let dir = TempDir::new().unwrap();
+    let ([founder, second, third], _book, blob) = a_book_kept_and_checked(dir.path()).await;
+    let core = [founder.id, second.id, third.id];
+    let bytes = second.bytes_of(blob);
+    let book_bytes = std::fs::read(&bytes).unwrap();
+    let (key, seconds_dir) = second.stop().await;
+    std::fs::remove_file(&bytes).unwrap();
+
+    let second = Node::start_checking(key, &core, seconds_dir, CHECKING).await;
+    until(
+        "the custodian's copy is put right",
+        || async { second.runtime.repairs().counts() },
+        |counts| counts.repaired == 1,
+    )
+    .await;
+    assert_eq!(std::fs::read(&bytes).unwrap(), book_bytes);
+
+    for node in [founder, second, third] {
         node.runtime.shutdown().await;
     }
 }

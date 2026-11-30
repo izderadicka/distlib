@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b.** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -128,6 +128,17 @@ The PR counts are estimates.
   few blobs at a time, oldest-checked first, its position surviving a restart. `node.status` shows
   the last success, the oldest unchecked copy and the failures outstanding. **Acceptance:** a kept
   file damaged by hand is found and repaired within one cycle, with no download asked for.
+  *Done (P6-3):* `Checks` in distlib-custody. Each kept blob in hash order, listed once a pass,
+  is read back and hashed (`Blobs::verify`; a file gone counts as damage unless the blob is small
+  enough to be kept inline) and a damaged one handed to 6b-2b's repairs. A light check, bit rot
+  being the file system's business: paced by `[storage] check_percent_per_week` to read about
+  that share of the kept bytes a week (10%, so a pass in some ten weeks; at most a blob a second;
+  0 checks nothing). The last
+  blob checked and the pass's times are saved in `checks.json` after each check, so a restart
+  goes on from there. `node.status` has `checks` (`pass_started_at`, `last_pass_finished_at`);
+  `distlib status` says how long ago each was. Outstanding damage is 6b-2b's `repairs.damaged`.
+  `a_kept_copy_damaged_by_hand_is_found_and_repaired_with_no_download`,
+  `a_copy_deleted_while_its_node_was_stopped_is_repaired_once_it_starts` (P6-1's restart case).
 
 ### 6c — gate 2: dependency advisories (2 PRs)
 

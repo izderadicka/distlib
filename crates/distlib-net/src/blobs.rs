@@ -59,7 +59,7 @@ use iroh_blobs::{
         AbortReason, ConnectMode, EventMask, EventResult, EventSender, ProviderMessage,
         RequestMode, ThrottleMode,
     },
-    store::fs::options::PathOptions,
+    store::fs::options::{InlineOptions, PathOptions},
 };
 use tokio::{io::AsyncWriteExt as _, sync::mpsc};
 
@@ -476,6 +476,29 @@ impl Blobs {
         copy_over(staged.path(), &data).await.map_err(failed)
     }
 
+    /// Whether this store's copy of `hash` is sound (6b-3): its file hashes
+    /// to it. A blob not here in full has nothing to check, and one small
+    /// enough to be kept inline has no file; a larger one whose file is gone
+    /// is damaged.
+    pub async fn verify(&self, hash: ContentHash) -> Result<bool> {
+        let failed = |source| NetError::Blob { hash, source };
+        let root = self
+            .files
+            .as_ref()
+            .ok_or_else(|| failed("this store keeps no files".into()))?;
+        let BlobStatus::Complete { size } = self.status(hash).await? else {
+            return Ok(true);
+        };
+        let data = PathOptions::new(root).data_path(&to_blobs(hash));
+        if !tokio::fs::try_exists(&data)
+            .await
+            .map_err(|error| failed(Box::new(error)))?
+        {
+            return Ok(size <= InlineOptions::default().max_data_inlined);
+        }
+        Ok(hash_of_file(&data).await.map_err(failed)? == hash)
+    }
+
     /// Fetches `hash` into `staged` from the first of `providers` whose copy
     /// arrives whole and verified.
     async fn fetch_verified(
@@ -558,7 +581,12 @@ async fn copy_over(staged: &Path, data: &Path) -> std::result::Result<(), BoxErr
     let (staged, data) = (staged.to_owned(), data.to_owned());
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
         let mut from = std::fs::File::open(&staged)?;
-        let mut into = std::fs::OpenOptions::new().write(true).open(&data)?;
+        // Created if gone: a file deleted from under the store is damage too.
+        let mut into = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&data)?;
         let length = std::io::copy(&mut from, &mut into)?;
         into.set_len(length)?;
         into.sync_all()
@@ -567,14 +595,16 @@ async fn copy_over(staged: &Path, data: &Path) -> std::result::Result<(), BoxErr
     Ok(())
 }
 
-/// The BLAKE3 hash of the file at `path`, off the runtime.
+/// The BLAKE3 hash of the file at `path`, off the runtime. Read, not mapped:
+/// a repair may shorten a store file while it is hashed, and a mapped page
+/// past its new end would kill the node (SIGBUS).
 async fn hash_of_file(
     path: &Path,
 ) -> std::result::Result<ContentHash, Box<dyn std::error::Error + Send + Sync>> {
     let path = path.to_owned();
     let hashed = tokio::task::spawn_blocking(move || {
         blake3::Hasher::new()
-            .update_mmap_rayon(&path)
+            .update_reader(std::fs::File::open(&path)?)
             .map(|hasher| hasher.finalize())
     })
     .await??;

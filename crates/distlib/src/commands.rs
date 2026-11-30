@@ -5,7 +5,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
@@ -202,6 +202,7 @@ async fn start_local_api(
         coverage: runtime.coverage().clone(),
         probes: runtime.probes().clone(),
         repairs: runtime.repairs().clone(),
+        checks: runtime.checks().clone(),
         pins: runtime.pins().counts(),
         storage: runtime.storage().clone(),
         collections: runtime.collections(),
@@ -1468,6 +1469,9 @@ fn print_live_status(live: &Value) {
     if let Some(lines) = repairs_lines(&live["repairs"]) {
         println!("{lines}");
     }
+    if let Some(line) = checks_line(&live["checks"], SystemTime::now()) {
+        println!("{line}");
+    }
     print_storage(&live["storage"]);
     println!("node        running");
 }
@@ -2087,6 +2091,25 @@ fn repairs_lines(repairs: &Value) -> Option<String> {
     })
 }
 
+/// How long ago the last whole pass of the checks of kept copies ended, and
+/// the one under way began. None before the first began.
+fn checks_line(checks: &Value, now: SystemTime) -> Option<String> {
+    let ago = |field: &str| {
+        checks[field].as_u64().map(|micros| {
+            let at = UNIX_EPOCH + Duration::from_micros(micros);
+            now.duration_since(at).unwrap_or_default().as_secs()
+        })
+    };
+    let started = ago("pass_started_at")?;
+    let finished = ago("last_pass_finished_at").map_or_else(
+        || "none finished yet".to_owned(),
+        |secs| format!("last finished {secs} s ago"),
+    );
+    Some(format!(
+        "checks      a pass began {started} s ago, {finished}"
+    ))
+}
+
 /// The warning for custody that does not fit within the storage limit, if
 /// any waits.
 fn waiting_for_room_warning(waiting: u64) -> Option<String> {
@@ -2304,6 +2327,25 @@ mod tests {
         assert!(
             waiting.starts_with("repairs     1 damaged, 0 repaired\nWARNING     1 damaged"),
             "{waiting}"
+        );
+    }
+
+    #[test]
+    fn checks_are_a_line_once_a_pass_began_saying_how_long_ago() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_000);
+        let micros = |secs: u64| secs * 1_000_000;
+        assert_eq!(checks_line(&json!({ "pass_started_at": null }), now), None);
+        assert_eq!(
+            checks_line(&json!({ "pass_started_at": micros(990) }), now).as_deref(),
+            Some("checks      a pass began 10 s ago, none finished yet")
+        );
+        assert_eq!(
+            checks_line(
+                &json!({ "pass_started_at": micros(990), "last_pass_finished_at": micros(900) }),
+                now
+            )
+            .as_deref(),
+            Some("checks      a pass began 10 s ago, last finished 100 s ago")
         );
     }
 

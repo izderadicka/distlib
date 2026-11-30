@@ -435,8 +435,6 @@ dependencies = [
  "cfg-if",
  "constant_time_eq",
  "cpufeatures 0.3.0",
- "memmap2",
- "rayon-core",
 ]
 
 [[package]]
@@ -1258,6 +1256,8 @@ dependencies = [
  "getrandom 0.3.4",
  "iroh",
  "serde",
+ "serde_json",
+ "tempfile",
  "thiserror 2.0.20",
  "tokio",
  "tracing",

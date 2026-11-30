@@ -23,8 +23,8 @@ use distlib_core::{
     Series, TaskId, Ticket, Wish, WishFields, WishId, WishStatus,
 };
 use distlib_custody::{
-    Coverage, Custody, PinCounts, ProbeError, Probes, Repairs, Room, Storage, StorageError,
-    Suspect, evidence_reason, suspects,
+    CheckStatus, Checks, Coverage, Custody, PinCounts, ProbeError, Probes, Repairs, Room, Storage,
+    StorageError, Suspect, evidence_reason, suspects,
 };
 use distlib_net::{Blobs, NetError, blobs::Probed};
 use distlib_store::{
@@ -104,6 +104,8 @@ pub struct Api {
     pub probes: Probes,
     /// What a download hands a damaged copy to, to be put right.
     pub repairs: Repairs,
+    /// How far the checks of this node's kept copies have got.
+    pub checks: Checks,
     /// Where the items this node keeps stand: queued, fetched, kept.
     pub pins: watch::Receiver<PinCounts>,
     /// `[storage] limit_bytes`, and the cache's eviction to stay within it.
@@ -230,6 +232,7 @@ impl Api {
             "custody": self.custody.status(),
             "pins": *self.pins.borrow(),
             "repairs": self.repairs.counts(),
+            "checks": checks_block(self.checks.status()),
             "storage": storage,
             "sync": sync_block(&self.catalogue.sync_status().borrow()),
         }))
@@ -1760,6 +1763,15 @@ fn sync_block(sync: &SyncState) -> Value {
     json!({ "neighbours": sync.neighbours, "last_sync": last_sync })
 }
 
+/// How far the checks of kept copies have got: when the pass under way began
+/// and when the last whole one ended, each null until there is one.
+fn checks_block(status: CheckStatus) -> Value {
+    json!({
+        "pass_started_at": status.pass_started.map(micros_since_epoch),
+        "last_pass_finished_at": status.last_pass_finished.map(micros_since_epoch),
+    })
+}
+
 /// `time` in microseconds since the epoch, as every time in this API is. A
 /// clock before 1970 gives 0 rather than an error.
 fn micros_since_epoch(time: SystemTime) -> u64 {
@@ -2497,12 +2509,33 @@ fn parse<T: for<'de> Deserialize<'de>>(params: Option<Value>) -> Result<T, Error
 
 #[cfg(test)]
 mod tests {
-    use std::net::SocketAddr;
+    use std::{net::SocketAddr, time::Duration};
 
     use distlib_consensus::{SignedEvent, Timestamp};
     use distlib_core::GroupSettings;
 
     use super::*;
+
+    #[test]
+    fn the_checks_block_has_its_golden_encoding() {
+        let at = |micros| UNIX_EPOCH + Duration::from_micros(micros);
+        let status = CheckStatus {
+            pass_started: Some(at(1_700_000_000_000_000)),
+            last_pass_finished: None,
+        };
+        assert_eq!(
+            checks_block(status).to_string(),
+            r#"{"last_pass_finished_at":null,"pass_started_at":1700000000000000}"#
+        );
+        let status = CheckStatus {
+            last_pass_finished: Some(at(1_600_000_000_000_000)),
+            ..status
+        };
+        assert_eq!(
+            checks_block(status).to_string(),
+            r#"{"last_pass_finished_at":1600000000000000,"pass_started_at":1700000000000000}"#
+        );
+    }
 
     /// A group founded by `founders`: each a key, a display name and an
     /// address.

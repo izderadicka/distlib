@@ -21,6 +21,8 @@ distlib-sync = { workspace = true }
 getrandom = { workspace = true, features = ["std"] }
 chrono = { workspace = true }
 serde = { workspace = true }
+# Where the checks of kept copies have got to, saved between runs.
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
@@ -28,6 +30,8 @@ tracing = { workspace = true }
 [dev-dependencies]
 # For a member id in the tests; nothing in the crate itself needs one.
 iroh = { workspace = true }
+# A directory for the checks' saved progress.
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

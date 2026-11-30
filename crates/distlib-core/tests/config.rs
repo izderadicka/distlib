@@ -201,6 +201,7 @@ fn the_starter_file_reloads_as_what_it_came_from() {
         storage: distlib_core::StorageConfig {
             gc_interval_secs: 19.try_into().unwrap(),
             limit_bytes: Some(50_000_000_000.try_into().unwrap()),
+            check_percent_per_week: 0,
         },
         transfer: distlib_core::TransferConfig {
             max_fetches: 3.try_into().unwrap(),
