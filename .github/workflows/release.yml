@@ -2,9 +2,10 @@ name: Release
 
 # A tag `v*` makes a release: the web UI built once, a binary for each of the
 # three platforms CI tests with the UI embedded, each started on its own and
-# checked to serve that UI, the Docker image built and checked the same way —
-# and only once all of that has passed, the binaries attached to a GitHub
-# Release and the image pushed to GHCR.
+# checked to serve that UI, the Docker image built and checked the same way,
+# the dependencies listed and audited — and only once all of that has passed,
+# the binaries, that list and the audit attached to a GitHub Release and the
+# image pushed to GHCR.
 #
 # A pull request that changes how releases are made runs all of it except the
 # publishing, and so can a run started by hand.
@@ -18,6 +19,7 @@ on:
       - .dockerignore
       - scripts/check-ui.sh
       - scripts/smoke-test.sh
+      - .cargo/audit.toml
   workflow_dispatch:
 
 concurrency:
@@ -141,10 +143,48 @@ jobs:
           path: distlib-image.tar.gz
           retention-days: 1
 
+  audit:
+    # What the release is built from and what is known against it, attached to
+    # the release (6c-2): every crate any of the platforms builds into the
+    # binary, every package in the browser bundle, and both audits, which
+    # must pass for anything to be published.
+    name: audit (inventory + advisories)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: crates/distlib-ui/web/.nvmrc
+      - name: Inventory and audit
+        run: |
+          mkdir out
+          cargo tree --locked -p distlib -e normal --target all --prefix none --no-dedupe \
+            | sort -u > out/dependencies-rust.txt
+          (cd crates/distlib-ui/web && npm ls --omit=dev --all --package-lock-only) \
+            > out/dependencies-ui.txt
+          {
+            cargo audit --deny warnings
+            (cd crates/distlib-ui/web && npm audit --omit=dev)
+          } 2>&1 | tee out/audit.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: audit
+          path: out/
+          retention-days: 7
+
   publish:
     name: publish
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [binaries, docker]
+    needs: [binaries, docker, audit]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -156,6 +196,10 @@ jobs:
           pattern: binary-*
           path: dist/
           merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: audit
+          path: dist/
       - name: GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}

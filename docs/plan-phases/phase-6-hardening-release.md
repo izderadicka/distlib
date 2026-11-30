@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1.** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -157,6 +157,13 @@ The PR counts are estimates.
   the exceptions file; `npm audit --omit=dev` for what ships in the browser bundle, and the rest of
   the UI toolchain triaged for CI exposure. The release attaches its dependency inventory and audit
   result.
+  *Done (P6-4):* `.github/workflows/audit.yml` on every PR, on master and weekly: `cargo audit
+  --deny warnings` with `.cargo/audit.toml`, and `npm audit --omit=dev`, svelte moved to the UI's
+  `dependencies` as the one package the bundle is built from. The rest of the UI tree is audited
+  weekly. Its advisories were triaged and all fixed: vite 8.3.8, vitest 5.1.0, undici 7.30.2,
+  source-map-js 1.2.4, none published after 2026-11-19. The release's `audit` job writes the
+  inventory (the binary's crates for every target, the bundle's packages) and both audits, and
+  `publish` waits for it and attaches them.
 
 ### 6d — gate 3: safe file creation at export (1 PR)
 
