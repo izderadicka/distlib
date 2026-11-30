@@ -174,7 +174,7 @@ The PR counts are estimates.
   all leave unrelated data intact, on Linux, macOS and Windows.
 
   *Done (P6-5):* `Blobs::export` stages in a hidden directory of its own beside the target,
-  `.<name>.<random>.partial`, so iroh-blobs can still reflink the copy, hashes it, and installs it
+  `.distlib-export-<random>.partial`, so iroh-blobs can still reflink the copy, hashes it, and installs it
   with `TempPath::persist_noclobber`. A file at the target fails the export with
   `NetError::TargetTaken` and keeps its bytes; staging is removed however the export ends, except
   by a crash, whose residue is left alone. Pinned in `distlib-net/tests/blobs.rs`, run on all three

@@ -444,8 +444,8 @@ fn names_in(dir: &std::path::Path) -> Vec<String> {
 /// file stages beside it, installs, and leaves it as it found it.
 ///
 /// The crash itself cannot be staged here; what can be is its residue.
-/// **Mutation check:** staging in one fixed `.<name>.partial` directory
-/// reuses the residue and fails the last assertion.
+/// **Mutation check:** staging in one fixed `.distlib-export-crashed.partial`
+/// directory reuses the residue and fails the last assertion.
 #[tokio::test]
 async fn an_export_leaves_staging_left_by_a_crash_alone() {
     let store = MemStore::new();
@@ -454,18 +454,41 @@ async fn an_export_leaves_staging_left_by_a_crash_alone() {
     let hash = added(&store, b"the whole book").await;
     let dir = tempfile::TempDir::new().unwrap();
     let target = dir.path().join("dune.epub");
-    let crashed = dir.path().join(".dune.epub.partial");
+    let crashed = dir.path().join(".distlib-export-crashed.partial");
     std::fs::create_dir(&crashed).unwrap();
     std::fs::write(crashed.join("dune.epub"), b"the whole").unwrap();
 
     blobs.export(hash, &target).await.unwrap();
 
     assert_eq!(std::fs::read(&target).unwrap(), b"the whole book");
-    assert_eq!(names_in(dir.path()), [".dune.epub.partial", "dune.epub"]);
+    assert_eq!(
+        names_in(dir.path()),
+        [".distlib-export-crashed.partial", "dune.epub"]
+    );
     assert_eq!(
         std::fs::read(crashed.join("dune.epub")).unwrap(),
         b"the whole"
     );
+}
+
+/// A filename as long as the filesystem allows is still exported: staging's
+/// own name does not grow with it.
+///
+/// **Mutation check:** naming staging `.<name>.<random>.partial` fails it
+/// with "File name too long".
+#[tokio::test]
+async fn a_filename_at_the_length_limit_is_exported() {
+    let store = MemStore::new();
+    let endpoint = endpoint(SecretKey::generate(), Vec::new()).await;
+    let blobs = Blobs::new(&store, &endpoint);
+    let hash = added(&store, b"the whole book").await;
+    let dir = tempfile::TempDir::new().unwrap();
+    let name = format!("{}.epub", "d".repeat(250));
+    let target = dir.path().join(&name);
+
+    blobs.export(hash, &target).await.unwrap();
+
+    assert_eq!(names_in(dir.path()), [name]);
 }
 
 /// A file that appears at the target after the caller checked it is the

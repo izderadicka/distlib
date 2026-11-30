@@ -394,8 +394,8 @@ impl Blobs {
     ///
     /// **All or nothing at `target`, and nothing else touched (6d-1).**
     /// iroh-blobs writes straight into the path it is given, so the copy is
-    /// staged in a hidden directory of its own beside `target`, named after
-    /// it, then moved into place once complete. Its own, so two exports to
+    /// staged in a hidden directory of its own beside `target`, then moved
+    /// into place once complete. Its own, so two exports to
     /// one destination never share staging; beside it, so the move stays on
     /// one filesystem, where it is atomic. A directory rather than a file, so
     /// iroh-blobs creates the copy itself and can still reflink it. The move
@@ -403,7 +403,9 @@ impl Blobs {
     /// checked it fails the export with [`NetError::TargetTaken`] and is left
     /// as it is. Staging is removed however the export ends, except by the
     /// node dying mid-copy; what that leaves is never touched again, as it
-    /// cannot be told from another export still running.
+    /// cannot be told from another export still running. The directory's
+    /// name is fixed in length, so any name that fits at `target` fits in
+    /// staging; the copy inside it carries the target's name.
     ///
     /// **Checked before it is handed over.** iroh-blobs copies or clones the
     /// store's file without reading it against its hash, so the staged copy
@@ -422,7 +424,7 @@ impl Blobs {
             return Err(failed("not a path to a file".into()));
         };
         let staging = tempfile::Builder::new()
-            .prefix(&format!(".{}.", name.to_string_lossy()))
+            .prefix(".distlib-export-")
             .suffix(".partial")
             .tempdir_in(dir)
             .map_err(|error| failed(Box::new(error)))?;
