@@ -1,0 +1,50 @@
+name: Audit
+
+# Dependency advisories (6c, #242's gate 2). On every pull request, on master
+# and once a week, so an advisory published against an unchanged lockfile is
+# seen too:
+# - the Rust tree, warnings included, less `.cargo/audit.toml`'s exceptions;
+# - what ships in the browser bundle (`dependencies` in the UI's package.json).
+# The UI's build and test tools never ship and run only in CI on our own code;
+# the weekly run audits them as well, so an advisory there is triaged without
+# blocking pull requests.
+on:
+  push:
+    branches: [master]
+  pull_request:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cargo:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - run: cargo audit --deny warnings
+
+  npm:
+    name: npm audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: crates/distlib-ui/web
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: crates/distlib-ui/web/.nvmrc
+      # The lockfile is all `npm audit` reads; nothing is installed.
+      - run: npm audit --omit=dev
+      - if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: npm audit
