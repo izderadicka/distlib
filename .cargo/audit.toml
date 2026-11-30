@@ -1,0 +1,34 @@
+# Advisories `cargo audit` does not fail on (6c, #242's gate 2): each is out of
+# reach of what the node runs, or has no fix and no known vulnerability. Each
+# expires: by then it is fixed, or looked at again and its date moved.
+[advisories]
+ignore = [
+    # heapless 0.7.17, unsound. Pulled only by postcard 1.1.3's default
+    # `heapless-cas` feature, which the iroh crates turn on; postcard uses
+    # nothing of it but `heapless::Vec<u8>`, and only in a serializer flavour
+    # nothing here calls. The types these concern (BinaryHeap, Spsc, IndexMap,
+    # SortedLinkedList, Deque, the pool's stack) are never used, and `u8` has
+    # no Drop to panic. Fixed once postcard's default is heapless 0.9.
+    # Expires 2027-03-01.
+    "RUSTSEC-2026-0574",
+    "RUSTSEC-2026-0575",
+    "RUSTSEC-2026-0576",
+    "RUSTSEC-2026-0577",
+    "RUSTSEC-2026-0578",
+    "RUSTSEC-2026-0579",
+    "RUSTSEC-2026-0580",
+    "RUSTSEC-2026-0581",
+    "RUSTSEC-2026-0582",
+    # atomic-polyfill 1.0.3, unmaintained. heapless's, built only for targets
+    # without native atomics; none of the node's platforms. Expires 2027-03-01.
+    "RUSTSEC-2023-0089",
+    # chrono 0.4.45, unmaintained, no fix. distlib-custody's and iroh-blobs'
+    # date handling; no known vulnerability. Expires 2027-03-01.
+    "RUSTSEC-2026-0543",
+    # paste 1.0.15, unmaintained. A proc macro: runs at build time only, for
+    # netlink-packet-core (iroh's network watching on Linux). Expires 2027-03-01.
+    "RUSTSEC-2024-0436",
+    # proc-macro-error 0.4.12, unmaintained. A proc macro: runs at build time
+    # only, for genawaiter (bao-tree). Expires 2027-03-01.
+    "RUSTSEC-2024-0370",
+]

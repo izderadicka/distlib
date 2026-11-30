@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3.** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -145,6 +145,14 @@ The PR counts are estimates.
 - **6c-1 — update what ships.** rustls (≥ 0.23.46) and hickory-proto (≥ 0.26.2) and every other
   advisory reachable in the node's normal graph; check transport and storage still interoperate.
   Each exception documented with its feature or platform reachability and an expiry.
+  *Done:* `cargo update` within the pins, tokio pinned at 1.53.3, rusqlite 0.43 (libsqlite3-sys
+  0.40, SQLite's CVE) and tantivy 0.27 (lru 0.18; its index is rebuilt at every start, P2-19):
+  39 vulnerabilities to none, rustls 0.23.46, hickory 0.26.4. The 13 warnings left are
+  `.cargo/audit.toml`'s exceptions, each with its reachability and a 2027-03-01 expiry: heapless
+  0.7 unsound (postcard's default feature; none of the affected types used), and atomic-polyfill,
+  chrono, paste and proc-macro-error unmaintained (a platform not built, no known vulnerability,
+  build-time proc macros). `cargo audit --deny warnings` passes; the lanes run transport and
+  storage end to end.
 - **6c-2 — the advisory gate.** `cargo audit` (or `cargo deny`) on every PR and on a schedule, with
   the exceptions file; `npm audit --omit=dev` for what ships in the browser bundle, and the rest of
   the UI toolchain triaged for CI exposure. The release attaches its dependency inventory and audit
