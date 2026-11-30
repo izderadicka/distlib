@@ -175,7 +175,8 @@ The PR counts are estimates.
 
   *Done (P6-5):* `Blobs::export` stages in a hidden directory of its own beside the target,
   `.distlib-export-<random>.partial`, so iroh-blobs can still reflink the copy, hashes it, and installs it
-  with `TempPath::persist_noclobber`. A file at the target fails the export with
+  with `TempPath::persist_noclobber`, from the canonical directory so that on Windows its move
+  reaches past MAX_PATH as std's calls do. A file at the target fails the export with
   `NetError::TargetTaken` and keeps its bytes; staging is removed however the export ends, except
   by a crash, whose residue is left alone. Pinned in `distlib-net/tests/blobs.rs`, run on all three
   platforms in CI: eight exports racing to one target install one whole copy, a file appearing at

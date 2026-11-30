@@ -423,10 +423,15 @@ impl Blobs {
         let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
             return Err(failed("not a path to a file".into()));
         };
+        // Verbatim on Windows (`\\?\`), so tempfile's own Win32 calls reach
+        // past MAX_PATH as std's do; elsewhere the same directory, resolved.
+        let dir = dir
+            .canonicalize()
+            .map_err(|error| failed(Box::new(error)))?;
         let staging = tempfile::Builder::new()
             .prefix(".distlib-export-")
             .suffix(".partial")
-            .tempdir_in(dir)
+            .tempdir_in(&dir)
             .map_err(|error| failed(Box::new(error)))?;
         let staged = staging.path().join(name);
         // The byte count it answers with is the size of a file this caller is
@@ -441,7 +446,7 @@ impl Blobs {
         }
         tempfile::TempPath::try_from_path(staged)
             .map_err(|error| failed(Box::new(error)))?
-            .persist_noclobber(target)
+            .persist_noclobber(dir.join(name))
             .map_err(|refused| match refused.error.kind() {
                 std::io::ErrorKind::AlreadyExists => NetError::TargetTaken {
                     target: target.to_owned(),

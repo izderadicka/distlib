@@ -472,10 +472,12 @@ async fn an_export_leaves_staging_left_by_a_crash_alone() {
 }
 
 /// A filename as long as the filesystem allows is still exported: staging's
-/// own name does not grow with it.
+/// own name does not grow with it. On Windows the whole path is past
+/// MAX_PATH too, which tempfile's move reaches only from a verbatim path.
 ///
 /// **Mutation check:** naming staging `.<name>.<random>.partial` fails it
-/// with "File name too long".
+/// with "File name too long"; on Windows CI, installing to `target` as given
+/// failed it with "The system cannot find the path specified".
 #[tokio::test]
 async fn a_filename_at_the_length_limit_is_exported() {
     let store = MemStore::new();
