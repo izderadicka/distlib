@@ -32,7 +32,7 @@ use std::{
 use distlib_core::{ContentHash, ItemId, KeepReason, MemberId, NodeAddr, StorageUse};
 use distlib_net::{
     AddressBook, Blobs, BytePacer, NetError,
-    blobs::{Probed, ServingGate, partial_of, serving_events},
+    blobs::{Probed, ServingGate, serving_events},
 };
 use iroh::{
     Endpoint, PublicKey, SecretKey,
@@ -428,34 +428,116 @@ async fn an_exported_blob_is_a_copy_and_the_store_still_holds_it() {
     store.shutdown().await.unwrap();
 }
 
-/// An export is written beside its target and renamed into place, so what is
-/// at the target is always a whole file — and a partial one left by a node
-/// that died mid-copy is replaced by the next export, not left lying about.
+/// What is in `dir`, by name, sorted: what an export must leave as it found,
+/// plus its target.
+fn names_in(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A node that died mid-export leaves its staging behind (6d-1). That cannot
+/// be told from another export still running, so the next export of the same
+/// file stages beside it, installs, and leaves it as it found it.
 ///
 /// The crash itself cannot be staged here; what can be is its residue.
-/// **Mutation check:** exporting straight to `target` leaves the stale
-/// sibling behind and fails the last assertion.
+/// **Mutation check:** staging in one fixed `.<name>.partial` directory
+/// reuses the residue and fails the last assertion.
 #[tokio::test]
-async fn an_export_left_half_done_is_finished_by_the_next_one() {
+async fn an_export_leaves_staging_left_by_a_crash_alone() {
     let store = MemStore::new();
     let endpoint = endpoint(SecretKey::generate(), Vec::new()).await;
     let blobs = Blobs::new(&store, &endpoint);
-    let hash = store
-        .add_bytes(b"the whole book".to_vec())
-        .await
-        .unwrap()
-        .hash;
-    let hash = ContentHash::from_bytes(*hash.as_bytes());
-
+    let hash = added(&store, b"the whole book").await;
     let dir = tempfile::TempDir::new().unwrap();
     let target = dir.path().join("dune.epub");
-    let partial = partial_of(&target);
-    std::fs::write(&partial, b"the whole").unwrap();
+    let crashed = dir.path().join(".dune.epub.partial");
+    std::fs::create_dir(&crashed).unwrap();
+    std::fs::write(crashed.join("dune.epub"), b"the whole").unwrap();
 
     blobs.export(hash, &target).await.unwrap();
 
     assert_eq!(std::fs::read(&target).unwrap(), b"the whole book");
-    assert!(!partial.exists(), "the half-done copy is gone");
+    assert_eq!(names_in(dir.path()), [".dune.epub.partial", "dune.epub"]);
+    assert_eq!(
+        std::fs::read(crashed.join("dune.epub")).unwrap(),
+        b"the whole"
+    );
+}
+
+/// A file that appears at the target after the caller checked it is the
+/// operator's (6d-1): the export fails saying so, the file keeps its bytes,
+/// and no staging is left.
+///
+/// **Mutation check:** installing with `persist`, which replaces, fails the
+/// first assertion.
+#[tokio::test]
+async fn a_file_that_appears_at_the_target_is_not_replaced() {
+    let store = MemStore::new();
+    let endpoint = endpoint(SecretKey::generate(), Vec::new()).await;
+    let blobs = Blobs::new(&store, &endpoint);
+    let hash = added(&store, b"the whole book").await;
+    let dir = tempfile::TempDir::new().unwrap();
+    let target = dir.path().join("dune.epub");
+    std::fs::write(&target, b"my own notes").unwrap();
+
+    let refused = blobs.export(hash, &target).await.unwrap_err();
+
+    assert!(
+        matches!(&refused, NetError::TargetTaken { target: taken } if *taken == target),
+        "{refused:?}"
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"my own notes");
+    assert_eq!(names_in(dir.path()), ["dune.epub"]);
+}
+
+/// Exports racing to one target (6d-1): each stages on its own, exactly one
+/// installs a whole copy of its blob, the rest fail as [`NetError::TargetTaken`],
+/// and no staging is left.
+///
+/// **Mutation check:** installing with `persist`, which replaces, fails it:
+/// every racer installs, each over the last.
+#[tokio::test(flavor = "multi_thread")]
+async fn exports_racing_to_one_target_install_one_whole_copy() {
+    let store = MemStore::new();
+    let endpoint = endpoint(SecretKey::generate(), Vec::new()).await;
+    let blobs = Blobs::new(&store, &endpoint);
+    let mut hashes = Vec::new();
+    for seed in 0..8 {
+        hashes.push(added_bytes(&store, 1 << 20, seed).await);
+    }
+    let dir = tempfile::TempDir::new().unwrap();
+    let target = dir.path().join("dune.epub");
+
+    let mut exports = tokio::task::JoinSet::new();
+    for hash in hashes {
+        let (blobs, target) = (blobs.clone(), target.clone());
+        exports.spawn(async move { (hash, blobs.export(hash, &target).await) });
+    }
+    let (installed, results): (Vec<_>, Vec<_>) = exports
+        .join_all()
+        .await
+        .into_iter()
+        .partition(|(_, result)| result.is_ok());
+
+    let installed: Vec<ContentHash> = installed.into_iter().map(|(hash, _)| hash).collect();
+    assert_eq!(installed.len(), 1, "{results:?}");
+    assert_eq!(results.len(), 7);
+    assert!(
+        results
+            .iter()
+            .all(|(_, result)| matches!(result, Err(NetError::TargetTaken { .. }))),
+        "{results:?}"
+    );
+    let bytes = std::fs::read(&target).unwrap();
+    assert_eq!(
+        ContentHash::from_bytes(*blake3::hash(&bytes).as_bytes()),
+        installed[0]
+    );
+    assert_eq!(names_in(dir.path()), ["dune.epub"]);
 }
 
 /// iroh-blobs exports without reading the store's file against its hash, so
@@ -485,8 +567,11 @@ async fn an_export_of_a_damaged_copy_fails_and_leaves_no_file() {
         "{refused:?}"
     );
     assert!(refused.to_string().contains("damaged"), "{refused}");
-    assert!(!target.exists(), "nothing handed over");
-    assert!(!partial_of(&target).exists(), "nor left beside it");
+    assert_eq!(
+        names_in(dir.path()),
+        ["blobs"],
+        "nothing handed over or left beside it"
+    );
 
     store.shutdown().await.unwrap();
 }
@@ -615,7 +700,7 @@ async fn a_blob_that_is_not_here_is_neither_held_nor_exportable() {
     let target = dir.path().join("nothing.epub");
     assert!(blobs.export(hash, &target).await.is_err());
     assert!(
-        !target.exists(),
+        names_in(dir.path()).is_empty(),
         "a failed export must not leave a file somebody could mistake for the download"
     );
 }

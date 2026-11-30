@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2.** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -172,6 +172,15 @@ The PR counts are estimates.
   `persist_noclobber`), hashing what it installs. **Acceptance:** concurrent downloads to one
   destination, an existing unrelated file, an interrupted export and a file created after preflight
   all leave unrelated data intact, on Linux, macOS and Windows.
+
+  *Done (P6-5):* `Blobs::export` stages in a hidden directory of its own beside the target,
+  `.<name>.<random>.partial`, so iroh-blobs can still reflink the copy, hashes it, and installs it
+  with `TempPath::persist_noclobber`. A file at the target fails the export with
+  `NetError::TargetTaken` and keeps its bytes; staging is removed however the export ends, except
+  by a crash, whose residue is left alone. Pinned in `distlib-net/tests/blobs.rs`, run on all three
+  platforms in CI: eight exports racing to one target install one whole copy, a file appearing at
+  the target is not replaced, a crash's staging is left as it was, and failed exports leave
+  nothing.
 
 ### 6e — gate 4: bounded disk, memory and work (5 PRs)
 
