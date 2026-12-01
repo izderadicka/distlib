@@ -392,51 +392,67 @@ impl Blobs {
     /// alternative mode hands out a path into the store's own data, where
     /// either of those would be the node quietly ceasing to be a holder.
     ///
-    /// **All or nothing at `target`.** iroh-blobs writes straight into the
-    /// path it is given, so an export that fails partway — a full disk, the
-    /// node stopping — would leave a truncated file there, and a truncated
-    /// file at a download's destination is indistinguishable from one the
-    /// operator put there: the next download would refuse to touch it. So
-    /// the copy is written to a hidden sibling and renamed into place once
-    /// complete; the same directory keeps the rename on one filesystem, where
-    /// it is atomic. A sibling left by a node that died mid-copy is simply
-    /// overwritten by the next export of the same file.
+    /// **All or nothing at `target`, and nothing else touched (6d-1).**
+    /// iroh-blobs writes straight into the path it is given, so the copy is
+    /// staged in a hidden directory of its own beside `target`, then moved
+    /// into place once complete. Its own, so two exports to
+    /// one destination never share staging; beside it, so the move stays on
+    /// one filesystem, where it is atomic. A directory rather than a file, so
+    /// iroh-blobs creates the copy itself and can still reflink it. The move
+    /// never replaces a file: one that appeared at `target` after the caller
+    /// checked it fails the export with [`NetError::TargetTaken`] and is left
+    /// as it is. Staging is removed however the export ends, except by the
+    /// node dying mid-copy; what that leaves is never touched again, as it
+    /// cannot be told from another export still running. The directory's
+    /// name is fixed in length, so any name that fits at `target` fits in
+    /// staging; the copy inside it carries the target's name.
     ///
     /// **Checked before it is handed over.** iroh-blobs copies or clones the
     /// store's file without reading it against its hash, so the staged copy
-    /// is hashed before the rename; a damaged one fails with
-    /// [`NetError::DamagedCopy`] and is removed.
+    /// is hashed before the move; a damaged one fails with
+    /// [`NetError::DamagedCopy`].
     ///
     /// Fails if the blob is not here in full; [`Self::has`] is how a caller
     /// asks first.
     pub async fn export(&self, hash: ContentHash, target: &Path) -> Result<()> {
-        let partial = partial_of(target);
-        let exported = self.export_checked(hash, &partial, target).await;
-        if exported.is_err() {
-            // Best effort: the error being returned is the one worth reading.
-            let _ = std::fs::remove_file(&partial);
-        }
-        exported
-    }
-
-    /// [`Self::export`] to `partial`, checked, then renamed to `target`.
-    async fn export_checked(&self, hash: ContentHash, partial: &Path, target: &Path) -> Result<()> {
         let failed = |source: Box<dyn std::error::Error + Send + Sync>| NetError::Export {
             hash,
             target: target.to_owned(),
             source,
         };
+        let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
+            return Err(failed("not a path to a file".into()));
+        };
+        // Verbatim on Windows (`\\?\`), so tempfile's own Win32 calls reach
+        // past MAX_PATH as std's do; elsewhere the same directory, resolved.
+        let dir = dir
+            .canonicalize()
+            .map_err(|error| failed(Box::new(error)))?;
+        let staging = tempfile::Builder::new()
+            .prefix(".distlib-export-")
+            .suffix(".partial")
+            .tempdir_in(&dir)
+            .map_err(|error| failed(Box::new(error)))?;
+        let staged = staging.path().join(name);
         // The byte count it answers with is the size of a file this caller is
         // about to be told the path of, so it is not worth a return type.
         self.store
             .blobs()
-            .export(to_blobs(hash), partial)
+            .export(to_blobs(hash), &staged)
             .await
             .map_err(|error| failed(Box::new(error)))?;
-        if hash_of_file(partial).await.map_err(failed)? != hash {
+        if hash_of_file(&staged).await.map_err(failed)? != hash {
             return Err(NetError::DamagedCopy { hash });
         }
-        std::fs::rename(partial, target).map_err(|error| failed(Box::new(error)))
+        tempfile::TempPath::try_from_path(staged)
+            .map_err(|error| failed(Box::new(error)))?
+            .persist_noclobber(dir.join(name))
+            .map_err(|refused| match refused.error.kind() {
+                std::io::ErrorKind::AlreadyExists => NetError::TargetTaken {
+                    target: target.to_owned(),
+                },
+                _ => failed(Box::new(refused.error)),
+            })
     }
 }
 
@@ -755,16 +771,6 @@ async fn judge(
         let _ = served.try_send(*hash);
     }
     Ok(())
-}
-
-/// Where [`Blobs::export`] writes `target` before it is complete: beside it,
-/// hidden, and named after it so an operator who finds one knows what it was.
-pub fn partial_of(target: &Path) -> PathBuf {
-    let name = target
-        .file_name()
-        .map(|name| name.to_string_lossy())
-        .unwrap_or_default();
-    target.with_file_name(format!(".{name}.partial"))
 }
 
 /// The seam [`ContentHash`]'s own doc comment names: both spell a blake3

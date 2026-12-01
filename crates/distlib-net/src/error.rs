@@ -151,6 +151,11 @@ pub enum NetError {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
+    /// A file appeared at the target while the blob was being written out;
+    /// it was left as it is, and the copy was not installed.
+    #[error("{} appeared while this file was being written; it was left as it is", target.display())]
+    TargetTaken { target: std::path::PathBuf },
+
     /// What the store wrote out does not hash to the blob: its copy is
     /// damaged, and nothing was left at the target.
     #[error("this node's stored copy of {hash} is damaged: its bytes do not match their hash")]
