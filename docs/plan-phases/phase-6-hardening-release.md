@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1.** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -187,10 +187,30 @@ The PR counts are estimates.
 
 - **6e-0 — a full disk, by hand.** A disk filled below the storage limit during a fetch, an add and a
   log write; what the node does is recorded here, and what needs code joins 6e-1.
+
+  *Done:* three core nodes on `455f996`, bob's data directory on a 256 MB ext4 loop device, his
+  `limit_bytes` 10 GB. The volume was grown with `resize2fs` while bob ran, to free space without
+  touching his files.
+
+  | Case | What the node did |
+  |---|---|
+  | **Fetch** | Custody made bob custodian of a 300 MB item over his 50 MB pledge (load factor 2.1) in the seconds before pledge changes settled, and released it at the recompute; **the fetch went on after the release** and filled the volume. `ENOSPC` on iroh-blobs' metadata commit **stopped its actor for good**: tags, the catalogue, probes and GC all failed from then on (GC said so at `error`, asking for a restart). |
+  | **Add** | `distlib add` of 300 MB with 211 MB free failed at once ("the content store failed while it was importing"); the store survived, but **the import's temp copy stayed in `blobs/temp`**, 211 MB, across restarts: iroh-blobs removes it neither on failure nor at start. |
+  | **Log writes** | With 0 bytes free, Raft kept working — alice's entries, bob's own pledge proposals, bob as leader — redb writing into pages its file already had. A failure past that slack was not reached. Four 3 KB reviews went in; the fifth failed, and **iroh-docs' database refused everything after** ("Previous I/O error occurred. Please close and re-open the database"), its sync actor stopped, and iroh-blobs' actor stopped again. The read model and the search index failed to write (`warn`, `error`). |
+  | **Space freed** | Nothing came back while running. The group probed bob's announced holdings, every probe failed, and he was **marked red by two members**. `node.status` failed on the dead store, so **`distlib status` said "node not running"** of a running node. |
+  | **Restart** | Everything came back; nothing was corrupted. The half-fetched blob was resumed by the next download, byte-identical; reviews 1–4 were kept and 5–6 had been refused whole; the red mark cleared. Shutdown logged `error shutting down store: Oneshot recv error`. |
+
+  Joining 6e-1: a **free-space headroom** check before every fetch, add and export, custody and
+  emergency copies included, since `limit_bytes` alone let the volume fill; a custody fetch
+  **stops when its item is released**; `blobs/temp` **emptied at start**, before the store loads;
+  and a store that fails for good **stops the node** with an `error` naming the cause (Ivan) — a
+  node that is down is seen as down, where one that runs on announces holdings it cannot serve.
+  `distlib status` then needs no change.
 - **6e-1 — disk reserved for what is in flight (C51).** Admission accounts for in-flight bytes,
   staging and filesystem headroom; reservations are released on completion, failure, cancellation
   and retry. Abandoned upload staging expires while the node runs. A stopped GC stops local-write
-  protection from piling up temporary tags.
+  protection from piling up temporary tags. From 6e-0: a released custody item stops its fetch,
+  `blobs/temp` is emptied at start, and a store that fails for good stops the node.
 - **6e-2 — budgets before spawning.** Emergency copies take their fetch permit before a task is
   spawned; interactive downloads bound their export hashes; holdings bases fetched at once share an
   aggregate byte budget.
