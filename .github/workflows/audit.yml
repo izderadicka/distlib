@@ -9,9 +9,13 @@ name: Audit
 # the weekly run audits them as well, so an advisory there is triaged without
 # blocking pull requests.
 on:
+  # Docs-only changes cannot change the dependency tree; nothing requires
+  # these checks, so the workflow is simply not started for them.
   push:
     branches: [master]
+    paths-ignore: ["docs/**", "**.md"]
   pull_request:
+    paths-ignore: ["docs/**", "**.md"]
   schedule:
     - cron: "17 5 * * 1"
   workflow_dispatch:
