@@ -3,8 +3,12 @@ name: CI
 on:
   # `pull_request` covers feature branches; limiting `push` to master avoids running
   # every branch twice while a PR is open, while still verifying what landed.
+  # Docs-only changes skip CI: on master by `paths-ignore`, on pull requests by
+  # the `changes` job, since a workflow that never starts never reports the
+  # `CI result` the ruleset requires.
   push:
     branches: [master]
+    paths-ignore: ["docs/**", "**.md"]
   pull_request:
 
 concurrency:
@@ -17,9 +21,41 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
+  changes:
+    # Whether anything but docs changed: every file under `docs/` or a `.md`
+    # file means no. Nothing compiles a `.md` file in.
+    name: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code: ${{ steps.files.outputs.code }}
+    steps:
+      - id: files
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" != pull_request ]; then
+            echo code=true >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Fetched on its own line, so a failed call fails the job rather
+          # than reading as an empty list.
+          files=$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --jq '.[].filename')
+          if [ -z "$files" ] || grep -qvE '^docs/|\.md$' <<<"$files"; then
+            echo code=true >> "$GITHUB_OUTPUT"
+          else
+            echo code=false >> "$GITHUB_OUTPUT"
+          fi
+
   lint:
     # fmt and clippy are platform-independent; running them once is enough.
     name: fmt + clippy
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -36,6 +72,8 @@ jobs:
     # the Rust suite passes (phase 3's supply-chain rule). The Rust jobs serve
     # the committed placeholder instead (D7).
     name: ui (check + test + build)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -61,6 +99,8 @@ jobs:
     # reads `web/dist` as it runs, so building the UI after it is fine) and
     # Playwright's headless Chromium. Like `ui`, no Rust job depends on it.
     name: ui (end to end)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:
@@ -90,6 +130,8 @@ jobs:
 
   test:
     name: test (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -131,3 +173,17 @@ jobs:
           RUST_LOG: info,distlib=debug,distlib_api=debug,distlib_consensus=debug,distlib_custody=debug,distlib_net=debug,distlib_store=debug,distlib_sync=debug,iroh_gossip=debug,noq_proto=warn
       # nextest does not run doctests, so they need their own pass.
       - run: cargo test --workspace --all-features --doc
+
+  result:
+    # The one check the ruleset requires: every job passed, or was skipped as
+    # docs-only. A required check that is skipped counts as passed, but a
+    # skipped matrix job never takes its matrix name, so the ruleset names
+    # this job rather than the ones above.
+    name: CI result
+    if: always()
+    needs: [changes, lint, ui, ui-e2e, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
