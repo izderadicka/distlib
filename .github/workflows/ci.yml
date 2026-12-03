@@ -43,8 +43,9 @@ jobs:
             exit 0
           fi
           # Fetched on its own line, so a failed call fails the job rather
-          # than reading as an empty list.
-          files=$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --jq '.[].filename')
+          # than reading as an empty list. A rename counts by both its names:
+          # code moved into docs/ is code removed.
+          files=$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --jq '.[] | .filename, (.previous_filename // empty)')
           if [ -z "$files" ] || grep -qvE '^docs/|\.md$' <<<"$files"; then
             echo code=true >> "$GITHUB_OUTPUT"
           else
