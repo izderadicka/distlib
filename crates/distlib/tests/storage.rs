@@ -148,14 +148,20 @@ async fn admitted_fetches_count_each_other_until_they_end() {
         .await
         .unwrap();
     assert_eq!(room, Room::Made, "the same blob counts once");
+    let room_made = storage.room_made();
     let (room, _) = storage
         .make_room_if_it_fits(item(2), [(blob(2), 600)])
         .await
         .unwrap();
     assert_eq!(room, Room::Short(200));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), room_made.notified())
+            .await
+            .is_err(),
+        "the refused admission's own end makes no room"
+    );
 
     // Custody, short while the first is in flight, hears when it ends.
-    let room_made = storage.room_made();
     drop(first);
     tokio::time::timeout(Duration::from_secs(5), room_made.notified())
         .await

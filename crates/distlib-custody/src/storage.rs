@@ -11,7 +11,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt, io,
     num::NonZeroU64,
     path::{Path, PathBuf},
@@ -140,7 +140,8 @@ impl Drop for Reservation {
     fn drop(&mut self) {
         let mut in_flight = self.inner.in_flight();
         in_flight.reserved.remove(&self.id);
-        if std::mem::take(&mut in_flight.custody_waits) {
+        if in_flight.custody_waits_on.remove(&self.id) {
+            in_flight.custody_waits_on.clear();
             self.inner.room_made.notify_one();
         }
     }
@@ -151,9 +152,9 @@ impl Drop for Reservation {
 struct InFlight {
     next_id: u64,
     reserved: HashMap<u64, Reserved>,
-    /// A custody fetch came up short while these were in flight, and waits
-    /// for room: the first to end makes some, perhaps.
-    custody_waits: bool,
+    /// The admissions in flight when a custody fetch came up short: the
+    /// first of them to end makes room, perhaps.
+    custody_waits_on: HashSet<u64>,
 }
 
 #[derive(Debug)]
@@ -354,7 +355,7 @@ impl Storage {
         }
         let mut in_flight = self.inner.in_flight();
         if counted.iter().all(|id| in_flight.reserved.contains_key(id)) {
-            in_flight.custody_waits = true;
+            in_flight.custody_waits_on.extend(counted);
         } else {
             self.inner.room_made.notify_one();
         }
