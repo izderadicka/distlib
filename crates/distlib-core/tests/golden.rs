@@ -437,6 +437,7 @@ beat_interval_secs = 17
 gc_interval_secs = 19
 limit_bytes = 50000000000
 check_percent_per_week = 7
+min_free_percent = 3
 
 [transfer]
 max_fetches = 3
@@ -489,6 +490,7 @@ fn a_config_sample_with_every_key_keeps_loading() {
             gc_interval_secs: 19.try_into().unwrap(),
             limit_bytes: Some(50_000_000_000.try_into().unwrap()),
             check_percent_per_week: 7,
+            min_free_percent: 3.try_into().unwrap(),
         },
         transfer: TransferConfig {
             max_fetches: 3.try_into().unwrap(),

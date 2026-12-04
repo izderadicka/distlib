@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0.** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -183,7 +183,7 @@ The PR counts are estimates.
   the target is not replaced, a crash's staging is left as it was, and failed exports leave
   nothing.
 
-### 6e — gate 4: bounded disk, memory and work (5 PRs)
+### 6e — gate 4: bounded disk, memory and work (7 PRs)
 
 - **6e-0 — a full disk, by hand.** A disk filled below the storage limit during a fetch, an add and a
   log write; what the node does is recorded here, and what needs code joins 6e-1.
@@ -210,7 +210,17 @@ The PR counts are estimates.
   staging and filesystem headroom; reservations are released on completion, failure, cancellation
   and retry. Abandoned upload staging expires while the node runs. A stopped GC stops local-write
   protection from piling up temporary tags. From 6e-0: a released custody item stops its fetch,
-  `blobs/temp` is emptied at start, and a store that fails for good stops the node.
+  `blobs/temp` is emptied at start, and a store that fails for good stops the node. In three
+  PRs (P6-7): 6e-1a reservations and free space, 6e-1b the custody fetch, `blobs/temp` and the
+  failed store, 6e-1c upload staging and the temporary tags.
+
+  *6e-1a done:* each admission holds a `Reservation` until its fetch, download or import ends;
+  later admissions count its blobs against the limit and its unwritten bytes against the volume.
+  `[storage] min_free_percent` (default 5) refuses what would leave less free, evicting nothing,
+  and an export checks its destination the same way. Pinned in `distlib/tests/storage.rs`: two
+  fetches admitted together count each other until one ends, the same blob once; the volume's
+  free space counts fetches and imports under way, a file already here never refused; an add
+  and a download's export refused at 100 percent.
 - **6e-2 — budgets before spawning.** Emergency copies take their fetch permit before a task is
   spawned; interactive downloads bound their export hashes; holdings bases fetched at once share an
   aggregate byte budget.

@@ -28,8 +28,8 @@ use distlib_core::{
 };
 use distlib_custody::{
     COVERAGE_EVERY, CheckSources, Checks, Coverage, CoverageSources, Custody, CustodySources,
-    PinManager, PinSources, PledgedOnly, ProbeSources, Probes, RepairSources, Repairs, Storage,
-    StorageSources,
+    FreeSpace, PinManager, PinSources, PledgedOnly, ProbeSources, Probes, RepairSources, Repairs,
+    Storage, StorageSources,
 };
 use distlib_net::{
     AllowlistHooks, Blobs, BytePacer, Transport, allowlist, blobs::serving_events, build_endpoint,
@@ -468,7 +468,8 @@ struct CustodyInputs<'a> {
     availability: &'a Availability,
     blobs: &'a Blobs,
     events: &'a broadcast::Sender<Event>,
-    /// For the storage limit, the fetches at once, and the beat interval.
+    /// For the storage limit and free space, the fetches at once, and the
+    /// beat interval.
     config: &'a Config,
     /// Where the checks of kept copies save how far they have got.
     data_dir: &'a DataDir,
@@ -592,6 +593,10 @@ fn start_keeping(me: MemberId, inputs: &CustodyInputs<'_>) -> Keeping {
     let _custody = tracing::debug_span!(parent: None, "custody", me = %me.fmt_short()).entered();
     let storage = Storage::new(
         inputs.config.storage.limit_bytes,
+        FreeSpace {
+            dir: inputs.data_dir.blobs_dir(),
+            min_free: inputs.config.storage.min_free_percent,
+        },
         StorageSources {
             me,
             blobs: inputs.blobs.clone(),

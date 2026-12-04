@@ -700,7 +700,8 @@ impl Keeper {
     /// before anything is let go of. When even the whole cache is not room
     /// enough, custody evicts nothing and is not fetched; an emergency copy
     /// is fetched all the same, since a last copy matters more than the
-    /// limit.
+    /// limit. Neither is fetched when the volume would be left short of its
+    /// free space; both are asked again when their retry is due.
     ///
     /// Waits for one of the fetch slots first, and holds it throughout, so
     /// nothing is tagged or evicted for an item still waiting its turn.
@@ -724,7 +725,8 @@ impl Keeper {
             self.blobs.keep(reason, item_id, *hash).await?;
         }
         let sizes = files.iter().copied();
-        let room = if reason == KeepReason::Custody {
+        // Held until the files are fetched, or the fetch fails or is aborted.
+        let (room, _reserved) = if reason == KeepReason::Custody {
             self.storage.make_room_if_it_fits(item_id, sizes).await?
         } else {
             self.storage.make_room(item_id, sizes).await?

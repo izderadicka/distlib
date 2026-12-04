@@ -3,11 +3,24 @@
 //! let go of until what is about to be kept fits, those with the most copies
 //! elsewhere first, then those used longest ago (5e-8). A custody fetch that
 //! would not fit even so waits (P5-26).
+//!
+//! What is admitted is held by a [`Reservation`] until it has arrived, so the
+//! admissions after it count it before any of its bytes do (C51). And the
+//! volume keeps [`FreeSpace`] whatever the limit: a fetch or an import that
+//! would leave less is refused, since a full disk stops the blob store (6e-0).
 
-use std::{cmp::Reverse, collections::BTreeSet, fmt, num::NonZeroU64, sync::Arc, time::SystemTime};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fmt, io,
+    num::NonZeroU64,
+    path::{Path, PathBuf},
+    sync::{Arc, MutexGuard, PoisonError},
+    time::SystemTime,
+};
 
 use distlib_consensus::MembershipState;
-use distlib_core::{ContentHash, ItemId, KeepReason, MemberId};
+use distlib_core::{ContentHash, ItemId, KeepReason, MemberId, Percent};
 use distlib_net::{Blobs, NetError};
 use distlib_store::{Store, StoreError};
 use distlib_sync::{Availability, Holdings};
@@ -24,8 +37,10 @@ pub struct Storage {
 
 struct Inner {
     limit: Option<NonZeroU64>,
+    free_space: FreeSpace,
     sources: StorageSources,
     making_room: Mutex<()>,
+    in_flight: std::sync::Mutex<InFlight>,
 }
 
 /// The limit alone: availability holds the node's secret key, never printed.
@@ -34,6 +49,14 @@ impl fmt::Debug for Inner {
         f.debug_struct("Storage")
             .field("limit", &self.limit)
             .finish_non_exhaustive()
+    }
+}
+
+impl Inner {
+    fn in_flight(&self) -> MutexGuard<'_, InFlight> {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -50,6 +73,15 @@ pub struct StorageSources {
     pub availability: Availability,
     /// For the group's `replicas`.
     pub membership: watch::Receiver<MembershipState>,
+}
+
+/// How much of the blob store's volume stays free.
+#[derive(Debug, Clone)]
+pub struct FreeSpace {
+    /// Where the blob store is; any path on its volume.
+    pub dir: PathBuf,
+    /// `[storage] min_free_percent`.
+    pub min_free: Percent,
 }
 
 /// Whether what is about to be kept fits.
@@ -75,16 +107,82 @@ pub enum StorageError {
     Blobs(#[from] NetError),
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error(
+        "{short_by} bytes short of free space on the volume of {}, which keeps {min_free}% \
+         free (`[storage] min_free_percent`)",
+        dir.display()
+    )]
+    NoSpace {
+        dir: PathBuf,
+        short_by: u64,
+        min_free: Percent,
+    },
+    #[error("could not read the free space of {}", dir.display())]
+    FreeSpace {
+        dir: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+}
+
+/// Room held for bytes on their way: counted by every admission after it,
+/// against the limit and the volume's free space, until dropped once they
+/// have arrived or will not.
+#[must_use = "the room is held only while the reservation is"]
+#[derive(Debug)]
+pub struct Reservation {
+    inner: Arc<Inner>,
+    id: u64,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.inner.in_flight().reserved.remove(&self.id);
+    }
+}
+
+/// What the admitted work still has to write.
+#[derive(Debug, Default)]
+struct InFlight {
+    next_id: u64,
+    reserved: HashMap<u64, Reserved>,
+}
+
+#[derive(Debug)]
+struct Reserved {
+    /// Counted against the limit until they are counted as kept.
+    blobs: Vec<(ContentHash, u64)>,
+    /// Counted against the volume's free space until the reservation goes:
+    /// a blob part written counts whole.
+    bytes_to_write: u64,
+}
+
+impl InFlight {
+    fn bytes_to_write(&self) -> u64 {
+        self.reserved
+            .values()
+            .map(|reserved| reserved.bytes_to_write)
+            .fold(0, u64::saturating_add)
+    }
+
+    fn blobs(&self) -> impl Iterator<Item = (ContentHash, u64)> + '_ {
+        self.reserved
+            .values()
+            .flat_map(|reserved| reserved.blobs.iter().copied())
+    }
 }
 
 impl Storage {
-    /// Keeps the blobs in `sources` under `limit`. No limit when `None`.
-    pub fn new(limit: Option<NonZeroU64>, sources: StorageSources) -> Self {
+    /// Keeps the blobs in `sources` under `limit`, no limit when `None`, and
+    /// their volume `free_space`.
+    pub fn new(limit: Option<NonZeroU64>, free_space: FreeSpace, sources: StorageSources) -> Self {
         Self {
             inner: Arc::new(Inner {
                 limit,
+                free_space,
                 sources,
                 making_room: Mutex::new(()),
+                in_flight: std::sync::Mutex::default(),
             }),
         }
     }
@@ -99,11 +197,16 @@ impl Storage {
     /// itself, nor anything kept for a mandatory reason. When even that is not
     /// enough, all that can go is evicted anyway: whoever wanted the room is
     /// likely to want it again.
+    ///
+    /// Refused with [`StorageError::NoSpace`], evicting nothing, when writing
+    /// the files not here yet would leave the volume short of its free space:
+    /// an eviction frees space only at the next collection. The reservation
+    /// is to be held until the files have arrived.
     pub async fn make_room(
         &self,
         item: ItemId,
         files: impl IntoIterator<Item = (ContentHash, u64)>,
-    ) -> Result<Room, StorageError> {
+    ) -> Result<(Room, Reservation), StorageError> {
         self.evict_for(item, files, WhenShort::EvictAnyway).await
     }
 
@@ -114,8 +217,23 @@ impl Storage {
         &self,
         item: ItemId,
         files: impl IntoIterator<Item = (ContentHash, u64)>,
-    ) -> Result<Room, StorageError> {
+    ) -> Result<(Room, Reservation), StorageError> {
         self.evict_for(item, files, WhenShort::EvictNothing).await
+    }
+
+    /// Holds `bytes` of the volume's free space for a file being imported,
+    /// whose blob is not known until it is; refused when there is not that
+    /// much to spare.
+    pub async fn reserve_for_import(&self, bytes: u64) -> Result<Reservation, StorageError> {
+        let _making_room = self.inner.making_room.lock().await;
+        self.ensure_free_space(bytes)?;
+        Ok(self.reserve(Vec::new(), bytes))
+    }
+
+    /// Refuses writing `bytes` to `dir`, a download's destination, when that
+    /// would leave its volume less free than the blob store's is kept.
+    pub fn ensure_free_space_at(&self, dir: &Path, bytes: u64) -> Result<(), StorageError> {
+        ensure_free_space(dir, self.inner.free_space.min_free, bytes, 0)
     }
 
     async fn evict_for(
@@ -123,17 +241,76 @@ impl Storage {
         item: ItemId,
         files: impl IntoIterator<Item = (ContentHash, u64)>,
         when_short: WhenShort,
+    ) -> Result<(Room, Reservation), StorageError> {
+        let files: Vec<(ContentHash, u64)> = files.into_iter().collect();
+        let _making_room = self.inner.making_room.lock().await;
+        let bytes_to_write = self.bytes_not_here(&files).await?;
+        self.ensure_free_space(bytes_to_write)?;
+        let room = self.keep_under_limit(item, &files, when_short).await?;
+        Ok((room, self.reserve(files, bytes_to_write)))
+    }
+
+    /// Refuses writing `bytes` to the blob store's volume, on top of what the
+    /// admitted work still has to write, when that would leave it short of
+    /// its free space.
+    fn ensure_free_space(&self, bytes: u64) -> Result<(), StorageError> {
+        let FreeSpace { dir, min_free } = &self.inner.free_space;
+        let in_flight = self.inner.in_flight().bytes_to_write();
+        ensure_free_space(dir, *min_free, bytes, in_flight)
+    }
+
+    /// The bytes of `files` that are not all here: what fetching them writes.
+    async fn bytes_not_here(&self, files: &[(ContentHash, u64)]) -> Result<u64, StorageError> {
+        let mut missing = 0;
+        for &(hash, bytes) in files {
+            if !self.inner.sources.blobs.has(hash).await? {
+                missing += bytes;
+            }
+        }
+        Ok(missing)
+    }
+
+    fn reserve(&self, blobs: Vec<(ContentHash, u64)>, bytes_to_write: u64) -> Reservation {
+        let mut in_flight = self.inner.in_flight();
+        let id = in_flight.next_id;
+        in_flight.next_id += 1;
+        in_flight.reserved.insert(
+            id,
+            Reserved {
+                blobs,
+                bytes_to_write,
+            },
+        );
+        Reservation {
+            inner: Arc::clone(&self.inner),
+            id,
+        }
+    }
+
+    /// Evicts for `files` to fit under the limit, counting the blobs of the
+    /// admitted work not counted as kept yet.
+    async fn keep_under_limit(
+        &self,
+        item: ItemId,
+        files: &[(ContentHash, u64)],
+        when_short: WhenShort,
     ) -> Result<Room, StorageError> {
         let Some(limit) = self.inner.limit else {
             return Ok(Room::Made);
         };
-        let _making_room = self.inner.making_room.lock().await;
         let sources = &self.inner.sources;
         let kept = sources.blobs.kept_blobs().await?;
         let last_used = sources.store.last_used().await?;
         let online = sources.availability.online().borrow().clone();
         let replicas = usize::from(sources.membership.borrow().settings().replicas.get());
-        let plan = kept.evictions(item, kept.uncounted_bytes(files), limit.get(), |item| {
+        // Each blob once, however many admissions want it.
+        let arriving: BTreeMap<ContentHash, u64> = self
+            .inner
+            .in_flight()
+            .blobs()
+            .chain(files.iter().copied())
+            .collect();
+        let plan = kept.evictions(item, kept.uncounted_bytes(arriving), limit.get(), |item| {
             eviction_order(
                 copies_elsewhere(&sources.availability, item, &online),
                 replicas,
@@ -162,6 +339,46 @@ impl Storage {
         tracing::info!(%item, "evicted from the cache to stay within the storage limit");
         Ok(())
     }
+}
+
+/// Refuses writing `bytes` to `dir`'s volume, with `in_flight` more on their
+/// way, when that would leave less than `min_free` of it free. Writing
+/// nothing is never refused.
+fn ensure_free_space(
+    dir: &Path,
+    min_free: Percent,
+    bytes: u64,
+    in_flight: u64,
+) -> Result<(), StorageError> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    let volume = fs4::statvfs(dir).map_err(|source| StorageError::FreeSpace {
+        dir: dir.to_owned(),
+        source,
+    })?;
+    let to_write = bytes.saturating_add(in_flight);
+    match short_of_free_space(
+        volume.available_space(),
+        volume.total_space(),
+        min_free,
+        to_write,
+    ) {
+        0 => Ok(()),
+        short_by => Err(StorageError::NoSpace {
+            dir: dir.to_owned(),
+            short_by,
+            min_free,
+        }),
+    }
+}
+
+/// How far writing `bytes` to a volume of `total` bytes, `available` of them
+/// free, leaves it short of `min_free` of it free.
+fn short_of_free_space(available: u64, total: u64, min_free: Percent, bytes: u64) -> u64 {
+    bytes
+        .saturating_add(min_free.of(total))
+        .saturating_sub(available)
 }
 
 /// How many members in `online` hold a real copy of `item`: never this
@@ -210,6 +427,20 @@ mod tests {
     fn with_as_many_copies_the_older_goes_first() {
         assert!(eviction_order(1, 3, at(100)) < eviction_order(1, 3, at(200)));
         assert!(eviction_order(1, 3, None) < eviction_order(1, 3, at(100)));
+    }
+
+    #[test]
+    fn the_free_space_kept_is_a_share_of_the_whole_volume() {
+        let five = Percent::try_from(5).expect("5 is a percentage");
+        // 50 of 1000 stay free, so 150 free take 100 more, and not 101.
+        assert_eq!(short_of_free_space(150, 1_000, five, 100), 0);
+        assert_eq!(short_of_free_space(150, 1_000, five, 101), 1);
+        let none = Percent::try_from(0).expect("0 is a percentage");
+        assert_eq!(short_of_free_space(150, 1_000, none, 150), 0);
+        assert_eq!(
+            short_of_free_space(150, 1_000, none, u64::MAX),
+            u64::MAX - 150
+        );
     }
 
     #[test]

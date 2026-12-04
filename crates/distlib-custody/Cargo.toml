@@ -20,6 +20,8 @@ distlib-sync = { workspace = true }
 # A probe's item, custodian, file and chunk, chosen at random.
 getrandom = { workspace = true, features = ["std"] }
 chrono = { workspace = true }
+# The free space of a volume, kept above `[storage] min_free_percent`.
+fs4 = { workspace = true }
 serde = { workspace = true }
 # Where the checks of kept copies have got to, saved between runs.
 serde_json = { workspace = true }

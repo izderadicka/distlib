@@ -23,8 +23,8 @@ use distlib_core::{
     Series, TaskId, Ticket, Wish, WishFields, WishId, WishStatus,
 };
 use distlib_custody::{
-    CheckStatus, Checks, Coverage, Custody, PinCounts, ProbeError, Probes, Repairs, Room, Storage,
-    StorageError, Suspect, evidence_reason, suspects,
+    CheckStatus, Checks, Coverage, Custody, PinCounts, ProbeError, Probes, Repairs, Reservation,
+    Room, Storage, StorageError, Suspect, evidence_reason, suspects,
 };
 use distlib_net::{Blobs, NetError, blobs::Probed};
 use distlib_store::{
@@ -1139,9 +1139,10 @@ impl Api {
     /// than answered.
     async fn make_room_for_add(&self, item_id: ItemId, imported: &[ImportedFile]) {
         let files = imported.iter().map(|file| (file.hash, file.size));
+        // Imported already, so nothing is on its way to hold room for.
         match self.storage.make_room(item_id, files).await {
-            Ok(Room::Made) => {}
-            Ok(Room::Short(short_by)) => {
+            Ok((Room::Made, _imported)) => {}
+            Ok((Room::Short(short_by), _imported)) => {
                 tracing::warn!(item = %item_id, short_by, "over the storage limit with the whole cache evicted");
             }
             Err(error) => {
@@ -1301,7 +1302,8 @@ impl Api {
             .mark_used(params.item_id, SystemTime::now())
             .await
             .map_err(query_error)?;
-        self.make_room_for_download(params.item_id, &targets)
+        let reserved = self
+            .make_room_for_download(params.item_id, &targets)
             .await?;
 
         let bytes = targets.iter().map(|target| target.record.size).sum();
@@ -1325,24 +1327,24 @@ impl Api {
                 .collect::<Vec<_>>(),
         });
         let providers = self.providers_of(&params.item_id);
-        self.finish_download_in_background(params.item_id, targets, providers, task);
+        self.finish_download_in_background(params.item_id, targets, providers, task, reserved);
         Ok(answer)
     }
 
     /// Makes room for the files of `targets` not at their destination yet,
-    /// and refuses the download when even the whole cache is not room
-    /// enough. The cache is evicted all the same, so asking again after
-    /// freeing some space finds it free.
+    /// held until the download ends, and refuses the download when even the
+    /// whole cache is not room enough. The cache is evicted all the same, so
+    /// asking again after freeing some space finds it free.
     async fn make_room_for_download(
         &self,
         item_id: ItemId,
         targets: &[Target],
-    ) -> Result<(), Error> {
+    ) -> Result<Reservation, Error> {
         let files = targets
             .iter()
             .filter(|target| !target.in_place)
             .map(|target| (target.hash, target.record.size));
-        let room = self
+        let (room, reserved) = self
             .storage
             .make_room(item_id, files)
             .await
@@ -1353,7 +1355,7 @@ impl Api {
                  storage limit even with the whole cache evicted"
             )));
         }
-        Ok(())
+        Ok(reserved)
     }
 
     /// Where a download writes: the directory named, which has to exist
@@ -1400,13 +1402,16 @@ impl Api {
         targets: Vec<Target>,
         providers: Vec<MemberId>,
         mut task: tasks::Download,
+        reserved: Reservation,
     ) {
         // A clone, because the task outlives this call; every field is a
         // handle onto something shared.
         let api = self.clone();
         tokio::spawn(
             async move {
-                match api.fetch_all(item_id, targets, &providers, &mut task).await {
+                let fetched = api.fetch_all(item_id, targets, &providers, &mut task).await;
+                drop(reserved);
+                match fetched {
                     Ok(files) => {
                         api.recheck_holdings(item_id).await;
                         task.finish(files);
@@ -1493,6 +1498,11 @@ impl Api {
                     .map_err(net_error)?;
             }
             done += record.size;
+            if let Some(dir) = path.parent() {
+                self.storage
+                    .ensure_free_space_at(dir, record.size)
+                    .map_err(storage_error)?;
+            }
             if let Err(error) = self.blobs.export(hash, &path).await {
                 if matches!(error, NetError::DamagedCopy { .. }) {
                     self.repairs.damaged(hash).await;
@@ -1651,6 +1661,16 @@ impl Api {
                 ))
             })?;
 
+        // Held while the file is copied into the store. A path that cannot be
+        // read is left to `add_file`, which says why.
+        let size = tokio::fs::metadata(path)
+            .await
+            .map_or(0, |metadata| metadata.len());
+        let _importing = self
+            .storage
+            .reserve_for_import(size)
+            .await
+            .map_err(storage_error)?;
         let file = self
             .catalogue
             .add_file(path)

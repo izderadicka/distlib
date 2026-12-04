@@ -45,6 +45,8 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+# How much of the volume is free, for the storage headroom's tests.
+fs4 = { workspace = true }
 # Only to wait for a stopped runtime to let go of its databases.
 redb = { workspace = true }
 tempfile = { workspace = true }

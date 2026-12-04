@@ -485,6 +485,12 @@ more room; each item waiting is a copy short, and `distlib status` and the Node 
 warn of it. Only an emergency copy of an item down to its last copy is fetched past
 the limit.
 
+`[storage] min_free_percent` is how much of the data directory's volume stays free,
+5 percent unless set, whatever the limit: a full disk stops the node's store until it
+restarts. A download, an add or a custody fetch that would leave less free is refused,
+counting what the fetches under way have still to write; custody tries again later.
+A download's destination is held to the same.
+
 Custody follows weight, not the pledge exactly, so a node can be custodian of more
 than it pledged. It keeps all of it even so; `distlib status` and the Node page say
 so, and raising the pledge with `distlib pledge` tells the group the room it takes.

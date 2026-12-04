@@ -27,7 +27,7 @@ use distlib_core::{
     WishStatus,
 };
 use distlib_custody::{
-    CheckSources, Checks, Coverage, CoverageSources, Custody, CustodySources, PinCounts,
+    CheckSources, Checks, Coverage, CoverageSources, Custody, CustodySources, FreeSpace, PinCounts,
     ProbeSources, Probes, RepairSources, Repairs, Storage, StorageSources,
 };
 use distlib_net::{AllowlistHooks, Transport, allowlist, endpoint::configure};
@@ -2734,7 +2734,7 @@ async fn a_raise_waits_for_a_majority_of_the_core_and_says_so() {
     harness.shutdown().await;
 }
 
-/// Storage with no limit, which then evicts nothing.
+/// Storage with no limit, which then evicts nothing, and no free space kept.
 fn unlimited_storage(
     node: &MembershipNode,
     blobs: &distlib_net::Blobs,
@@ -2744,6 +2744,10 @@ fn unlimited_storage(
 ) -> Storage {
     Storage::new(
         None,
+        FreeSpace {
+            dir: std::env::temp_dir(),
+            min_free: 0.try_into().unwrap(),
+        },
         StorageSources {
             me: node.id(),
             blobs: blobs.clone(),
