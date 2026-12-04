@@ -186,6 +186,13 @@ async fn what_would_leave_the_volume_short_is_refused() {
     assert!(matches!(refused, StorageError::NoSpace { .. }), "{refused}");
     let refused = storage.reserve_for_import(most).await.unwrap_err();
     assert!(matches!(refused, StorageError::NoSpace { .. }), "{refused}");
+    // Sizes that add up past what a u64 holds do not wrap around to fit.
+    let half = u64::MAX / 2 + 1;
+    let refused = storage
+        .make_room(item(3), [(blob(3), half), (blob(4), half)])
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, StorageError::NoSpace { .. }), "{refused}");
     let own: ItemId = serde_json::from_value(added["item_id"].clone()).unwrap();
     let here = runtime
         .blobs()

@@ -261,10 +261,11 @@ impl Storage {
 
     /// The bytes of `files` that are not all here: what fetching them writes.
     async fn bytes_not_here(&self, files: &[(ContentHash, u64)]) -> Result<u64, StorageError> {
-        let mut missing = 0;
+        let mut missing: u64 = 0;
         for &(hash, bytes) in files {
             if !self.inner.sources.blobs.has(hash).await? {
-                missing += bytes;
+                // Sizes come from the catalogue, any member's word.
+                missing = missing.saturating_add(bytes);
             }
         }
         Ok(missing)
