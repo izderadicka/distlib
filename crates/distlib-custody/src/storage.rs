@@ -24,7 +24,7 @@ use distlib_core::{ContentHash, ItemId, KeepReason, MemberId, Percent};
 use distlib_net::{Blobs, NetError};
 use distlib_store::{Store, StoreError};
 use distlib_sync::{Availability, Holdings};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, Notify, watch};
 
 /// What this node's blobs may take, and the cache's eviction to stay within it.
 ///
@@ -41,6 +41,7 @@ struct Inner {
     sources: StorageSources,
     making_room: Mutex<()>,
     in_flight: std::sync::Mutex<InFlight>,
+    room_made: Arc<Notify>,
 }
 
 /// The limit alone: availability holds the node's secret key, never printed.
@@ -137,7 +138,11 @@ pub struct Reservation {
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.inner.in_flight().reserved.remove(&self.id);
+        let mut in_flight = self.inner.in_flight();
+        in_flight.reserved.remove(&self.id);
+        if std::mem::take(&mut in_flight.custody_waits) {
+            self.inner.room_made.notify_one();
+        }
     }
 }
 
@@ -146,6 +151,9 @@ impl Drop for Reservation {
 struct InFlight {
     next_id: u64,
     reserved: HashMap<u64, Reserved>,
+    /// A custody fetch came up short while these were in flight, and waits
+    /// for room: the first to end makes some, perhaps.
+    custody_waits: bool,
 }
 
 #[derive(Debug)]
@@ -183,6 +191,7 @@ impl Storage {
                 sources,
                 making_room: Mutex::new(()),
                 in_flight: std::sync::Mutex::default(),
+                room_made: Arc::new(Notify::new()),
             }),
         }
     }
@@ -190,6 +199,13 @@ impl Storage {
     /// The most the blobs this node keeps may take; no limit when `None`.
     pub fn limit(&self) -> Option<NonZeroU64> {
         self.inner.limit
+    }
+
+    /// Notified when room may have been made for a custody fetch that came
+    /// up short: an admission in flight when it did has ended. Others notify
+    /// it too, for room they make.
+    pub fn room_made(&self) -> Arc<Notify> {
+        Arc::clone(&self.inner.room_made)
     }
 
     /// Evicts cached items, in [`eviction_order`], until `files` of `item`
@@ -305,12 +321,11 @@ impl Storage {
         let online = sources.availability.online().borrow().clone();
         let replicas = usize::from(sources.membership.borrow().settings().replicas.get());
         // Each blob once, however many admissions want it.
-        let arriving: BTreeMap<ContentHash, u64> = self
-            .inner
-            .in_flight()
-            .blobs()
-            .chain(files.iter().copied())
-            .collect();
+        let (in_flight, arriving): (Vec<u64>, BTreeMap<ContentHash, u64>) = {
+            let in_flight = self.inner.in_flight();
+            let arriving = in_flight.blobs().chain(files.iter().copied()).collect();
+            (in_flight.reserved.keys().copied().collect(), arriving)
+        };
         let plan = kept.evictions(item, kept.uncounted_bytes(arriving), limit.get(), |item| {
             eviction_order(
                 copies_elsewhere(&sources.availability, item, &online),
@@ -319,6 +334,7 @@ impl Storage {
             )
         });
         if plan.short_by > 0 && when_short == WhenShort::EvictNothing {
+            self.wake_custody_when_any_ends(&in_flight);
             return Ok(Room::Short(plan.short_by));
         }
         for evicted in plan.items {
@@ -328,6 +344,20 @@ impl Storage {
             0 => Room::Made,
             short_by => Room::Short(short_by),
         })
+    }
+
+    /// Has [`Self::room_made`] notified when the first of the admissions
+    /// `counted` ends, or at once when one has since they were counted.
+    fn wake_custody_when_any_ends(&self, counted: &[u64]) {
+        if counted.is_empty() {
+            return;
+        }
+        let mut in_flight = self.inner.in_flight();
+        if counted.iter().all(|id| in_flight.reserved.contains_key(id)) {
+            in_flight.custody_waits = true;
+        } else {
+            self.inner.room_made.notify_one();
+        }
     }
 
     /// Lets go of `item`'s cached blobs; they go at the next collection.

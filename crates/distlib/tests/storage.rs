@@ -7,7 +7,7 @@ use std::{num::NonZeroU64, path::Path, time::Duration};
 
 use distlib::Runtime;
 use distlib_api::Api;
-use distlib_core::{Config, ContentHash, DataDir, ItemId, KeepReason, MemberId};
+use distlib_core::{Config, ContentHash, DataDir, FileRecord, Item, ItemId, KeepReason, MemberId};
 use distlib_custody::{FreeSpace, Room, Storage, StorageError, StorageSources};
 use iroh::SecretKey;
 use serde_json::{Value, json};
@@ -130,7 +130,7 @@ async fn an_add_that_would_grow_own_past_the_limit_is_refused() {
 
 /// Fetches admitted together count each other before any of their bytes
 /// arrive (C51), a blob two of them want once, and one that has ended counts
-/// no more.
+/// no more and wakes custody that came up short meanwhile.
 #[tokio::test]
 async fn admitted_fetches_count_each_other_until_they_end() {
     init_logging();
@@ -144,17 +144,22 @@ async fn admitted_fetches_count_each_other_until_they_end() {
         .unwrap();
     assert_eq!(room, Room::Made);
     let (room, _) = storage
-        .make_room_if_it_fits(item(2), [(blob(2), 600)])
-        .await
-        .unwrap();
-    assert_eq!(room, Room::Short(200));
-    let (room, _) = storage
         .make_room_if_it_fits(item(3), [(blob(1), 600)])
         .await
         .unwrap();
     assert_eq!(room, Room::Made, "the same blob counts once");
+    let (room, _) = storage
+        .make_room_if_it_fits(item(2), [(blob(2), 600)])
+        .await
+        .unwrap();
+    assert_eq!(room, Room::Short(200));
 
+    // Custody, short while the first is in flight, hears when it ends.
+    let room_made = storage.room_made();
     drop(first);
+    tokio::time::timeout(Duration::from_secs(5), room_made.notified())
+        .await
+        .expect("custody is woken when a fetch in flight ends");
     let (room, _) = storage
         .make_room_if_it_fits(item(2), [(blob(2), 600)])
         .await
@@ -257,6 +262,66 @@ async fn adds_and_downloads_keep_the_volume_free() {
             .contains("min_free_percent"),
         "{ended}"
     );
+    assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
+
+    runtime.shutdown().await;
+}
+
+/// A download's destination is checked for the bytes the store holds, not
+/// the size the catalogue declares, which is any member's word.
+#[tokio::test]
+async fn a_destination_is_checked_for_the_size_the_store_holds() {
+    init_logging();
+    let dir = TempDir::new().unwrap();
+    let (runtime, api) = founded_alone(dir.path(), 0).await;
+    let path = dir.path().join("book.epub");
+    std::fs::write(&path, vec![7; 600]).unwrap();
+    let hash = runtime.catalogue().add_file(&path).await.unwrap().hash;
+    let declared = FileRecord {
+        format: "epub".into(),
+        size: 0,
+        filename: "book.epub".into(),
+        seq: None,
+        disc: None,
+        title: None,
+        duration: None,
+    };
+    let mut item = Item::of_files([(hash, declared)].into()).unwrap();
+    item.title = Some("Declared empty".into());
+    runtime
+        .blobs()
+        .keep(KeepReason::Own, item.id, hash)
+        .await
+        .unwrap();
+    runtime.catalogue().write(&item).await.unwrap();
+    until(
+        "the read model has the item",
+        || async { runtime.store().item(item.id).await.unwrap() },
+        |stored| stored.is_some(),
+    )
+    .await;
+    let full = Api {
+        storage: storage_of(&runtime, dir.path(), 0, 100),
+        ..api
+    };
+
+    let dest = dir.path().join("downloads");
+    std::fs::create_dir(&dest).unwrap();
+    let started = full
+        .call(
+            "library.download",
+            Some(json!({ "item_id": item.id, "dest": dest })),
+        )
+        .await
+        .unwrap();
+    let task = json!({ "task_id": started["task_id"] });
+    let ended = until(
+        "the download ends",
+        || async { full.call("library.task", Some(task.clone())).await.unwrap() },
+        |state| state["state"] != "running",
+    )
+    .await;
+    assert_eq!(ended["state"], "failed", "{ended}");
     assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
 
     runtime.shutdown().await;

@@ -217,10 +217,12 @@ The PR counts are estimates.
   *6e-1a done:* each admission holds a `Reservation` until its fetch, download or import ends;
   later admissions count its blobs against the limit and its unwritten bytes against the volume.
   `[storage] min_free_percent` (default 5) refuses what would leave less free, evicting nothing,
-  and an export checks its destination the same way. Pinned in `distlib/tests/storage.rs`: two
-  fetches admitted together count each other until one ends, the same blob once; the volume's
-  free space counts fetches and imports under way, a file already here never refused; an add
-  and a download's export refused at 100 percent.
+  and an export checks its destination the same way, for the size the store holds. Custody short
+  of the limit while others were in flight is woken when the first ends. Pinned in
+  `distlib/tests/storage.rs`: two fetches admitted together count each other until one ends,
+  which wakes custody, the same blob once; the volume's free space counts fetches and imports
+  under way, a file already here never refused; an add and a download's export refused at 100
+  percent, the export also when the catalogue declares the file empty.
 - **6e-2 — budgets before spawning.** Emergency copies take their fetch permit before a task is
   spawned; interactive downloads bound their export hashes; holdings bases fetched at once share an
   aggregate byte budget.

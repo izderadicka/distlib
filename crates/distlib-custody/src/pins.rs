@@ -115,6 +115,9 @@ impl PinManager {
         } = sources;
         let following_failed_copies =
             failed_copies::follow(catalogue, availability.clone(), membership.clone());
+        // Shared with the storage, which notifies it when a fetch in flight
+        // ends while custody waits for room.
+        let room_made = storage.room_made();
         let keeper = Keeper {
             me,
             membership,
@@ -125,7 +128,6 @@ impl PinManager {
             storage,
             fetch_slots: Arc::new(Semaphore::new(max_fetches.get())),
         };
-        let room_made = Arc::new(Notify::new());
         let emergency = Emergency::new(
             keeper.clone(),
             custody.clone(),

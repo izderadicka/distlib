@@ -1499,8 +1499,10 @@ impl Api {
             }
             done += record.size;
             if let Some(dir) = path.parent() {
+                // All of it is here by now; an absent one fails in `export`.
+                let size = self.blobs.size(hash).await.map_err(net_error)?;
                 self.storage
-                    .ensure_free_space_at(dir, record.size)
+                    .ensure_free_space_at(dir, size.unwrap_or(record.size))
                     .map_err(storage_error)?;
             }
             if let Err(error) = self.blobs.export(hash, &path).await {

@@ -137,8 +137,17 @@ impl Blobs {
     /// How many chunks `hash` has, if all of it is here: what a probe of it
     /// picks from.
     pub async fn chunks(&self, hash: ContentHash) -> Result<Option<u64>> {
+        Ok(self
+            .size(hash)
+            .await?
+            .map(|size| size.div_ceil(CHUNK_BYTES).max(1)))
+    }
+
+    /// How many bytes `hash` has, if all of it is here: the store's count,
+    /// verified against the hash, where the catalogue's is a member's word.
+    pub async fn size(&self, hash: ContentHash) -> Result<Option<u64>> {
         Ok(match self.status(hash).await? {
-            BlobStatus::Complete { size } => Some(size.div_ceil(CHUNK_BYTES).max(1)),
+            BlobStatus::Complete { size } => Some(size),
             BlobStatus::Partial { .. } | BlobStatus::NotFound => None,
         })
     }
