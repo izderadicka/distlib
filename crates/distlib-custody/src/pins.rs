@@ -741,9 +741,9 @@ impl Keeper {
         }
         let providers = self.providers(item_id);
         let mut fetched = 0;
-        for (hash, _) in &files {
-            if !self.blobs.has(*hash).await? {
-                fetch_until_stalled(&self.blobs, *hash, providers.clone()).await?;
+        for &(hash, size) in &files {
+            if !self.blobs.has(hash).await? {
+                fetch_until_stalled(&self.blobs, hash, size, providers.clone()).await?;
                 fetched += 1;
             }
         }
@@ -834,10 +834,11 @@ impl Keeper {
 async fn fetch_until_stalled(
     blobs: &Blobs,
     hash: ContentHash,
+    declared: u64,
     providers: Vec<MemberId>,
 ) -> Result<(), KeepError> {
     let (progressed, mut progress) = watch::channel(());
-    let fetch = blobs.fetch_with_progress(hash, providers, move |_offset| {
+    let fetch = blobs.fetch_with_progress(hash, declared, providers, move |_offset| {
         progressed.send_replace(());
     });
     tokio::pin!(fetch);

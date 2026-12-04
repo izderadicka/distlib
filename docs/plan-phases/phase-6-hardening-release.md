@@ -217,7 +217,8 @@ The PR counts are estimates.
   *6e-1a done:* each admission holds a `Reservation` until its fetch, download or import ends;
   later admissions count its blobs against the limit and its unwritten bytes against the volume.
   `[storage] min_free_percent` (default 5) refuses what would leave less free, evicting nothing,
-  and an export checks its destination the same way, for the size the store holds. Custody short
+  and an export checks its destination the same way, for the size the store holds. A fetch stops
+  once past the size the catalogue gives its file. Custody short
   of the limit while others were in flight is woken when the first ends. Pinned in
   `distlib/tests/storage.rs`: two fetches admitted together count each other until one ends,
   which wakes custody, the same blob once; the volume's free space counts fetches and imports

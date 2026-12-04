@@ -793,7 +793,7 @@ async fn a_fetch_reports_offsets_that_climb_to_the_blobs_size() {
 
     let mut offsets = Vec::new();
     Blobs::new(&b_store, &b_endpoint)
-        .fetch_with_progress(hash, vec![a_id], |offset| offsets.push(offset))
+        .fetch_with_progress(hash, size, vec![a_id], |offset| offsets.push(offset))
         .await
         .unwrap();
 
@@ -814,6 +814,49 @@ async fn a_fetch_reports_offsets_that_climb_to_the_blobs_size() {
     let _ = a_router.shutdown().await;
 }
 
+/// A blob larger than the size its fetch was given is stopped once past it,
+/// and is not here whole.
+#[tokio::test]
+async fn a_fetch_past_the_declared_size_is_stopped() {
+    let a_secret = SecretKey::generate();
+    let a_id = MemberId::from(a_secret.public());
+    let a_store = MemStore::new();
+    let a_endpoint = endpoint(a_secret, vec![iroh_blobs::ALPN.to_vec()]).await;
+    let a_router = Router::builder(a_endpoint.clone())
+        .accept(iroh_blobs::ALPN, BlobsProtocol::new(&a_store, None))
+        .spawn();
+    let a_addr = NodeAddr::default().with_direct(
+        a_endpoint
+            .bound_sockets()
+            .into_iter()
+            .next()
+            .expect("a bound endpoint reports a socket"),
+    );
+    let size: u64 = 1024 * 1024;
+    let bytes: Vec<u8> = (0..size).map(|n| (n % 251) as u8).collect();
+    let hash = a_store.add_bytes(bytes).await.unwrap().hash;
+    let hash = ContentHash::from_bytes(*hash.as_bytes());
+
+    let b_store = MemStore::new();
+    let b_endpoint = endpoint(SecretKey::generate(), Vec::new()).await;
+    AddressBook::install(&b_endpoint)
+        .unwrap()
+        .learn(a_id, &a_addr);
+    let blobs = Blobs::new(&b_store, &b_endpoint);
+
+    let fetched = blobs
+        .fetch_with_progress(hash, size / 4, vec![a_id], |_| {})
+        .await;
+
+    assert!(
+        matches!(fetched, Err(NetError::LargerThanDeclared { declared, .. }) if declared == size / 4),
+        "{fetched:?}"
+    );
+    assert!(!blobs.has(hash).await.unwrap());
+
+    let _ = a_router.shutdown().await;
+}
+
 /// The other half of the acceptance: a fetch nobody can serve ends, and ends
 /// as a failure — the case where reimplementing the terminal rules could get
 /// it wrong by treating "the stream stopped" as "the blob is here".
@@ -828,7 +871,7 @@ async fn a_fetch_nobody_can_serve_reports_failure_not_success() {
     let fetched = tokio::time::timeout(
         Duration::from_secs(10),
         Blobs::new(&b_store, &b_endpoint)
-            .fetch_with_progress(hash, vec![stranger], |offset| offsets.push(offset)),
+            .fetch_with_progress(hash, 1, vec![stranger], |offset| offsets.push(offset)),
     )
     .await
     .expect("an unresolvable provider should fail quickly, not hang");

@@ -1484,7 +1484,9 @@ impl Api {
             // added the item, or may have downloaded it before, and in a
             // group of one there is nobody to ask at all.
             let already_here = self.blobs.has(hash).await.map_err(net_error)?;
-            if !already_here && let Err(failure) = self.fetch(hash, providers, done, task).await {
+            if !already_here
+                && let Err(failure) = self.fetch(hash, record.size, providers, done, task).await
+            {
                 // A fetch that failed is the first evidence that this node's
                 // idea of where everybody is might be out of date, so it is
                 // worth one question and one more attempt. The second error
@@ -1493,7 +1495,7 @@ impl Api {
                 if !refresh.spend().await {
                     return Err(net_error(failure));
                 }
-                self.fetch(hash, providers, done, task)
+                self.fetch(hash, record.size, providers, done, task)
                     .await
                     .map_err(net_error)?;
             }
@@ -1526,17 +1528,21 @@ impl Api {
         Ok(files)
     }
 
-    /// Fetches one file, reporting to `task` how far the whole download has
-    /// got: `before` bytes from the files already done, plus this one's.
+    /// Fetches one file of `declared` bytes, reporting to `task` how far the
+    /// whole download has got: `before` bytes from the files already done,
+    /// plus this one's.
     async fn fetch(
         &self,
         hash: ContentHash,
+        declared: u64,
         providers: &[MemberId],
         before: u64,
         task: &mut tasks::Download,
     ) -> Result<(), NetError> {
         self.blobs
-            .fetch_with_progress(hash, providers.to_vec(), |got| task.progress(before + got))
+            .fetch_with_progress(hash, declared, providers.to_vec(), |got| {
+                task.progress(before + got)
+            })
             .await
     }
 
