@@ -61,7 +61,10 @@ use iroh_blobs::{
     },
     store::fs::options::{InlineOptions, PathOptions},
 };
-use tokio::{io::AsyncWriteExt as _, sync::mpsc};
+use tokio::{
+    io::AsyncWriteExt as _,
+    sync::{Semaphore, mpsc},
+};
 
 use crate::{
     error::{NetError, Result},
@@ -85,7 +88,14 @@ pub struct Blobs {
     /// Where an fs store keeps its files, for [`Self::repair`]; `None` for a
     /// store in memory.
     files: Option<PathBuf>,
+    /// [`EXPORTS_AT_ONCE`] places, shared by every clone, one held through
+    /// each export's copy and hash.
+    exports: Arc<Semaphore>,
 }
+
+/// How many exports run at once on a node, each copying and hashing a whole
+/// file; the rest wait their turn (6e-2).
+const EXPORTS_AT_ONCE: usize = 2;
 
 impl Blobs {
     /// Wraps `store`, fetching over `endpoint`.
@@ -96,6 +106,7 @@ impl Blobs {
             downloader: store.downloader(endpoint),
             download_pacer: Arc::new(BytePacer::new(None)),
             files: None,
+            exports: Arc::new(Semaphore::new(EXPORTS_AT_ONCE)),
         }
     }
 
@@ -447,9 +458,17 @@ impl Blobs {
     /// is hashed before the move; a damaged one fails with
     /// [`NetError::DamagedCopy`].
     ///
+    /// **At most [`EXPORTS_AT_ONCE`] at a time**, on any clone; the rest
+    /// wait for a place before they stage anything.
+    ///
     /// Fails if the blob is not here in full; [`Self::has`] is how a caller
     /// asks first.
     pub async fn export(&self, hash: ContentHash, target: &Path) -> Result<()> {
+        let _place = self
+            .exports
+            .acquire()
+            .await
+            .expect("the export places are never closed");
         let failed = |source: Box<dyn std::error::Error + Send + Sync>| NetError::Export {
             hash,
             target: target.to_owned(),

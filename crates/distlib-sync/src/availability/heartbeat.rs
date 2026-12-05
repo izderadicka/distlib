@@ -33,7 +33,7 @@ use iroh_gossip::{
     proto::TopicId,
 };
 use tokio::{
-    sync::{broadcast, watch},
+    sync::{Semaphore, SemaphorePermit, broadcast, watch},
     task::{JoinHandle, JoinSet},
     time::Instant,
 };
@@ -72,6 +72,10 @@ const CHANGE_FLOOR: Duration = Duration::from_secs(10);
 
 /// The largest base list fetched: the format byte and [`BASE_MAX`] ids.
 const BASE_BYTES_MAX: u64 = 1 + 32 * BASE_MAX;
+
+/// The bytes of base lists held in memory at once, every fetch together: one
+/// list of the largest size (6e-2).
+const BASES_IN_MEMORY_BYTES: u64 = BASE_BYTES_MAX;
 
 /// The availability topic of `group`.
 pub fn topic_for(group: GroupId) -> TopicId {
@@ -542,7 +546,7 @@ async fn listen(listening: Listening, neighbours: &watch::Sender<usize>) {
         events,
     } = listening;
     let mut online = Online::new(me);
-    let mut fetches = JoinSet::new();
+    let mut fetches = BaseFetches::new(endpoint, holders.clone(), events.clone());
     loop {
         let expiry = online.next_expiry();
         tokio::select! {
@@ -560,13 +564,7 @@ async fn listen(listening: Listening, neighbours: &watch::Sender<usize>) {
                         &message.content,
                     );
                     match heard {
-                        Ok(Some(fetch)) => {
-                            reap(&mut fetches);
-                            fetches.spawn(
-                                learn(endpoint.clone(), holders.clone(), events.clone(), fetch)
-                                    .in_current_span(),
-                            );
-                        }
+                        Ok(Some(fetch)) => fetches.start(fetch),
                         Ok(None) => {}
                         Err(error) => tracing::warn!(
                             %error,
@@ -689,6 +687,52 @@ fn hear(hearing: Hearing<'_>, content: &[u8]) -> distlib_core::error::Result<Opt
     Ok(fetch.map(|base| Fetch { member, base }))
 }
 
+/// The base lists being fetched, each in a task of its own, and what they
+/// share.
+struct BaseFetches {
+    running: JoinSet<()>,
+    endpoint: Endpoint,
+    holders: Arc<Mutex<Holders>>,
+    events: broadcast::Sender<Event>,
+    /// [`BASES_IN_MEMORY_BYTES`], held by each list from its read until it is
+    /// taken in.
+    budget: Arc<Semaphore>,
+}
+
+impl BaseFetches {
+    fn new(
+        endpoint: Endpoint,
+        holders: Arc<Mutex<Holders>>,
+        events: broadcast::Sender<Event>,
+    ) -> Self {
+        let budget =
+            usize::try_from(BASES_IN_MEMORY_BYTES).expect("a base list's size fits in memory");
+        Self {
+            running: JoinSet::new(),
+            endpoint,
+            holders,
+            events,
+            budget: Arc::new(Semaphore::new(budget)),
+        }
+    }
+
+    /// Fetches `wanted` and takes it into the map, first forgetting the
+    /// fetches that have ended.
+    fn start(&mut self, wanted: Fetch) {
+        reap(&mut self.running);
+        self.running.spawn(
+            learn(
+                self.endpoint.clone(),
+                Arc::clone(&self.holders),
+                self.events.clone(),
+                Arc::clone(&self.budget),
+                wanted,
+            )
+            .in_current_span(),
+        );
+    }
+}
+
 /// Forgets the fetches that have ended, so the set holds only those running.
 fn reap(fetches: &mut JoinSet<()>) {
     while let Some(ended) = fetches.try_join_next() {
@@ -706,22 +750,33 @@ fn worth_retrying(error: &SyncError) -> bool {
     matches!(error, SyncError::BaseFetch { .. })
 }
 
-/// Fetches a member's base and takes it into the map.
+/// Fetches a member's base and takes it into the map, holding its bytes of
+/// `budget` until then.
 async fn learn(
     endpoint: Endpoint,
     holders: Arc<Mutex<Holders>>,
     events: broadcast::Sender<Event>,
+    budget: Arc<Semaphore>,
     wanted: Fetch,
 ) {
-    let fetched = fetch(&endpoint, wanted.member, wanted.base).await;
+    let (fetched, _held) = match fetch(&endpoint, wanted.member, wanted.base, &budget).await {
+        Ok((bytes, held)) => (Ok(bytes), Some(held)),
+        Err(error) => (Err(error), None),
+    };
     take_in(&mut lock(&holders), &events, wanted, fetched);
 }
 
 /// Fetches `member`'s `base` into memory, never into this node's store — so a
 /// receiver leaves nothing behind (D5). Its size is asked first, verified
 /// against the hash, so a member naming some huge blob as its list is refused
-/// before a byte of it is read.
-async fn fetch(endpoint: &Endpoint, member: MemberId, base: ContentHash) -> Result<Bytes> {
+/// before a byte of it is read, and the bytes it will take are held of
+/// `budget` before any is.
+async fn fetch<'budget>(
+    endpoint: &Endpoint,
+    member: MemberId,
+    base: ContentHash,
+    budget: &'budget Semaphore,
+) -> Result<(Bytes, SemaphorePermit<'budget>)> {
     let failed =
         |source: Box<dyn std::error::Error + Send + Sync>| SyncError::BaseFetch { member, source };
     let hash = Hash::from_bytes(*base.as_bytes());
@@ -735,10 +790,15 @@ async fn fetch(endpoint: &Endpoint, member: MemberId, base: ContentHash) -> Resu
     if size > BASE_BYTES_MAX {
         return Err(SyncError::BaseTooBig { member, size });
     }
-    get_blob(connection, hash)
+    let held = budget
+        .acquire_many(u32::try_from(size).expect("a base list's size fits in a u32"))
+        .await
+        .expect("the budget is never closed");
+    let bytes = get_blob(connection, hash)
         .bytes()
         .await
-        .map_err(|error| failed(error.into()))
+        .map_err(|error| failed(error.into()))?;
+    Ok((bytes, held))
 }
 
 /// Takes a member's fetched base into the map, and says so — or, failing,
@@ -1057,5 +1117,64 @@ mod tests {
         assert!(receiver.member_is_online());
         receiver.hear(&goodbye);
         assert!(receiver.member_is_online());
+    }
+
+    /// An endpoint on this machine, answering `alpns`.
+    async fn local_endpoint(alpns: Vec<Vec<u8>>) -> Endpoint {
+        Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::endpoint::RelayMode::Disabled)
+            .alpns(alpns)
+            .bind_addr(std::net::SocketAddr::from((
+                std::net::Ipv4Addr::LOCALHOST,
+                0,
+            )))
+            .unwrap()
+            .bind()
+            .await
+            .unwrap()
+    }
+
+    /// **A base list is not read until its bytes fit the budget (6e-2).**
+    /// With all but a byte of what the list takes held elsewhere, its fetch
+    /// waits; once that is let go, the list arrives, holding its size.
+    #[tokio::test]
+    async fn a_base_list_waits_for_its_bytes_of_the_budget() {
+        let store = iroh_blobs::store::mem::MemStore::new();
+        let list = vec![7_u8; 1 + 32 * 3];
+        let base = store.add_bytes(list.clone()).await.unwrap().hash;
+        let serving = local_endpoint(vec![iroh_blobs::ALPN.to_vec()]).await;
+        let member = MemberId::from(serving.secret_key().public());
+        let address = NodeAddr {
+            relay: None,
+            direct: serving.bound_sockets().into_iter().collect(),
+        };
+        let _router = iroh::protocol::Router::builder(serving)
+            .accept(
+                iroh_blobs::ALPN,
+                iroh_blobs::BlobsProtocol::new(&store, None),
+            )
+            .spawn();
+        let fetching = local_endpoint(Vec::new()).await;
+        distlib_net::AddressBook::install(&fetching)
+            .unwrap()
+            .learn(member, &address);
+        let budget = Semaphore::new(list.len());
+        let elsewhere = budget.acquire_many(2).await.unwrap();
+        let base = ContentHash::from_bytes(*base.as_bytes());
+
+        let fetched = fetch(&fetching, member, base, &budget);
+        tokio::pin!(fetched);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), &mut fetched)
+                .await
+                .is_err(),
+            "read with its bytes of the budget held elsewhere"
+        );
+        drop(elsewhere);
+        let (bytes, held) = fetched.await.unwrap();
+
+        assert_eq!(bytes, list);
+        assert_eq!(held.num_permits(), list.len());
+        assert_eq!(budget.available_permits(), 0);
     }
 }

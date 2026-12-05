@@ -4,7 +4,9 @@
 //! probe is not a live one (D11). It is kept, past the storage limit if need
 //! be, until the members obliged to keep the item hold enough copies (5e-6),
 //! and then moved to the cache (5e-7). Its fetch takes one of custody's
-//! `max_fetches` places, so many due at once arrive no faster than custody.
+//! `max_fetches` places before its task is spawned, so many due at once
+//! arrive no faster than custody, and wait as items rather than tasks: a look
+//! that finds no place free stops, and looks again once one is (6e-2).
 //! While it stays due, one more member in that order makes the copy each
 //! [`EMERGENCY_FALLBACK_AFTER`], in case those before keep failing (5i-6).
 //! An item whose last holder is away keeps how long it has been alone, and is
@@ -219,6 +221,8 @@ pub(crate) struct Emergency {
     /// room.
     room_made: Arc<Notify>,
     alone: AloneItems,
+    /// Set by a look that found a copy to make and no fetch slot free for it.
+    short_of_fetch_slots: bool,
 }
 
 impl Emergency {
@@ -234,6 +238,7 @@ impl Emergency {
             upgrade_required,
             room_made,
             alone: AloneItems::default(),
+            short_of_fetch_slots: false,
         }
     }
 
@@ -281,6 +286,9 @@ impl Emergency {
                 () = sleep_until(next_due.unwrap_or_else(Instant::now)), if next_due.is_some() => {
                     self.look(&mut copies).await;
                 }
+                () = self.keeper.fetch_slot_freed(), if self.short_of_fetch_slots => {
+                    self.look(&mut copies).await;
+                }
                 Some(joined) = copies.join_next_with_id() => match joined {
                     Ok((_, (item, copied))) => self.copied(item, copied),
                     Err(error) => {
@@ -306,9 +314,10 @@ impl Emergency {
     }
 
     /// Brings the items alone up to date, starts a copy of each one due that
-    /// is this node's to make, and moves to the cache the copies no longer
-    /// needed.
+    /// is this node's to make while fetch slots are free, and moves to the
+    /// cache the copies no longer needed.
     async fn look(&mut self, copies: &mut JoinSet<(ItemId, Result<(), KeepError>)>) {
+        self.short_of_fetch_slots = false;
         self.move_unneeded_copies_to_cache().await;
         let online = self.keeper.availability.online().borrow().clone();
         let mut holders: HashMap<ItemId, MemberId> = HashMap::new();
@@ -345,14 +354,21 @@ impl Emergency {
             let holder = holders[&item];
             match self.is_mine_to_copy(item, holder, &online, due_for).await {
                 Ok(true) => {
+                    let Some(slot) = self.keeper.free_fetch_slot() else {
+                        self.short_of_fetch_slots = true;
+                        return;
+                    };
                     tracing::info!(%item, holder = %holder.fmt_short(), "one copy left for too long; keeping an emergency copy");
                     let keeper = self.keeper.clone();
-                    let task = copies
-                        .spawn(
-                            async move { (item, keeper.keep(item, KeepReason::Emergency).await) }
+                    let task =
+                        copies
+                            .spawn(
+                                async move {
+                                    (item, keeper.keep(item, KeepReason::Emergency, slot).await)
+                                }
                                 .in_current_span(),
-                        )
-                        .id();
+                            )
+                            .id();
                     self.alone.copying(item, task);
                 }
                 Ok(false) => {}
