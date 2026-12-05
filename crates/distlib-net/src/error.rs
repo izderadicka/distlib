@@ -129,6 +129,13 @@ pub enum NetError {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
+    /// The blob store did not answer a read of its tags.
+    #[error("the blob store did not answer")]
+    NotAnswering {
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+
     /// The tags for one reason could not be listed.
     #[error("could not list the tags under {prefix}")]
     ListKept {

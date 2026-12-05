@@ -32,10 +32,13 @@ use distlib_custody::{
     Storage, StorageSources,
 };
 use distlib_net::{
-    AllowlistHooks, Blobs, BytePacer, Transport, allowlist, blobs::serving_events, build_endpoint,
+    AllowlistHooks, Blobs, BytePacer, NetError, Transport, allowlist, blobs::serving_events,
+    build_endpoint,
 };
 use distlib_store::{Projection, SearchIndex, Store};
-use distlib_sync::{Availability, Catalogue, CatalogueProtection, CatalogueStorage, Sources};
+use distlib_sync::{
+    Availability, Catalogue, CatalogueProtection, CatalogueStorage, Sources, SyncError,
+};
 use iroh::{Endpoint, SecretKey, protocol::Router};
 use iroh_blobs::{
     provider::events::EventSender,
@@ -82,6 +85,7 @@ pub struct Runtime {
     /// When the last garbage collection pass began; `None` before the first.
     collections: watch::Receiver<Option<SystemTime>>,
     upkeep: StorageUpkeep,
+    store_watch: StoreWatch,
     /// The downloads this node runs, and the bus that it and every other
     /// producer publish to — what this node tells whoever is watching it.
     /// Made here, by the thing that assembles the producers, so that each is
@@ -162,6 +166,7 @@ impl Runtime {
         // router so it watches before any peer sends changes — it replays the
         // document either way, but subscribing late is more work.
         let upkeep = StorageUpkeep::start(&store, served, &collections, gc_interval(config));
+        let store_watch = StoreWatch::start(&media, &catalogue);
         let uploads = open_uploads(config, data_dir).await?;
         let projection = Projection::start(
             catalogue.clone(),
@@ -206,6 +211,7 @@ impl Runtime {
             transfer_limits,
             collections,
             upkeep,
+            store_watch,
             tasks,
             // `join` keeps an absolute path as it is.
             downloads: data_dir.root().join(&config.library.download_dir),
@@ -285,6 +291,17 @@ impl Runtime {
     }
 
     /// The storage limit, and the cache's eviction to stay within it.
+    /// Resolves once a store the node cannot run without has stopped
+    /// answering for good; never, while they answer.
+    pub async fn store_failed(&self) -> Arc<StoreFailed> {
+        let mut failed = self.store_watch.failed.clone();
+        match failed.wait_for(Option::is_some).await {
+            Ok(failure) => Arc::clone(failure.as_ref().expect("waited for a failure")),
+            // The watch was stopped, the runtime shut down.
+            Err(_) => std::future::pending().await,
+        }
+    }
+
     pub fn storage(&self) -> &Storage {
         &self.keeping.storage
     }
@@ -340,8 +357,10 @@ impl Runtime {
         if let Some(transfer_limits) = &self.transfer_limits {
             transfer_limits.abort();
         }
-        // Before the router closes the blob store, which stops collection.
+        // Before the router closes the blob store, which stops collection,
+        // and the stores stop answering.
         self.upkeep.stop();
+        self.store_watch.task.abort();
         // **Then consensus, before the endpoint closes**: closing it takes
         // seconds, and Raft, left running, dials its peers through it and logs
         // every failure (5c-5b2).
@@ -693,6 +712,7 @@ async fn open_blobs(
     let (protected, collections) = stamp_each_collection(protected);
     // What `FsStore::load` does, with collection switched on.
     let mut options = Options::new(&root);
+    remove_leftover_temp_files(&options.path.temp_path).await?;
     options.gc = Some(GcConfig {
         interval: gc_interval(config),
         add_protected: Some(protected),
@@ -701,6 +721,19 @@ async fn open_blobs(
         .await
         .with_context(|| format!("could not open {}", root.display()))?;
     Ok((store, collections))
+}
+
+/// Empties `temp`, where the blob store writes an import before moving it
+/// into place: iroh-blobs leaves the copy of an import that failed, and
+/// never removes it (6e-0). Only while no store has it open, and after the
+/// membership database is, whose lock keeps out another node on this data
+/// directory.
+async fn remove_leftover_temp_files(temp: &Path) -> Result<()> {
+    match tokio::fs::remove_dir_all(temp).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("could not empty {}", temp.display())),
+    }
 }
 
 /// `[storage] gc_interval_secs`.
@@ -754,6 +787,93 @@ impl StorageUpkeep {
         self.served_recorder.abort();
         self.collection_watch.abort();
     }
+}
+
+/// Checks that the stores still answer, and says when one stops for good.
+struct StoreWatch {
+    task: JoinHandle<()>,
+    /// A store that stopped answering for good, once one has.
+    failed: watch::Receiver<Option<Arc<StoreFailed>>>,
+}
+
+impl StoreWatch {
+    fn start(blobs: &Blobs, catalogue: &Catalogue) -> Self {
+        let (failed, failed_receiver) = watch::channel(None);
+        let (blobs, catalogue) = (blobs.clone(), catalogue.clone());
+        let task = tokio::spawn(async move {
+            let failure = until_a_store_fails(STORES_CHECKED_EVERY, || {
+                let (blobs, catalogue) = (blobs.clone(), catalogue.clone());
+                async move { check_stores(&blobs, &catalogue).await }
+            })
+            .await;
+            tracing::error!(
+                %failure,
+                cause = %error_chain(&failure),
+                "a store has stopped answering, and the node stops: one that cannot write \
+                 would announce what it cannot serve"
+            );
+            failed.send_replace(Some(Arc::new(failure)));
+        });
+        Self {
+            task,
+            failed: failed_receiver,
+        }
+    }
+}
+
+/// How often the stores are asked whether they still answer.
+const STORES_CHECKED_EVERY: Duration = Duration::from_secs(10);
+/// How many checks in a row a store fails before it counts as failed for
+/// good: a store that stopped once a write failed never answers again, and
+/// one slow moment is not that.
+const FAILED_CHECKS_TO_STOP: u32 = 3;
+
+/// A store the node cannot run without stopped answering, so the node stops
+/// (6e-0). A restart reopens it, once what made it fail, a full disk say, is
+/// put right.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreFailed {
+    #[error("the blob store stopped answering")]
+    Blobs(#[source] NetError),
+    #[error("the catalogue's store stopped answering")]
+    Catalogue(#[source] SyncError),
+}
+
+async fn check_stores(blobs: &Blobs, catalogue: &Catalogue) -> Result<(), StoreFailed> {
+    blobs.check().await.map_err(StoreFailed::Blobs)?;
+    catalogue.check().await.map_err(StoreFailed::Catalogue)
+}
+
+/// Runs `check` every `every` until it fails [`FAILED_CHECKS_TO_STOP`] times
+/// in a row, and returns the last failure.
+async fn until_a_store_fails<Checked: Future<Output = Result<(), StoreFailed>>>(
+    every: Duration,
+    mut check: impl FnMut() -> Checked,
+) -> StoreFailed {
+    let mut checks = tokio::time::interval(every);
+    checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut failed_in_a_row = 0;
+    loop {
+        checks.tick().await;
+        match check().await {
+            Ok(()) => failed_in_a_row = 0,
+            Err(failure) => {
+                failed_in_a_row += 1;
+                if failed_in_a_row == FAILED_CHECKS_TO_STOP {
+                    return failure;
+                }
+                tracing::warn!(%failure, cause = %error_chain(&failure), "a store did not answer; asking again");
+            }
+        }
+    }
+}
+
+/// `error`'s causes, each after the one it caused.
+fn error_chain(error: &dyn std::error::Error) -> String {
+    std::iter::successors(error.source(), |cause| cause.source())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(": ")
 }
 
 /// Logs an error, once, when no collection pass begins for twice `interval`.
@@ -844,6 +964,36 @@ mod tests {
         assert!(matches!(outcome, ProtectOutcome::Continue));
         assert_eq!(live, HashSet::from([referenced]));
         assert!(collections.borrow().is_some());
+    }
+
+    /// A store counts as failed for good only after three failed checks in
+    /// a row: one that answers between failures starts the count again.
+    #[tokio::test(start_paused = true)]
+    async fn a_store_fails_for_good_after_three_failed_checks_in_a_row() {
+        let answers = [false, true, false, false, true, false, false, false, true];
+        let mut asked = 0;
+        let started = tokio::time::Instant::now();
+
+        let failure = until_a_store_fails(Duration::from_secs(10), || {
+            let answered = answers[asked];
+            asked += 1;
+            std::future::ready(if answered {
+                Ok(())
+            } else {
+                Err(StoreFailed::Blobs(NetError::NotAnswering {
+                    source: "gone".into(),
+                }))
+            })
+        })
+        .await;
+
+        assert!(matches!(failure, StoreFailed::Blobs(_)), "{failure}");
+        assert_eq!(asked, 8, "the third failure in a row, not before");
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_secs(70),
+            "a check every ten seconds"
+        );
     }
 
     /// Passes on time are quiet; none for two intervals is reported.

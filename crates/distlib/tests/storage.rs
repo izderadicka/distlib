@@ -15,7 +15,8 @@ use tempfile::TempDir;
 
 mod common;
 use common::{
-    PLEDGE, api, collecting, config, found, group_settings, init_logging, until, until_within,
+    PLEDGE, api, collecting, config, found, group_settings, init_logging, until, until_released,
+    until_within,
 };
 
 /// A group of one, founded, with its catalogue open and `limit` bytes of
@@ -244,12 +245,20 @@ async fn adds_and_downloads_keep_the_volume_free() {
     assert!(refused.contains("min_free_percent"), "{refused}");
     assert_eq!(storage(&full).await["own_bytes"], 600, "nothing kept");
 
+    // A download reads the read model, which the add reaches a moment later.
+    let item: ItemId = serde_json::from_value(added["item_id"].clone()).unwrap();
+    until(
+        "the read model has the item",
+        || async { runtime.store().item(item).await.unwrap() },
+        |stored| stored.is_some(),
+    )
+    .await;
     let dest = dir.path().join("downloads");
     std::fs::create_dir(&dest).unwrap();
     let started = full
         .call(
             "library.download",
-            Some(json!({ "item_id": added["item_id"], "dest": dest })),
+            Some(json!({ "item_id": item, "dest": dest })),
         )
         .await
         .unwrap();
@@ -330,6 +339,64 @@ async fn a_destination_is_checked_for_the_size_the_store_holds() {
     assert_eq!(ended["state"], "failed", "{ended}");
     assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
 
+    runtime.shutdown().await;
+}
+
+/// What a failed import left in the blob store's `temp` is gone after a
+/// restart (6e-0).
+#[tokio::test]
+async fn a_restart_empties_the_blob_stores_temp() {
+    init_logging();
+    let dir = TempDir::new().unwrap();
+    let key = SecretKey::generate();
+    let solo_config = config(&[key.public().into()]);
+    let (runtime, api) = founded_alone_with(dir.path(), &key, &solo_config).await;
+    runtime.shutdown().await;
+    drop((runtime, api));
+    let data_dir = DataDir::new(dir.path().join("solo"));
+    until_released(&data_dir).await;
+    let leftover = data_dir
+        .blobs_dir()
+        .join("temp")
+        .join("an-import-that-failed");
+    std::fs::write(&leftover, vec![0; 1_000]).unwrap();
+
+    let runtime = Runtime::start(&key, &solo_config, &data_dir).await.unwrap();
+
+    assert!(!leftover.exists(), "{} was left", leftover.display());
+    assert!(
+        data_dir.blobs_dir().join("temp").is_dir(),
+        "the store makes it again"
+    );
+    runtime.shutdown().await;
+}
+
+/// A store that stops answering stops the node (6e-0): its iroh-docs engine
+/// shut down under it, as a failed write leaves it, is reported once three
+/// checks ten seconds apart have failed.
+#[cfg(feature = "slow-tests")]
+#[tokio::test]
+async fn a_store_that_stops_answering_is_reported() {
+    init_logging();
+    let dir = TempDir::new().unwrap();
+    let (runtime, _api) = founded_alone(dir.path(), 0).await;
+    let docs = runtime
+        .catalogue()
+        .protocols()
+        .into_iter()
+        .find(|(alpn, _)| alpn == iroh_docs::ALPN)
+        .unwrap()
+        .1;
+
+    docs.shutdown().await;
+
+    let failure = tokio::time::timeout(Duration::from_secs(60), runtime.store_failed())
+        .await
+        .expect("reported within three checks");
+    assert!(
+        matches!(*failure, distlib::StoreFailed::Catalogue(_)),
+        "{failure}"
+    );
     runtime.shutdown().await;
 }
 

@@ -41,10 +41,14 @@ iroh-blobs = { workspace = true }
 tokio = { workspace = true }
 clap = { workspace = true }
 anyhow = { workspace = true }
+# A store that failed for good, typed for the caller that stops the node.
+thiserror = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+# The documents' ALPN, to shut their engine down under a running node.
+iroh-docs = { workspace = true }
 # How much of the volume is free, for the storage headroom's tests.
 fs4 = { workspace = true }
 # Only to wait for a stopped runtime to let go of its databases.

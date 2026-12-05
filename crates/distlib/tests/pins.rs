@@ -1332,6 +1332,56 @@ async fn the_fewest_copies_go_first_at_no_less_than_the_groups_minimum() {
     }
 }
 
+/// **A custody fetch stops when its item is let go of** (6e-0, where one
+/// released went on to fill the volume). The second member, fetching at the
+/// group's minimum, becomes custodian of a book that takes twenty seconds to
+/// arrive, and pledges nothing while it is on its way: the fetch stops, and
+/// the book is not here whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_custody_fetch_stops_when_its_item_is_let_go_of() {
+    // Twenty seconds at the group's minimum.
+    const SIZE: usize = 10_000_000;
+    init_logging();
+    let dir = TempDir::new().unwrap();
+    let at_the_minimum = TransferConfig {
+        max_download_rate: NonZeroU64::new(MIN_TRANSFER_RATE),
+        ..TransferConfig::default()
+    };
+    let (founder, second, third) = three_nodes_with(
+        dir.path(),
+        [100 * GB, 0, 0],
+        [
+            Tuning::default(),
+            Tuning {
+                transfer: at_the_minimum,
+                ..Tuning::default()
+            },
+            Tuning::default(),
+        ],
+    )
+    .await;
+    let (item, file) = add_a_book(&founder, dir.path(), "Middlemarch", SIZE).await;
+    until_projected(&second.runtime, item, 1, "the second member").await;
+
+    second
+        .call("group.pledge_set", json!({ "bytes": 100 * GB }))
+        .await;
+    second.until_pins("fetching", 1).await;
+    second.call("group.pledge_set", json!({ "bytes": 0 })).await;
+    second.until_custodian_of(0).await;
+    second.until_pins("fetching", 0).await;
+
+    assert!(
+        !second.runtime.blobs().has(file).await.unwrap(),
+        "the fetch went on after the book was let go of"
+    );
+    assert!(!second.keeps(KeepReason::Custody, item, file).await);
+
+    for node in [founder, second, third] {
+        node.stop().await;
+    }
+}
+
 /// **What a node serves is limited, to no less than the group's minimum.**
 /// The founder serves at a limit below the group's minimum. The second member,
 /// custodian of everything, fetches the founder's book unasked, and it takes

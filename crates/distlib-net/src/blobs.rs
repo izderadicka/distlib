@@ -198,6 +198,20 @@ impl Blobs {
             })
     }
 
+    /// Whether the store still answers: a read of one tag, which goes to
+    /// the database its tags and blobs are recorded in. That stops for good
+    /// once a write to it fails, a full disk's for one (6e-0).
+    pub async fn check(&self) -> Result<()> {
+        self.store
+            .tags()
+            .get("distlib/check")
+            .await
+            .map(|_tag| ())
+            .map_err(|source| NetError::NotAnswering {
+                source: Box::new(source),
+            })
+    }
+
     /// Every blob kept for any reason, with its size and the tags that keep
     /// it.
     ///

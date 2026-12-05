@@ -489,7 +489,9 @@ the limit.
 5 percent unless set, whatever the limit: a full disk stops the node's store until it
 restarts. A download, an add or a custody fetch that would leave less free is refused,
 counting what the fetches under way have still to write; custody tries again later.
-A download's destination is held to the same.
+A download's destination is held to the same. Should a store fail all the same, the
+node stops with an error naming it rather than run on unable to write; start it again
+once there is space.
 
 Custody follows weight, not the pledge exactly, so a node can be custodian of more
 than it pledged. It keeps all of it even so; `distlib status` and the Node page say

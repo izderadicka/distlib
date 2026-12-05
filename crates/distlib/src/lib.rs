@@ -8,4 +8,4 @@ pub mod cli;
 pub mod commands;
 pub mod runtime;
 
-pub use runtime::{Runtime, alpns};
+pub use runtime::{Runtime, StoreFailed, alpns};
