@@ -14,6 +14,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use axum::body::Body;
 use distlib_consensus::{
     ConsensusError, MemberProfile, MembershipEvent, MembershipNode, MembershipState, PROTOCOL_MAX,
 };
@@ -41,7 +42,7 @@ use crate::{
     availability::Seen,
     rpc::Error,
     tasks::{self, Downloaded, Source, Tasks},
-    uploads::{Staged, UploadId, Uploads},
+    uploads::{Staged, UploadError, UploadId, Uploaded, Uploads},
 };
 
 /// A ceiling on a page's `limit` — `library.search`'s and `library.list`'s —
@@ -1068,7 +1069,7 @@ impl Api {
     async fn add(&self, params: Add) -> Result<Value, Error> {
         // Taken first, so a refused call still deletes its uploads, when
         // `_staged` is dropped.
-        let (uploaded, _staged) = self.take_uploads(&params.uploads).await?;
+        let (uploaded, _staged) = self.take_uploads(&params.uploads)?;
         let (item, imported) = self
             .item_from_files(files_or_uploads(&params.files, &uploaded)?)
             .await?;
@@ -1151,24 +1152,34 @@ impl Api {
         }
     }
 
+    /// Receives one upload for `library.add`, of `declared` bytes when its
+    /// sender says: refused when larger than an upload may be, or when it
+    /// would leave the volume short of its free space.
+    pub async fn receive_upload(
+        &self,
+        filename: &str,
+        declared: Option<u64>,
+        body: Body,
+    ) -> Result<Uploaded, UploadError> {
+        let max = self.uploads.max_bytes();
+        if declared.is_some_and(|length| length > max) {
+            return Err(UploadError::TooLarge { max });
+        }
+        // Held while it is written; once it is, the volume's free space shows
+        // it.
+        let _writing = self.storage.reserve_for_file(declared.unwrap_or(0)).await?;
+        self.uploads.receive(filename, body).await
+    }
+
     /// Takes the uploads named: their paths, and the guards that delete them
     /// when dropped.
-    async fn take_uploads(
-        &self,
-        uploads: &[UploadId],
-    ) -> Result<(Vec<PathBuf>, Vec<Staged>), Error> {
-        let mut paths = Vec::with_capacity(uploads.len());
-        let mut staged = Vec::with_capacity(uploads.len());
-        for upload in uploads {
-            let (path, guard) = self
-                .uploads
-                .take(*upload)
-                .await
-                .map_err(|error| Error::invalid_params(error.to_string()))?;
-            paths.push(path);
-            staged.push(guard);
-        }
-        Ok((paths, staged))
+    fn take_uploads(&self, uploads: &[UploadId]) -> Result<(Vec<PathBuf>, Vec<Staged>), Error> {
+        let taken: Vec<_> = uploads
+            .iter()
+            .map(|upload| self.uploads.take(*upload))
+            .collect::<Result<_, _>>()
+            .map_err(|error| Error::invalid_params(error.to_string()))?;
+        Ok(taken.into_iter().unzip())
     }
 
     /// An item of the files at `paths`, its id the fingerprint of what it
@@ -1676,7 +1687,7 @@ impl Api {
             .map_or(0, |metadata| metadata.len());
         let _importing = self
             .storage
-            .reserve_for_import(size)
+            .reserve_for_file(size)
             .await
             .map_err(storage_error)?;
         let file = self

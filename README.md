@@ -402,7 +402,8 @@ curl -s http://127.0.0.1:11280/rpc \
 
 Beside `/rpc`, `GET /events` streams what changes (membership, catalogue items, an item's
 bookmarks, wishes, a member's availability, download progress) as server-sent events, and `POST /upload?filename=…` takes one
-file for `library.add`. Both need the same token.
+file for `library.add`. Both need the same token. An upload `library.add` has not taken within six hours is removed, and one
+that would leave the volume short of `[storage] min_free_percent` is refused with `507`.
 
 **Loopback and a token, deliberately.** Whoever can call this can make the node
 propose membership changes as itself. That is narrower than holding the node's key —

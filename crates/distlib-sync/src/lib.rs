@@ -19,4 +19,4 @@ pub use catalogue::{
 };
 pub use changes::{Batch, Changes, LastSync, SyncState};
 pub use error::{Result, SyncError};
-pub use protection::CatalogueProtection;
+pub use protection::{COLLECTION_STOPPED_AFTER_INTERVALS, CatalogueProtection};

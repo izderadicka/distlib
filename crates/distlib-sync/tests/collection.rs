@@ -37,7 +37,7 @@ const PASS_EVERY: Duration = Duration::from_millis(100);
 async fn a_write_made_while_a_pass_runs_keeps_its_content() {
     let secret = SecretKey::generate();
     let me = MemberId::from(secret.public());
-    let (protection, protected_by_catalogue) = CatalogueProtection::new();
+    let (protection, protected_by_catalogue) = CatalogueProtection::new(PASS_EVERY);
     let catalogue_once_open: Arc<OnceLock<Catalogue>> = Arc::default();
     let passes = Arc::new(AtomicU64::new(0));
     let protected = write_once_mid_pass(

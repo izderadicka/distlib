@@ -54,6 +54,8 @@ distlib-net = { workspace = true }
 # an in-memory one costs nothing these tests need to pay for.
 iroh-blobs = { workspace = true }
 tempfile = { workspace = true }
+# Paused time, for the expiry of uploads.
+tokio = { workspace = true, features = ["test-util"] }
 # Logs a failing test's steps, from `RUST_LOG` — see the CI workflow.
 tracing-subscriber = { workspace = true }
 

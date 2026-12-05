@@ -65,6 +65,7 @@ use serde_json::Value;
 use tokio::net::TcpListener;
 
 pub use client::{Client, ClientError, Events, Watched};
+use distlib_custody::StorageError;
 pub use methods::{Api, UnpublishedOwn};
 use rpc::{Error, Request, Response};
 use uploads::UploadError;
@@ -247,7 +248,8 @@ struct UploadQuery {
 /// limit, which applies to the extractors that buffer, is not what bounds it:
 /// `[api] max_upload_bytes` is, checked against a declared length before
 /// anything is read and against the bytes themselves as they arrive — a body
-/// sent in chunks declares none. Answers with the upload's id, for
+/// sent in chunks declares none. Refused, too, when it would leave the volume
+/// short of its free space (6e-1c). Answers with the upload's id, for
 /// `library.add`; every refusal is JSON, like the rest of the API (D9).
 async fn upload(
     State(shared): State<Arc<Shared>>,
@@ -261,18 +263,10 @@ async fn upload(
             Error::invalid_params("POST /upload needs the file's name, as ?filename="),
         );
     };
-    let uploads = &shared.api.uploads;
     let declared = headers
         .get(CONTENT_LENGTH)
         .and_then(|length| length.to_str().ok()?.parse::<u64>().ok());
-    let result = if declared.is_some_and(|length| length > uploads.max_bytes()) {
-        Err(UploadError::TooLarge {
-            max: uploads.max_bytes(),
-        })
-    } else {
-        uploads.receive(&filename, body).await
-    };
-    match result {
+    match shared.api.receive_upload(&filename, declared, body).await {
         Ok(uploaded) => Json(uploaded).into_response(),
         Err(error) => {
             let (status, answer) = match error {
@@ -284,7 +278,11 @@ async fn upload(
                     StatusCode::BAD_REQUEST,
                     Error::invalid_params(error.to_string()),
                 ),
-                UploadError::Io { .. } => (
+                UploadError::Storage(StorageError::NoSpace { .. }) => (
+                    StatusCode::INSUFFICIENT_STORAGE,
+                    Error::failed(error.to_string()),
+                ),
+                UploadError::Io { .. } | UploadError::Storage(_) => (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Error::failed(error.to_string()),
                 ),

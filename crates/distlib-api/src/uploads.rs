@@ -19,20 +19,33 @@
 //! rather than code after an `await`, because a dropped future runs no more
 //! of its own code. What can still be left is an upload nobody ever named to
 //! `library.add` — a page closed between the two calls, or a call whose params
-//! did not parse — and [`Uploads::open`] clears those when the node starts.
+//! did not parse. [`Uploads::expire_unclaimed`] removes those once they are
+//! [`UNCLAIMED_UPLOADS_EXPIRE_AFTER`] old, and [`Uploads::open`] clears what a
+//! previous run left.
 
 use std::{
+    collections::HashMap,
     fmt,
     io::{self, ErrorKind},
     path::{Path, PathBuf},
     str::FromStr,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
 };
 
 use axum::body::Body;
 use data_encoding::HEXLOWER;
+use distlib_custody::StorageError;
 use futures_lite::StreamExt as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
-use tokio::io::AsyncWriteExt as _;
+use tokio::{io::AsyncWriteExt as _, time::Instant};
+
+/// How long an upload waits for `library.add` before it is removed. The web UI
+/// uploads every file of an item before it adds any, so the first file of a
+/// large item on a slow link waits for all the others.
+pub const UNCLAIMED_UPLOADS_EXPIRE_AFTER: Duration = Duration::from_secs(6 * 60 * 60);
+/// How often uploads are checked for ones that expired.
+pub const UNCLAIMED_UPLOADS_CHECKED_EVERY: Duration = Duration::from_secs(10 * 60);
 
 /// Names one upload. Random, and written as 32 lower-case hex digits — so a
 /// name that parses as one can only ever be a single, plain path component.
@@ -101,15 +114,26 @@ pub enum UploadError {
     Broken(String),
     #[error("no such upload: {0}")]
     Unknown(UploadId),
+    #[error(transparent)]
+    Storage(#[from] StorageError),
     #[error("{}: {source}", path.display())]
     Io { path: PathBuf, source: io::Error },
 }
 
-/// Where uploads are held, and how large one may be.
+/// Where uploads are held, how large one may be, and which are waiting for
+/// `library.add`.
 #[derive(Debug, Clone)]
 pub struct Uploads {
     dir: PathBuf,
     max_bytes: u64,
+    unclaimed: Arc<Mutex<HashMap<UploadId, Unclaimed>>>,
+}
+
+/// An upload received and not yet taken.
+#[derive(Debug)]
+struct Unclaimed {
+    filename: String,
+    received_at: Instant,
 }
 
 impl Uploads {
@@ -137,7 +161,11 @@ impl Uploads {
                 }
             }
         }
-        Ok(Self { dir, max_bytes })
+        Ok(Self {
+            dir,
+            max_bytes,
+            unclaimed: Arc::default(),
+        })
     }
 
     /// The largest upload taken, in bytes.
@@ -179,6 +207,13 @@ impl Uploads {
         file.flush().await.map_err(io)?;
 
         staged.keep();
+        self.lock_unclaimed().insert(
+            upload,
+            Unclaimed {
+                filename: filename.to_owned(),
+                received_at: Instant::now(),
+            },
+        );
         Ok(Uploaded {
             upload,
             filename: filename.to_owned(),
@@ -187,21 +222,45 @@ impl Uploads {
     }
 
     /// The file `upload` holds, and a guard that removes it when dropped —
-    /// for a caller about to use it once, successfully or not.
-    pub async fn take(&self, upload: UploadId) -> Result<(PathBuf, Staged), UploadError> {
+    /// for a caller about to use it once, successfully or not. An upload
+    /// taken can no longer expire, nor be taken again.
+    pub fn take(&self, upload: UploadId) -> Result<(PathBuf, Staged), UploadError> {
+        let unclaimed = self
+            .lock_unclaimed()
+            .remove(&upload)
+            .ok_or(UploadError::Unknown(upload))?;
         let staged = Staged(self.dir.join(upload.to_string()));
-        // No directory, an unreadable one and an empty one all mean the same
-        // to the caller: there is no such upload to take.
-        let unknown = || UploadError::Unknown(upload);
-        let mut entries = tokio::fs::read_dir(&staged.0)
-            .await
-            .map_err(|_| unknown())?;
-        let file = entries
-            .next_entry()
-            .await
-            .map_err(|_| unknown())?
-            .ok_or_else(unknown)?;
-        Ok((file.path(), staged))
+        Ok((staged.0.join(unclaimed.filename), staged))
+    }
+
+    /// Removes, every [`UNCLAIMED_UPLOADS_CHECKED_EVERY`], each upload not
+    /// taken within [`UNCLAIMED_UPLOADS_EXPIRE_AFTER`] of being received.
+    /// Runs until it is dropped.
+    pub async fn expire_unclaimed(self) {
+        let mut checks = tokio::time::interval(UNCLAIMED_UPLOADS_CHECKED_EVERY);
+        checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            checks.tick().await;
+            let now = Instant::now();
+            let expired: Vec<Staged> = self
+                .lock_unclaimed()
+                .extract_if(|_, unclaimed| {
+                    now.duration_since(unclaimed.received_at) >= UNCLAIMED_UPLOADS_EXPIRE_AFTER
+                })
+                .map(|(upload, _)| Staged(self.dir.join(upload.to_string())))
+                .collect();
+            if !expired.is_empty() {
+                tracing::info!(count = expired.len(), "removing uploads never added");
+            }
+            // Removes their directories, with the lock let go.
+            drop(expired);
+        }
+    }
+
+    fn lock_unclaimed(&self) -> MutexGuard<'_, HashMap<UploadId, Unclaimed>> {
+        self.unclaimed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -324,16 +383,60 @@ mod tests {
             .await
             .unwrap();
 
-        let (path, staged) = uploads.take(uploaded.upload).await.unwrap();
+        let (path, staged) = uploads.take(uploaded.upload).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"a book");
         assert!(path.ends_with("mloky.epub"));
         drop(staged);
 
         assert!(held(dir.path()).is_empty());
         assert!(matches!(
-            uploads.take(uploaded.upload).await,
+            uploads.take(uploaded.upload),
             Err(UploadError::Unknown(_))
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_not_taken_in_time_is_removed() {
+        let dir = TempDir::new().unwrap();
+        let uploads = Uploads::open(dir.path().to_owned(), 1_000).unwrap();
+        let expiring = tokio::spawn(uploads.clone().expire_unclaimed());
+        let old = uploads
+            .receive("mloky.epub", Body::from("a book"))
+            .await
+            .unwrap();
+        tokio::time::sleep(UNCLAIMED_UPLOADS_EXPIRE_AFTER / 2).await;
+        let recent = uploads
+            .receive("rur.epub", Body::from("a play"))
+            .await
+            .unwrap();
+
+        tokio::time::sleep(UNCLAIMED_UPLOADS_EXPIRE_AFTER / 2 + UNCLAIMED_UPLOADS_CHECKED_EVERY)
+            .await;
+
+        assert_eq!(held(dir.path()), [recent.upload.to_string()]);
+        assert!(matches!(
+            uploads.take(old.upload),
+            Err(UploadError::Unknown(_))
+        ));
+        assert!(uploads.take(recent.upload).is_ok());
+        expiring.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_taken_does_not_expire_while_its_taker_uses_it() {
+        let dir = TempDir::new().unwrap();
+        let uploads = Uploads::open(dir.path().to_owned(), 1_000).unwrap();
+        let expiring = tokio::spawn(uploads.clone().expire_unclaimed());
+        let uploaded = uploads
+            .receive("mloky.epub", Body::from("a book"))
+            .await
+            .unwrap();
+        let (path, _staged) = uploads.take(uploaded.upload).unwrap();
+
+        tokio::time::sleep(UNCLAIMED_UPLOADS_EXPIRE_AFTER + UNCLAIMED_UPLOADS_CHECKED_EVERY).await;
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"a book");
+        expiring.abort();
     }
 
     #[test]
