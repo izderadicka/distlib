@@ -245,12 +245,20 @@ async fn adds_and_downloads_keep_the_volume_free() {
     assert!(refused.contains("min_free_percent"), "{refused}");
     assert_eq!(storage(&full).await["own_bytes"], 600, "nothing kept");
 
+    // A download reads the read model, which the add reaches a moment later.
+    let item: ItemId = serde_json::from_value(added["item_id"].clone()).unwrap();
+    until(
+        "the read model has the item",
+        || async { runtime.store().item(item).await.unwrap() },
+        |stored| stored.is_some(),
+    )
+    .await;
     let dest = dir.path().join("downloads");
     std::fs::create_dir(&dest).unwrap();
     let started = full
         .call(
             "library.download",
-            Some(json!({ "item_id": added["item_id"], "dest": dest })),
+            Some(json!({ "item_id": item, "dest": dest })),
         )
         .await
         .unwrap();
