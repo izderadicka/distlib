@@ -240,10 +240,11 @@ The PR counts are estimates.
   *6e-1c done:* an upload `library.add` has not taken within six hours is removed, checked every
   ten minutes; one taken can no longer expire. An upload holds a reservation for its declared
   length while it is written, refused with `507` when the volume would be short. Once no
-  collection pass has begun for two intervals, the C42 watch's test, the catalogue's writes hold
+  collection pass has begun, nor had the documents' answer, for two intervals, the catalogue's writes hold
   no temporary tags and let go of those held; a pass that begins after all holds again. Pinned in
   `uploads.rs`' unit tests (expired against kept, a taken upload not removed under its taker),
-  `protection.rs`' (nothing held after two intervals, held again after a pass) and
+  `protection.rs`' (nothing held after two intervals, held again after a pass, held through a slow
+  documents' answer) and
   `distlib/tests/storage.rs` (an upload refused at 100 percent).
 - **6e-2 — budgets before spawning.** Emergency copies take their fetch permit before a task is
   spawned; interactive downloads bound their export hashes; holdings bases fetched at once share an
