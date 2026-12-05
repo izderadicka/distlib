@@ -156,6 +156,13 @@ pub enum NetError {
     #[error("{} appeared while this file was being written; it was left as it is", target.display())]
     TargetTaken { target: std::path::PathBuf },
 
+    /// A fetch went past the size the catalogue gives its blob, so it was
+    /// stopped before it could write more than was made room for.
+    #[error(
+        "{hash} is larger than the {declared} bytes the catalogue gives it; its fetch was stopped"
+    )]
+    LargerThanDeclared { hash: ContentHash, declared: u64 },
+
     /// What the store wrote out does not hash to the blob: its copy is
     /// damaged, and nothing was left at the target.
     #[error("this node's stored copy of {hash} is damaged: its bytes do not match their hash")]

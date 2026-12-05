@@ -115,6 +115,9 @@ impl PinManager {
         } = sources;
         let following_failed_copies =
             failed_copies::follow(catalogue, availability.clone(), membership.clone());
+        // Shared with the storage, which notifies it when a fetch in flight
+        // ends while custody waits for room.
+        let room_made = storage.room_made();
         let keeper = Keeper {
             me,
             membership,
@@ -125,7 +128,6 @@ impl PinManager {
             storage,
             fetch_slots: Arc::new(Semaphore::new(max_fetches.get())),
         };
-        let room_made = Arc::new(Notify::new());
         let emergency = Emergency::new(
             keeper.clone(),
             custody.clone(),
@@ -700,7 +702,8 @@ impl Keeper {
     /// before anything is let go of. When even the whole cache is not room
     /// enough, custody evicts nothing and is not fetched; an emergency copy
     /// is fetched all the same, since a last copy matters more than the
-    /// limit.
+    /// limit. Neither is fetched when the volume would be left short of its
+    /// free space; both are asked again when their retry is due.
     ///
     /// Waits for one of the fetch slots first, and holds it throughout, so
     /// nothing is tagged or evicted for an item still waiting its turn.
@@ -724,7 +727,8 @@ impl Keeper {
             self.blobs.keep(reason, item_id, *hash).await?;
         }
         let sizes = files.iter().copied();
-        let room = if reason == KeepReason::Custody {
+        // Held until the files are fetched, or the fetch fails or is aborted.
+        let (room, _reserved) = if reason == KeepReason::Custody {
             self.storage.make_room_if_it_fits(item_id, sizes).await?
         } else {
             self.storage.make_room(item_id, sizes).await?
@@ -737,9 +741,9 @@ impl Keeper {
         }
         let providers = self.providers(item_id);
         let mut fetched = 0;
-        for (hash, _) in &files {
-            if !self.blobs.has(*hash).await? {
-                fetch_until_stalled(&self.blobs, *hash, providers.clone()).await?;
+        for &(hash, size) in &files {
+            if !self.blobs.has(hash).await? {
+                fetch_until_stalled(&self.blobs, hash, size, providers.clone()).await?;
                 fetched += 1;
             }
         }
@@ -830,10 +834,11 @@ impl Keeper {
 async fn fetch_until_stalled(
     blobs: &Blobs,
     hash: ContentHash,
+    declared: u64,
     providers: Vec<MemberId>,
 ) -> Result<(), KeepError> {
     let (progressed, mut progress) = watch::channel(());
-    let fetch = blobs.fetch_with_progress(hash, providers, move |_offset| {
+    let fetch = blobs.fetch_with_progress(hash, declared, providers, move |_offset| {
         progressed.send_replace(());
     });
     tokio::pin!(fetch);

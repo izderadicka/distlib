@@ -170,6 +170,20 @@ fn a_bad_member_id_in_the_core_group_is_rejected() {
 }
 
 #[test]
+fn a_free_space_over_a_hundred_percent_is_rejected() {
+    Jail::expect_with(|jail| {
+        jail.create_file(CONFIG, "[storage]\nmin_free_percent = 101\n")?;
+        let error = Config::load(Path::new(CONFIG)).unwrap_err();
+        assert!(format!("{error:?}").contains("from 0 to 100"), "{error:?}");
+
+        jail.create_file(CONFIG, "[storage]\nmin_free_percent = 100\n")?;
+        let config = Config::load(Path::new(CONFIG)).unwrap();
+        assert_eq!(config.storage.min_free_percent.of(1_000), 1_000);
+        Ok(())
+    });
+}
+
+#[test]
 fn the_starter_file_reloads_as_what_it_came_from() {
     // The starter file is hand-rendered so it can carry comments; this keeps it
     // honest about matching the struct it claims to describe.
@@ -202,6 +216,7 @@ fn the_starter_file_reloads_as_what_it_came_from() {
             gc_interval_secs: 19.try_into().unwrap(),
             limit_bytes: Some(50_000_000_000.try_into().unwrap()),
             check_percent_per_week: 0,
+            min_free_percent: 7.try_into().unwrap(),
         },
         transfer: distlib_core::TransferConfig {
             max_fetches: 3.try_into().unwrap(),

@@ -173,6 +173,11 @@ pub struct StorageConfig {
     /// another (6b-3): a light check, bit rot being the file system's
     /// business. 0 checks nothing.
     pub check_percent_per_week: u32,
+    /// How much of the data directory's volume, in percent, fetches, adds
+    /// and downloads leave free: one that would leave less is refused, or
+    /// waits when it is custody's. Download destinations are held to the
+    /// same.
+    pub min_free_percent: Percent,
 }
 
 impl Default for StorageConfig {
@@ -181,7 +186,44 @@ impl Default for StorageConfig {
             gc_interval_secs: NonZeroU32::new(10 * 60).expect("ten minutes is not zero"),
             limit_bytes: None,
             check_percent_per_week: 10,
+            min_free_percent: Percent(5),
         }
+    }
+}
+
+/// A whole percentage, from 0 to 100.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u8", into = "u8")]
+pub struct Percent(u8);
+
+impl Percent {
+    /// `percent` of `whole`, rounded down.
+    pub fn of(self, whole: u64) -> u64 {
+        let part = u128::from(whole) * u128::from(self.0) / 100;
+        u64::try_from(part).expect("at most 100 percent of a u64 is a u64")
+    }
+}
+
+impl TryFrom<u8> for Percent {
+    type Error = String;
+
+    fn try_from(percent: u8) -> std::result::Result<Self, Self::Error> {
+        if percent > 100 {
+            return Err(format!("{percent} is not a percentage from 0 to 100"));
+        }
+        Ok(Self(percent))
+    }
+}
+
+impl From<Percent> for u8 {
+    fn from(percent: Percent) -> Self {
+        percent.0
+    }
+}
+
+impl std::fmt::Display for Percent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
     }
 }
 
@@ -420,6 +462,11 @@ impl Config {
              # group. 0 checks nothing.\n\
              check_percent_per_week = {check_percent}\n\
              \n\
+             # How much of this volume, in percent, fetches, adds and downloads\n\
+             # leave free; one that would leave less is refused, or waits when it\n\
+             # is for the group. Download destinations are held to the same.\n\
+             min_free_percent = {min_free_percent}\n\
+             \n\
              [transfer]\n\
              # How many items this node fetches at once for the group's custody.\n\
              max_fetches = {max_fetches}\n\
@@ -448,6 +495,7 @@ impl Config {
             limit_bytes =
                 optional_setting("limit_bytes", self.storage.limit_bytes, 100_000_000_000),
             check_percent = self.storage.check_percent_per_week,
+            min_free_percent = self.storage.min_free_percent,
             max_fetches = self.transfer.max_fetches,
             max_download_rate = optional_setting(
                 "max_download_rate",

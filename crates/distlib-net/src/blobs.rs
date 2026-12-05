@@ -137,8 +137,17 @@ impl Blobs {
     /// How many chunks `hash` has, if all of it is here: what a probe of it
     /// picks from.
     pub async fn chunks(&self, hash: ContentHash) -> Result<Option<u64>> {
+        Ok(self
+            .size(hash)
+            .await?
+            .map(|size| size.div_ceil(CHUNK_BYTES).max(1)))
+    }
+
+    /// How many bytes `hash` has, if all of it is here: the store's count,
+    /// verified against the hash, where the catalogue's is a member's word.
+    pub async fn size(&self, hash: ContentHash) -> Result<Option<u64>> {
         Ok(match self.status(hash).await? {
-            BlobStatus::Complete { size } => Some(size.div_ceil(CHUNK_BYTES).max(1)),
+            BlobStatus::Complete { size } => Some(size),
             BlobStatus::Partial { .. } | BlobStatus::NotFound => None,
         })
     }
@@ -309,11 +318,18 @@ impl Blobs {
     /// big the file is or how urgent the request behind it. Wrap the call in
     /// `tokio::time::timeout` for one, the way `distlib-sync`'s repair sweep
     /// wraps the same downloader for its own.
+    ///
+    /// No bound on its size either, where [`Self::fetch_with_progress`] has
+    /// one.
     pub async fn fetch(&self, hash: ContentHash, providers: Vec<MemberId>) -> Result<()> {
-        self.fetch_with_progress(hash, providers, |_| {}).await
+        self.fetch_with_progress(hash, u64::MAX, providers, |_| {})
+            .await
     }
 
-    /// [`Self::fetch`], telling `progress` how far it has got as it goes.
+    /// [`Self::fetch`], telling `progress` how far it has got as it goes, and
+    /// stopped with [`NetError::LargerThanDeclared`] once it has gone past
+    /// `declared` bytes: the size the catalogue gives, a member's word, which
+    /// what was reserved for the fetch was counted from.
     ///
     /// **What `progress` is told is a byte offset, and only that.** It has no
     /// total — the blob's size is the catalogue's `FileRecord::size`, which
@@ -333,6 +349,7 @@ impl Blobs {
     pub async fn fetch_with_progress(
         &self,
         hash: ContentHash,
+        declared: u64,
         providers: Vec<MemberId>,
         mut progress: impl FnMut(u64),
     ) -> Result<()> {
@@ -354,6 +371,10 @@ impl Blobs {
                 // Paced by not reading on: the downloader waits for this
                 // stream before it reads the next chunk off the connection.
                 DownloadProgressItem::Progress(offset) => {
+                    // Dropping the stream stops the download.
+                    if offset > declared {
+                        return Err(NetError::LargerThanDeclared { hash, declared });
+                    }
                     progress(offset);
                     // An offset that went back is the next provider starting
                     // again, with all of its bytes new.

@@ -7,14 +7,16 @@ use std::{num::NonZeroU64, path::Path, time::Duration};
 
 use distlib::Runtime;
 use distlib_api::Api;
-use distlib_core::{Config, DataDir, MemberId};
-use distlib_custody::{Storage, StorageSources};
+use distlib_core::{Config, ContentHash, DataDir, FileRecord, Item, ItemId, KeepReason, MemberId};
+use distlib_custody::{FreeSpace, Room, Storage, StorageError, StorageSources};
 use iroh::SecretKey;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
 mod common;
-use common::{PLEDGE, api, collecting, config, found, group_settings, init_logging, until_within};
+use common::{
+    PLEDGE, api, collecting, config, found, group_settings, init_logging, until, until_within,
+};
 
 /// A group of one, founded, with its catalogue open and `limit` bytes of
 /// storage.
@@ -53,6 +55,35 @@ async fn storage(api: &Api) -> Value {
     api.call("node.status", None).await.unwrap()["storage"].clone()
 }
 
+/// Storage of `runtime`'s blobs under `limit`, none when 0, keeping
+/// `min_free` percent of `dir`'s volume free.
+fn storage_of(runtime: &Runtime, dir: &Path, limit: u64, min_free: u8) -> Storage {
+    Storage::new(
+        NonZeroU64::new(limit),
+        FreeSpace {
+            dir: dir.to_owned(),
+            min_free: min_free.try_into().unwrap(),
+        },
+        StorageSources {
+            me: runtime.node().id(),
+            blobs: runtime.blobs().clone(),
+            store: runtime.store().clone(),
+            holdings: runtime.catalogue().holdings().clone(),
+            availability: runtime.availability().clone(),
+            membership: runtime.node().subscribe(),
+        },
+    )
+}
+
+fn item(seed: u8) -> ItemId {
+    ItemId::from_bytes([seed; 32])
+}
+
+/// A blob nobody has.
+fn blob(seed: u8) -> ContentHash {
+    ContentHash::from_bytes([seed; 32])
+}
+
 /// What is added counts as own; an add that would take own past the limit is
 /// refused, one up to it is not, and one that adds nothing new goes through
 /// even over it.
@@ -87,22 +118,217 @@ async fn an_add_that_would_grow_own_past_the_limit_is_refused() {
     // The limit lowered under what is kept already: the same file again
     // grows nothing, so it goes through, and the status says it is over.
     let lowered = Api {
-        storage: Storage::new(
-            NonZeroU64::new(500),
-            StorageSources {
-                me: runtime.node().id(),
-                blobs: runtime.blobs().clone(),
-                store: runtime.store().clone(),
-                holdings: runtime.catalogue().holdings().clone(),
-                availability: runtime.availability().clone(),
-                membership: runtime.node().subscribe(),
-            },
-        ),
+        storage: storage_of(&runtime, dir.path(), 500, 0),
         ..api
     };
     let again = add_a_file(&lowered, dir.path(), 1, 600).await.unwrap();
     assert_eq!(again["created"], false);
     assert_eq!(storage(&lowered).await["mandatory_over_limit"], true);
+
+    runtime.shutdown().await;
+}
+
+/// Fetches admitted together count each other before any of their bytes
+/// arrive (C51), a blob two of them want once, and one that has ended counts
+/// no more and wakes custody that came up short meanwhile.
+#[tokio::test]
+async fn admitted_fetches_count_each_other_until_they_end() {
+    init_logging();
+    let dir = TempDir::new().unwrap();
+    let (runtime, _api) = founded_alone(dir.path(), 1_000).await;
+    let storage = storage_of(&runtime, dir.path(), 1_000, 0);
+
+    let (room, first) = storage
+        .make_room_if_it_fits(item(1), [(blob(1), 600)])
+        .await
+        .unwrap();
+    assert_eq!(room, Room::Made);
+    let (room, _) = storage
+        .make_room_if_it_fits(item(3), [(blob(1), 600)])
+        .await
+        .unwrap();
+    assert_eq!(room, Room::Made, "the same blob counts once");
+    let room_made = storage.room_made();
+    let (room, _) = storage
+        .make_room_if_it_fits(item(2), [(blob(2), 600)])
+        .await
+        .unwrap();
+    assert_eq!(room, Room::Short(200));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), room_made.notified())
+            .await
+            .is_err(),
+        "the refused admission's own end makes no room"
+    );
+
+    // Custody, short while the first is in flight, hears when it ends.
+    drop(first);
+    tokio::time::timeout(Duration::from_secs(5), room_made.notified())
+        .await
+        .expect("custody is woken when a fetch in flight ends");
+    let (room, _) = storage
+        .make_room_if_it_fits(item(2), [(blob(2), 600)])
+        .await
+        .unwrap();
+    assert_eq!(room, Room::Made);
+
+    runtime.shutdown().await;
+}
+
+/// A fetch or an import that would leave the volume short of its free space
+/// is refused, counting the bytes the admitted ones have still to write; a
+/// file already here writes nothing, so it is never refused.
+#[tokio::test]
+async fn what_would_leave_the_volume_short_is_refused() {
+    init_logging();
+    let dir = TempDir::new().unwrap();
+    let (runtime, api) = founded_alone(dir.path(), 0).await;
+    let added = add_a_file(&api, dir.path(), 1, 600).await.unwrap();
+    let storage = storage_of(&runtime, dir.path(), 0, 0);
+    // Three fifths, so a second does not fit beside the first, whatever else
+    // writes to this volume meanwhile.
+    let most = fs4::available_space(dir.path()).unwrap() / 5 * 3;
+
+    let (_, first) = storage.make_room(item(1), [(blob(1), most)]).await.unwrap();
+    let refused = storage
+        .make_room(item(2), [(blob(2), most)])
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, StorageError::NoSpace { .. }), "{refused}");
+    let refused = storage.reserve_for_import(most).await.unwrap_err();
+    assert!(matches!(refused, StorageError::NoSpace { .. }), "{refused}");
+    // Sizes that add up past what a u64 holds do not wrap around to fit.
+    let half = u64::MAX / 2 + 1;
+    let refused = storage
+        .make_room(item(3), [(blob(3), half), (blob(4), half)])
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, StorageError::NoSpace { .. }), "{refused}");
+    let own: ItemId = serde_json::from_value(added["item_id"].clone()).unwrap();
+    let here = runtime
+        .blobs()
+        .kept_for(KeepReason::Own, own)
+        .await
+        .unwrap();
+    let admitted = storage.make_room(own, [(here[0], u64::MAX)]).await;
+    assert!(
+        admitted.is_ok(),
+        "a file already here writes nothing: {admitted:?}"
+    );
+
+    drop(first);
+    let importing = storage.reserve_for_import(most).await.unwrap();
+    assert!(storage.make_room(item(2), [(blob(2), most)]).await.is_err());
+    drop(importing);
+    let admitted = storage.make_room(item(2), [(blob(2), most)]).await;
+    assert!(admitted.is_ok(), "{admitted:?}");
+
+    runtime.shutdown().await;
+}
+
+/// With all of the volume kept free, an add is refused before its file is
+/// copied in, and a download of a file already here is refused at its
+/// destination, which is held to the same, without writing there.
+#[tokio::test]
+async fn adds_and_downloads_keep_the_volume_free() {
+    init_logging();
+    let dir = TempDir::new().unwrap();
+    let (runtime, api) = founded_alone(dir.path(), 0).await;
+    let added = add_a_file(&api, dir.path(), 1, 600).await.unwrap();
+    let full = Api {
+        storage: storage_of(&runtime, dir.path(), 0, 100),
+        ..api
+    };
+
+    let refused = add_a_file(&full, dir.path(), 2, 600).await.unwrap_err();
+    assert!(refused.contains("min_free_percent"), "{refused}");
+    assert_eq!(storage(&full).await["own_bytes"], 600, "nothing kept");
+
+    let dest = dir.path().join("downloads");
+    std::fs::create_dir(&dest).unwrap();
+    let started = full
+        .call(
+            "library.download",
+            Some(json!({ "item_id": added["item_id"], "dest": dest })),
+        )
+        .await
+        .unwrap();
+    let task = json!({ "task_id": started["task_id"] });
+    let ended = until(
+        "the download ends",
+        || async { full.call("library.task", Some(task.clone())).await.unwrap() },
+        |state| state["state"] != "running",
+    )
+    .await;
+    assert_eq!(ended["state"], "failed", "{ended}");
+    assert!(
+        ended["error"]
+            .as_str()
+            .unwrap()
+            .contains("min_free_percent"),
+        "{ended}"
+    );
+    assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
+
+    runtime.shutdown().await;
+}
+
+/// A download's destination is checked for the bytes the store holds, not
+/// the size the catalogue declares, which is any member's word.
+#[tokio::test]
+async fn a_destination_is_checked_for_the_size_the_store_holds() {
+    init_logging();
+    let dir = TempDir::new().unwrap();
+    let (runtime, api) = founded_alone(dir.path(), 0).await;
+    let path = dir.path().join("book.epub");
+    std::fs::write(&path, vec![7; 600]).unwrap();
+    let hash = runtime.catalogue().add_file(&path).await.unwrap().hash;
+    let declared = FileRecord {
+        format: "epub".into(),
+        size: 0,
+        filename: "book.epub".into(),
+        seq: None,
+        disc: None,
+        title: None,
+        duration: None,
+    };
+    let mut item = Item::of_files([(hash, declared)].into()).unwrap();
+    item.title = Some("Declared empty".into());
+    runtime
+        .blobs()
+        .keep(KeepReason::Own, item.id, hash)
+        .await
+        .unwrap();
+    runtime.catalogue().write(&item).await.unwrap();
+    until(
+        "the read model has the item",
+        || async { runtime.store().item(item.id).await.unwrap() },
+        |stored| stored.is_some(),
+    )
+    .await;
+    let full = Api {
+        storage: storage_of(&runtime, dir.path(), 0, 100),
+        ..api
+    };
+
+    let dest = dir.path().join("downloads");
+    std::fs::create_dir(&dest).unwrap();
+    let started = full
+        .call(
+            "library.download",
+            Some(json!({ "item_id": item.id, "dest": dest })),
+        )
+        .await
+        .unwrap();
+    let task = json!({ "task_id": started["task_id"] });
+    let ended = until(
+        "the download ends",
+        || async { full.call("library.task", Some(task.clone())).await.unwrap() },
+        |state| state["state"] != "running",
+    )
+    .await;
+    assert_eq!(ended["state"], "failed", "{ended}");
+    assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
 
     runtime.shutdown().await;
 }

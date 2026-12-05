@@ -41,7 +41,7 @@ pub use probes::{PROBE_WITHIN, ProbeCounts, ProbeError, ProbeSources, Probes};
 pub use repairs::{RepairCounts, RepairSources, Repairs};
 use service::Published;
 pub use serving::PledgedOnly;
-pub use storage::{Room, Storage, StorageError, StorageSources};
+pub use storage::{FreeSpace, Reservation, Room, Storage, StorageError, StorageSources};
 pub use suspects::{RED_FROM_PROBERS, Suspect, evidence_reason, suspects};
 pub use view::CustodyStatus;
 use view::CustodyView;
