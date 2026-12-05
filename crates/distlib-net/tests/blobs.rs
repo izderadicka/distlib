@@ -814,6 +814,22 @@ async fn a_fetch_reports_offsets_that_climb_to_the_blobs_size() {
     let _ = a_router.shutdown().await;
 }
 
+/// The blob store answers a check while it runs, and once it has shut down
+/// does not: what a store that failed for good looks like (6e-0).
+#[tokio::test]
+async fn a_blob_store_that_has_shut_down_does_not_answer() {
+    let store = MemStore::new();
+    let blobs = Blobs::new(&store, &endpoint(SecretKey::generate(), Vec::new()).await);
+    blobs.check().await.unwrap();
+
+    store.shutdown().await.unwrap();
+
+    assert!(matches!(
+        blobs.check().await,
+        Err(NetError::NotAnswering { .. })
+    ));
+}
+
 /// A blob larger than the size its fetch was given is stopped once past it,
 /// and is not here whole.
 #[tokio::test]

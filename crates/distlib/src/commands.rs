@@ -25,7 +25,7 @@ use distlib_core::{
 use distlib_custody::MemberCoverage;
 use distlib_net::{AllowlistHooks, allowlist, build_endpoint, ping};
 
-use crate::{Runtime, cli::Kind};
+use crate::{Runtime, StoreFailed, cli::Kind};
 use iroh::{Endpoint, EndpointAddr, RelayUrl, SecretKey, TransportAddr, Watcher as _};
 use secrecy::ExposeSecret as _;
 use serde_json::{Value, json};
@@ -123,7 +123,7 @@ pub async fn run(paths: &Paths, found_group: bool) -> Result<()> {
     };
     let reporters = spawn_reporters(&runtime);
 
-    let expelled = wait_for_stop_or_expulsion(&mut stop, runtime.node()).await;
+    let stopped = wait_for_a_reason_to_stop(&mut stop, &runtime).await;
 
     tracing::info!("shutting down");
     for reporter in reporters {
@@ -132,14 +132,18 @@ pub async fn run(paths: &Paths, found_group: bool) -> Result<()> {
     // Stop serving before the node it serves goes away.
     drop(api);
     runtime.shutdown().await;
-    if expelled {
-        bail!(
+    match stopped {
+        Stopped::Requested => Ok(()),
+        Stopped::Expelled => bail!(
             "this node has been expelled from its group and is no longer a member; its data \
              directory can be deleted, or kept and rejoined with a new ticket after somebody \
              admits it again"
-        );
+        ),
+        Stopped::StoreFailed(failure) => Err(anyhow::Error::new(failure).context(
+            "the node stopped: restart it once what made the store fail, a full disk say, is \
+             put right",
+        )),
     }
-    Ok(())
 }
 
 /// Founds a group if asked to; otherwise warns when this node is in none, or
@@ -228,17 +232,29 @@ fn spawn_reporters(runtime: &Runtime) -> [tokio::task::JoinHandle<()>; 2] {
     ]
 }
 
-/// Waits for the operator to stop the node, or for the group to expel it;
-/// says whether it was expelled. An expelled node is refused by every core
-/// node, so there is nothing left for it to do.
-async fn wait_for_stop_or_expulsion(stop: &mut StopSignals, node: &MembershipNode) -> bool {
+/// Why a running node stops.
+enum Stopped {
+    /// The operator asked it to.
+    Requested,
+    /// An expelled node is refused by every core node, so there is nothing
+    /// left for it to do.
+    Expelled,
+    /// A node whose store no longer writes would run on announcing what it
+    /// cannot serve; one that is down is seen as down (6e-0).
+    StoreFailed(Arc<StoreFailed>),
+}
+
+/// Waits for the operator to stop the node, the group to expel it, or one
+/// of its stores to fail for good.
+async fn wait_for_a_reason_to_stop(stop: &mut StopSignals, runtime: &Runtime) -> Stopped {
     tokio::select! {
         signal = stop.requested() => {
             // Which one: a person at the keyboard, or a supervisor.
             tracing::info!(signal, "stop requested");
-            false
+            Stopped::Requested
         }
-        () = node.expelled() => true,
+        () = runtime.node().expelled() => Stopped::Expelled,
+        failure = runtime.store_failed() => Stopped::StoreFailed(failure),
     }
 }
 

@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a.** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -224,6 +224,18 @@ The PR counts are estimates.
   which wakes custody, the same blob once; the volume's free space counts fetches and imports
   under way, a file already here never refused; an add and a download's export refused at 100
   percent, the export also when the catalogue declares the file empty.
+
+  *6e-1b done:* a custody item let go of while it is fetched has its fetch aborted; the partial
+  copy follows the release into the cache like any other. `blobs/temp` is emptied before the
+  blob store loads, after the membership database's lock keeps out another node. A watch asks
+  both stores to answer every ten seconds, a tag read and a listing of the documents; three
+  failures in a row log an `error` naming the store and its cause, and `distlib run` shuts down
+  and exits with it. Raft's database is not watched: 6e-0 did not get it past its slack. Pinned
+  in `distlib/tests/pins.rs` (a fetch at the group's minimum stops when the item is let go of,
+  and the book is not here whole), `distlib/tests/storage.rs` (a restart empties `temp`; the
+  runtime reports its iroh-docs engine shut down under it), the stores' own tests (each fails
+  its check once shut down) and the watch's unit test (three in a row, an answer starting the
+  count again).
 - **6e-2 — budgets before spawning.** Emergency copies take their fetch permit before a task is
   spawned; interactive downloads bound their export hashes; holdings bases fetched at once share an
   aggregate byte budget.

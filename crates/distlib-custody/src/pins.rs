@@ -22,7 +22,7 @@ use tokio::{
         broadcast::{self, error::RecvError},
         watch,
     },
-    task::{self, JoinHandle, JoinSet},
+    task::{self, AbortHandle, JoinError, JoinHandle, JoinSet},
     time::{Instant, sleep_until},
 };
 use tracing::Instrument as _;
@@ -144,6 +144,7 @@ impl PinManager {
             counts: counts_sender,
             upgrade_required,
             room_made,
+            fetches: Fetches::default(),
         };
         // Subscribed here, before the tasks run: a pass that finishes while
         // they start is still heard.
@@ -237,6 +238,51 @@ struct Pins {
     upgrade_required: watch::Receiver<Option<UpgradeRequired>>,
     /// Told when an emergency copy becomes cache, which is room to evict.
     room_made: Arc<Notify>,
+    fetches: Fetches,
+}
+
+/// What a fetch task ends with.
+type Fetched = (ItemId, Result<(), KeepError>);
+
+/// The custody fetches under way, each of which can be stopped.
+#[derive(Default)]
+struct Fetches {
+    running: JoinSet<Fetched>,
+    aborts: HashMap<task::Id, AbortHandle>,
+}
+
+impl Fetches {
+    fn len(&self) -> usize {
+        self.running.len()
+    }
+
+    /// Keeps `item` for custody in a task of its own, and says which.
+    fn start(&mut self, keeper: Keeper, item: ItemId) -> task::Id {
+        let abort = self.running.spawn(
+            async move { (item, keeper.keep(item, KeepReason::Custody).await) }.in_current_span(),
+        );
+        let task = abort.id();
+        self.aborts.insert(task, abort);
+        task
+    }
+
+    /// Stops `task`; it ends cancelled.
+    fn stop(&mut self, task: task::Id) {
+        if let Some(abort) = self.aborts.remove(&task) {
+            abort.abort();
+        }
+    }
+
+    /// The next fetch to end, and which task it was.
+    async fn next_ended(&mut self) -> Option<Result<(task::Id, Fetched), JoinError>> {
+        let ended = self.running.join_next_with_id().await?;
+        let task = match &ended {
+            Ok((task, _)) => *task,
+            Err(error) => error.id(),
+        };
+        self.aborts.remove(&task);
+        Some(ended)
+    }
 }
 
 impl Pins {
@@ -257,10 +303,9 @@ impl Pins {
         // Custody computed before this started: nothing will announce it.
         self.read_custody_again().await;
 
-        let mut fetches = JoinSet::new();
         let mut look_at_availability: Option<Instant> = None;
         loop {
-            self.start_fetches(&mut fetches);
+            self.start_fetches();
             self.publish_counts();
             let next_retry = self.next_retry();
             tokio::select! {
@@ -297,11 +342,16 @@ impl Pins {
                 () = sleep_until(next_retry.unwrap_or_else(Instant::now)), if next_retry.is_some() => {
                     self.retry_due(Instant::now());
                 }
-                Some(joined) = fetches.join_next_with_id() => match joined {
+                Some(ended) = self.fetches.next_ended() => match ended {
                     Ok((_, (item, kept))) => self.fetched(item, kept).await,
                     Err(error) => {
                         if let Some(item) = fetched_by(&self.pins, error.id()) {
-                            self.fetched(item, Err(KeepError::Panicked(error))).await;
+                            let failed = if error.is_cancelled() {
+                                KeepError::Stopped
+                            } else {
+                                KeepError::Panicked(error)
+                            };
+                            self.fetched(item, Err(failed)).await;
                         }
                     }
                 },
@@ -387,28 +437,24 @@ impl Pins {
         }
     }
 
-    /// `item` is no longer this node's. One being fetched is decided once
-    /// the fetch ends.
+    /// `item` is no longer this node's. One being fetched is stopped, and
+    /// decided once its task has ended, since the fetch may already have
+    /// arrived (6e-0: a fetch released went on to fill the volume).
     async fn lose(&mut self, item: ItemId) {
         match self.pins.get(&item) {
-            None | Some(Pin::Fetching { .. }) => {}
+            None => {}
+            Some(Pin::Fetching { task, .. }) => self.fetches.stop(*task),
             Some(_) => self.release_if_safe(item).await,
         }
     }
 
-    fn start_fetches(&mut self, fetches: &mut JoinSet<(ItemId, Result<(), KeepError>)>) {
-        let free = self.max_fetches.get().saturating_sub(fetches.len());
+    fn start_fetches(&mut self) {
+        let free = self.max_fetches.get().saturating_sub(self.fetches.len());
         if free == 0 {
             return;
         }
         for (item, failures) in self.fewest_copies_first(free) {
-            let keeper = self.keeper.clone();
-            let task = fetches
-                .spawn(
-                    async move { (item, keeper.keep(item, KeepReason::Custody).await) }
-                        .in_current_span(),
-                )
-                .id();
+            let task = self.fetches.start(self.keeper.clone(), item);
             self.pins.insert(
                 item,
                 Pin::Fetching {
@@ -457,6 +503,8 @@ impl Pins {
                     Pin::Kept
                 }
             }
+            // Stopped when the item was let go of, and wanted again since.
+            Err(KeepError::Stopped) => self.queued(),
             Err(KeepError::NoRoom { short_by }) => {
                 tracing::debug!(%item, short_by, "waiting for room within the storage limit");
                 if wanted_again {
@@ -676,6 +724,8 @@ pub(crate) enum KeepError {
     NoRoom { short_by: u64 },
     #[error("the fetch panicked")]
     Panicked(#[source] task::JoinError),
+    #[error("the fetch was stopped, the item no longer this node's")]
+    Stopped,
 }
 
 /// What a fetch needs, cloned into its task.

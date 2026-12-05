@@ -231,6 +231,19 @@ async fn what_one_member_writes_the_other_reads() {
     bob.shutdown().await;
 }
 
+/// The documents' store answers a check while it runs, and once it has shut
+/// down does not: what a store that failed for good looks like (6e-0).
+#[tokio::test]
+async fn a_documents_store_that_has_shut_down_does_not_answer() {
+    let (_to_alice, alice_sees) = watch::channel(MembershipState::new());
+    let alice = Node::start(SecretKey::generate(), alice_sees).await;
+    alice.catalogue.check().await.unwrap();
+
+    alice.shutdown().await;
+
+    assert!(alice.catalogue.check().await.is_err());
+}
+
 /// Three founders, each with its catalogue open — and the senders of the
 /// membership each one sees, which must outlive the test: a dropped one reads
 /// as the log having gone.

@@ -408,6 +408,22 @@ impl Catalogue {
         ]
     }
 
+    /// Whether the documents' store still answers: a listing of its
+    /// documents. That stops for good once a write to its database fails, a
+    /// full disk's for one (6e-0).
+    pub async fn check(&self) -> Result<()> {
+        let mut documents = self
+            .inner
+            .docs
+            .list()
+            .await
+            .map_err(SyncError::docs("listed"))?;
+        while let Some(document) = documents.next().await {
+            document.map_err(SyncError::docs("listed"))?;
+        }
+        Ok(())
+    }
+
     /// Waits until this node has a catalogue to read and write.
     ///
     /// Which is to say: until it knows what group it is in. A founder reaches
