@@ -238,10 +238,10 @@ impl Storage {
         self.evict_for(item, files, WhenShort::EvictNothing).await
     }
 
-    /// Holds `bytes` of the volume's free space for a file being imported,
-    /// whose blob is not known until it is; refused when there is not that
-    /// much to spare.
-    pub async fn reserve_for_import(&self, bytes: u64) -> Result<Reservation, StorageError> {
+    /// Holds `bytes` of the volume's free space for a file written to it, an
+    /// import or an upload, whose blob is not known; refused when there is
+    /// not that much to spare.
+    pub async fn reserve_for_file(&self, bytes: u64) -> Result<Reservation, StorageError> {
         let _making_room = self.inner.making_room.lock().await;
         self.ensure_free_space(bytes)?;
         Ok(self.reserve(Vec::new(), bytes))

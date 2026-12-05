@@ -47,6 +47,8 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+# A request body, for an upload the storage headroom refuses.
+axum = { workspace = true }
 # The documents' ALPN, to shut their engine down under a running node.
 iroh-docs = { workspace = true }
 # How much of the volume is free, for the storage headroom's tests.

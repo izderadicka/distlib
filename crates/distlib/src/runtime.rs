@@ -37,7 +37,8 @@ use distlib_net::{
 };
 use distlib_store::{Projection, SearchIndex, Store};
 use distlib_sync::{
-    Availability, Catalogue, CatalogueProtection, CatalogueStorage, Sources, SyncError,
+    Availability, COLLECTION_STOPPED_AFTER_INTERVALS, Catalogue, CatalogueProtection,
+    CatalogueStorage, Sources, SyncError,
 };
 use iroh::{Endpoint, SecretKey, protocol::Router};
 use iroh_blobs::{
@@ -93,8 +94,7 @@ pub struct Runtime {
     tasks: Tasks,
     /// `[library] download_dir`, resolved against the data directory.
     downloads: PathBuf,
-    /// What the web UI uploads, held for `library.add`.
-    uploads: Uploads,
+    uploads: HeldUploads,
     router: Router,
 }
 
@@ -119,7 +119,7 @@ impl Runtime {
         // because iroh-docs cannot be built without one: an entry's value is a
         // blob. Both are handed the transport the node already has — one
         // endpoint, one gossip, whatever the process grows next.
-        let (protect, protected_by_catalogue) = CatalogueProtection::new();
+        let (protect, protected_by_catalogue) = CatalogueProtection::new(gc_interval(config));
         let (blobs, collections) = open_blobs(config, data_dir, protected_by_catalogue).await?;
         // One store, two users of it, and the sharing is the point rather
         // than an economy: `library.download` fetching a media blob has to
@@ -319,7 +319,7 @@ impl Runtime {
 
     /// Where the web UI's uploads wait for `library.add`.
     pub fn uploads(&self) -> &Uploads {
-        &self.uploads
+        &self.uploads.uploads
     }
 
     /// Where a download asked for without a destination is written.
@@ -361,6 +361,7 @@ impl Runtime {
         // and the stores stop answering.
         self.upkeep.stop();
         self.store_watch.task.abort();
+        self.uploads.expiry.abort();
         // **Then consensus, before the endpoint closes**: closing it takes
         // seconds, and Raft, left running, dials its peers through it and logs
         // every failure (5c-5b2).
@@ -876,7 +877,8 @@ fn error_chain(error: &dyn std::error::Error) -> String {
         .join(": ")
 }
 
-/// Logs an error, once, when no collection pass begins for twice `interval`.
+/// Logs an error, once, when no collection pass begins for
+/// [`COLLECTION_STOPPED_AFTER_INTERVALS`] times `interval`.
 /// iroh-blobs stops collecting after a pass fails, and only a restart starts
 /// it again (C42). Stopped before the blob store closes, so the store letting
 /// go of its collection callback while this runs is an error too.
@@ -884,7 +886,7 @@ async fn report_stopped_collection(
     mut collections: watch::Receiver<Option<SystemTime>>,
     interval: Duration,
 ) {
-    let overdue_after = interval * 2;
+    let overdue_after = interval * COLLECTION_STOPPED_AFTER_INTERVALS;
     while let Ok(began) = tokio::time::timeout(overdue_after, collections.changed()).await {
         if began.is_err() {
             tracing::error!(
@@ -911,17 +913,28 @@ async fn record_served(store: Store, mut served: mpsc::Receiver<ContentHash>) {
     tracing::error!("serving stopped telling what it serves; serving no longer counts as a use");
 }
 
+/// What the web UI uploads, held for `library.add`, and the task that removes
+/// what it never took.
+struct HeldUploads {
+    uploads: Uploads,
+    expiry: JoinHandle<()>,
+}
+
 /// Where the web UI's uploads wait for `library.add`.
 ///
 /// Opening clears what a previous run was sent and never added — which can be
 /// a large file's worth of removal, so off the async threads.
-async fn open_uploads(config: &Config, data_dir: &DataDir) -> Result<Uploads> {
+async fn open_uploads(config: &Config, data_dir: &DataDir) -> Result<HeldUploads> {
     let dir = data_dir.root().join("uploads");
     let max = config.api.max_upload_bytes;
-    tokio::task::spawn_blocking(move || Uploads::open(dir, max))
+    let uploads = tokio::task::spawn_blocking(move || Uploads::open(dir, max))
         .await
         .context("the upload directory's clean-up did not finish")?
-        .context("could not clear the web UI's upload directory")
+        .context("could not clear the web UI's upload directory")?;
+    Ok(HeldUploads {
+        expiry: tokio::spawn(uploads.clone().expire_unclaimed()),
+        uploads,
+    })
 }
 
 /// The configured core group, with an address for each.

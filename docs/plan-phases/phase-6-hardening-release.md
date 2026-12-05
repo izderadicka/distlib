@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b.** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -236,6 +236,15 @@ The PR counts are estimates.
   runtime reports its iroh-docs engine shut down under it), the stores' own tests (each fails
   its check once shut down) and the watch's unit test (three in a row, an answer starting the
   count again).
+
+  *6e-1c done:* an upload `library.add` has not taken within six hours is removed, checked every
+  ten minutes; one taken can no longer expire. An upload holds a reservation for its declared
+  length while it is written, refused with `507` when the volume would be short. Once no
+  collection pass has begun for two intervals, the C42 watch's test, the catalogue's writes hold
+  no temporary tags and let go of those held; a pass that begins after all holds again. Pinned in
+  `uploads.rs`' unit tests (expired against kept, a taken upload not removed under its taker),
+  `protection.rs`' (nothing held after two intervals, held again after a pass) and
+  `distlib/tests/storage.rs` (an upload refused at 100 percent).
 - **6e-2 — budgets before spawning.** Emergency copies take their fetch permit before a task is
   spawned; interactive downloads bound their export hashes; holdings bases fetched at once share an
   aggregate byte budget.

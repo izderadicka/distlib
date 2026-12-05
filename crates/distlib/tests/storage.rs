@@ -5,8 +5,9 @@
 
 use std::{num::NonZeroU64, path::Path, time::Duration};
 
+use axum::body::Body;
 use distlib::Runtime;
-use distlib_api::Api;
+use distlib_api::{Api, uploads::UploadError};
 use distlib_core::{Config, ContentHash, DataDir, FileRecord, Item, ItemId, KeepReason, MemberId};
 use distlib_custody::{FreeSpace, Room, Storage, StorageError, StorageSources};
 use iroh::SecretKey;
@@ -196,7 +197,7 @@ async fn what_would_leave_the_volume_short_is_refused() {
         .await
         .unwrap_err();
     assert!(matches!(refused, StorageError::NoSpace { .. }), "{refused}");
-    let refused = storage.reserve_for_import(most).await.unwrap_err();
+    let refused = storage.reserve_for_file(most).await.unwrap_err();
     assert!(matches!(refused, StorageError::NoSpace { .. }), "{refused}");
     // Sizes that add up past what a u64 holds do not wrap around to fit.
     let half = u64::MAX / 2 + 1;
@@ -218,7 +219,7 @@ async fn what_would_leave_the_volume_short_is_refused() {
     );
 
     drop(first);
-    let importing = storage.reserve_for_import(most).await.unwrap();
+    let importing = storage.reserve_for_file(most).await.unwrap();
     assert!(storage.make_room(item(2), [(blob(2), most)]).await.is_err());
     drop(importing);
     let admitted = storage.make_room(item(2), [(blob(2), most)]).await;
@@ -231,7 +232,7 @@ async fn what_would_leave_the_volume_short_is_refused() {
 /// copied in, and a download of a file already here is refused at its
 /// destination, which is held to the same, without writing there.
 #[tokio::test]
-async fn adds_and_downloads_keep_the_volume_free() {
+async fn adds_uploads_and_downloads_keep_the_volume_free() {
     init_logging();
     let dir = TempDir::new().unwrap();
     let (runtime, api) = founded_alone(dir.path(), 0).await;
@@ -244,6 +245,14 @@ async fn adds_and_downloads_keep_the_volume_free() {
     let refused = add_a_file(&full, dir.path(), 2, 600).await.unwrap_err();
     assert!(refused.contains("min_free_percent"), "{refused}");
     assert_eq!(storage(&full).await["own_bytes"], 600, "nothing kept");
+    let refused = full
+        .receive_upload("dune.epub", Some(600), Body::from(vec![7; 600]))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, UploadError::Storage(StorageError::NoSpace { .. })),
+        "{refused}"
+    );
 
     // A download reads the read model, which the add reaches a moment later.
     let item: ItemId = serde_json::from_value(added["item_id"].clone()).unwrap();
