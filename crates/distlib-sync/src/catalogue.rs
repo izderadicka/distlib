@@ -408,9 +408,10 @@ impl Catalogue {
         ]
     }
 
-    /// Whether the documents' store still answers: a listing of its
-    /// documents. That stops for good once a write to its database fails, a
-    /// full disk's for one (6e-0).
+    /// Whether the documents' store still answers: the first of its
+    /// documents, iroh-docs' namespaces, of which a node has one, its
+    /// group's catalogue. That stops for good once a write to its database
+    /// fails, a full disk's for one (6e-0).
     pub async fn check(&self) -> Result<()> {
         let mut documents = self
             .inner
@@ -418,9 +419,11 @@ impl Catalogue {
             .list()
             .await
             .map_err(SyncError::docs("listed"))?;
-        while let Some(document) = documents.next().await {
-            document.map_err(SyncError::docs("listed"))?;
-        }
+        documents
+            .next()
+            .await
+            .transpose()
+            .map_err(SyncError::docs("listed"))?;
         Ok(())
     }
 
