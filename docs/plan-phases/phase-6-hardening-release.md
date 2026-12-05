@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c.** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -249,6 +249,13 @@ The PR counts are estimates.
 - **6e-2 — budgets before spawning.** Emergency copies take their fetch permit before a task is
   spawned; interactive downloads bound their export hashes; holdings bases fetched at once share an
   aggregate byte budget.
+
+  *6e-2 done (P6-8):* an emergency copy is spawned holding a fetch slot, and a look short of one
+  looks again once one is free; two exports at once on a node; base lists share one largest
+  list's bytes in memory. Pinned in `distlib/tests/pins.rs` (three copies at `max_fetches` 1, one
+  after another, each started as a slot frees), `distlib-net/tests/blobs.rs` (eight exports
+  together, never more than two staging) and the heartbeat's unit test (a list waits for its
+  bytes of the budget).
 - **6e-3 — gossip is rate limited.** Messages from one member on the availability topic beyond a
   rate are dropped and counted. **Acceptance:** a member beating far faster than the interval has
   the excess dropped, and its ordinary beats still arrive.

@@ -519,6 +519,51 @@ async fn a_file_that_appears_at_the_target_is_not_replaced() {
     assert_eq!(names_in(dir.path()), ["dune.epub"]);
 }
 
+/// **No more than two exports at once (6e-2).** Eight run together, each to
+/// its own target; never more than two stage at a time, and every one
+/// installs.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_more_than_two_exports_run_at_once() {
+    let store = MemStore::new();
+    let endpoint = endpoint(SecretKey::generate(), Vec::new()).await;
+    let blobs = Blobs::new(&store, &endpoint);
+    let mut hashes = Vec::new();
+    for seed in 0..8 {
+        hashes.push(added_bytes(&store, 8 << 20, seed).await);
+    }
+    let dir = tempfile::TempDir::new().unwrap();
+    let staging_now = || {
+        std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".distlib-export-")
+            })
+            .count()
+    };
+
+    let mut exports = tokio::task::JoinSet::new();
+    for (index, hash) in hashes.into_iter().enumerate() {
+        let (blobs, target) = (blobs.clone(), dir.path().join(format!("{index}.mkv")));
+        exports.spawn(async move { blobs.export(hash, &target).await });
+    }
+    let mut most_at_once = 0;
+    while !exports.is_empty() {
+        most_at_once = most_at_once.max(staging_now());
+        while let Some(exported) = exports.try_join_next() {
+            exported.unwrap().unwrap();
+        }
+        tokio::task::yield_now().await;
+    }
+
+    assert!((1..=2).contains(&most_at_once), "{most_at_once} at once");
+    assert_eq!(staging_now(), 0);
+}
+
 /// Exports racing to one target (6d-1): each stages on its own, exactly one
 /// installs a whole copy of its blob, the rest fail as [`NetError::TargetTaken`],
 /// and no staging is left.

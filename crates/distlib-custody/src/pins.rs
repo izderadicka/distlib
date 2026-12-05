@@ -18,7 +18,7 @@ use distlib_sync::{Availability, Catalogue, Holdings, SyncError, availability::a
 use serde::Serialize;
 use tokio::{
     sync::{
-        Notify, Semaphore,
+        Notify, OwnedSemaphorePermit, Semaphore,
         broadcast::{self, error::RecvError},
         watch,
     },
@@ -259,7 +259,11 @@ impl Fetches {
     /// Keeps `item` for custody in a task of its own, and says which.
     fn start(&mut self, keeper: Keeper, item: ItemId) -> task::Id {
         let abort = self.running.spawn(
-            async move { (item, keeper.keep(item, KeepReason::Custody).await) }.in_current_span(),
+            async move {
+                let slot = keeper.fetch_slot().await;
+                (item, keeper.keep(item, KeepReason::Custody, slot).await)
+            }
+            .in_current_span(),
         );
         let task = abort.id();
         self.aborts.insert(task, abort);
@@ -743,6 +747,12 @@ pub(crate) struct Keeper {
     fetch_slots: Arc<Semaphore>,
 }
 
+/// One of the `max_fetches` places, held for as long as a fetch runs.
+#[derive(Debug)]
+pub(crate) struct FetchSlot {
+    _permit: OwnedSemaphorePermit,
+}
+
 impl Keeper {
     /// Tags each of `item_id`'s files for `reason`, makes room for them, and
     /// fetches the ones not here. A file already here, cached by a download
@@ -755,14 +765,14 @@ impl Keeper {
     /// limit. Neither is fetched when the volume would be left short of its
     /// free space; both are asked again when their retry is due.
     ///
-    /// Waits for one of the fetch slots first, and holds it throughout, so
-    /// nothing is tagged or evicted for an item still waiting its turn.
-    pub(crate) async fn keep(&self, item_id: ItemId, reason: KeepReason) -> Result<(), KeepError> {
-        let _slot = self
-            .fetch_slots
-            .acquire()
-            .await
-            .expect("the fetch slots are never closed");
+    /// Holds one of the fetch slots throughout, taken before, so nothing is
+    /// tagged or evicted for an item still waiting its turn.
+    pub(crate) async fn keep(
+        &self,
+        item_id: ItemId,
+        reason: KeepReason,
+        _slot: FetchSlot,
+    ) -> Result<(), KeepError> {
         let Some(stored) = self.store.item(item_id).await? else {
             tracing::debug!(item = %item_id, ?reason, "not in the read model; nothing kept");
             return Ok(());
@@ -800,6 +810,29 @@ impl Keeper {
         let held = self.holdings.recheck(&stored.item).await?;
         tracing::debug!(item = %item_id, ?reason, files = files.len(), fetched, held, "files fetched");
         Ok(())
+    }
+
+    /// One of the fetch slots, once one is free.
+    pub(crate) async fn fetch_slot(&self) -> FetchSlot {
+        let permit = Arc::clone(&self.fetch_slots)
+            .acquire_owned()
+            .await
+            .expect("the fetch slots are never closed");
+        FetchSlot { _permit: permit }
+    }
+
+    /// One of the fetch slots, if one is free now.
+    pub(crate) fn free_fetch_slot(&self) -> Option<FetchSlot> {
+        let permit = Arc::clone(&self.fetch_slots).try_acquire_owned().ok()?;
+        Some(FetchSlot { _permit: permit })
+    }
+
+    /// Ends once a fetch slot is free, without taking it.
+    pub(crate) fn fetch_slot_freed(&self) -> impl Future<Output = ()> + 'static {
+        let slots = Arc::clone(&self.fetch_slots);
+        async move {
+            drop(slots.acquire_owned().await);
+        }
     }
 
     /// Every other member, in the order to ask them for `item`.
