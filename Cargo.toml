@@ -11,6 +11,8 @@ members = [
     "crates/distlib-api",
     "crates/distlib",
 ]
+# Patched dependencies, built as dependencies rather than linted as ours.
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -201,3 +203,9 @@ opt-level = 3
 
 [profile.dev.package.sha2]
 opt-level = 3
+
+# iroh-gossip 0.101.0 with one fix: a connection neither side sends on any
+# more is closed, where upstream keeps it open for ever (see
+# vendor/iroh-gossip/PATCHED.md).
+[patch.crates-io]
+iroh-gossip = { path = "vendor/iroh-gossip" }
