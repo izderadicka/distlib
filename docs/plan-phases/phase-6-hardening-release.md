@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4.** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -309,6 +309,34 @@ The PR counts are estimates.
 - **6f-1 — a measurement harness.** Release builds, a scripted group at a chosen size (D2): idle,
   join, restart, expulsion, partition heal, bulk import and concurrent downloads; CPU, disk IOPS,
   RSS, bytes transferred, p95 API latency, catch-up time and time back to `replicas` copies.
+
+  *6f-1a measured (2026-12-06):* `bench/harness.py` (P6-11), release image, every node its own
+  container on one 12-core WSL2 machine, 500 small books seeded before the phases. Members is the
+  group during the phase: the last node waits outside for the join. CPU, IOPS and network are per
+  second of each node's interval between its two readings, summed over the nodes and for the
+  busiest one; memory is the busiest node's peak.
+
+  | Members | Phase | Seconds | Catch-up s | CPU % all / busiest | IOPS busiest | Network kB/s all / busiest | Memory MiB busiest | `node.status` ms p50 / p95 |
+  |---|---|---|---|---|---|---|---|---|
+  | 9 | idle | 61 | – | 92 / 12 | 48 | 4434 / 603 | 188 | 1 / 42 |
+  | 9 → 10 | join | 4 | 3.5 | 312 / 56 | 110 | 10584 / 1875 | 204 | 1 / 35 |
+  | 10 | restart | 4 | 1.6 | 142 / 22 | 78 | 5672 / 796 | 214 | 2 / 36 |
+  | 10 → 9 | expel | 2 | 0.1 | 290 / 35 | 104 | 5795 / 795 | 211 | 4 / 80 |
+  | 24 | idle | 62 | – | 348 / 18 | 61 | 15726 / 764 | 311 | 1 / 4 |
+  | 24 → 25 | join | 9 | 8.5 | 644 / 47 | 95 | 29333 / 1807 | 352 | 2 / 48 |
+  | 25 | restart | 4 | 1.8 | 452 / 21 | 74 | 19047 / 945 | 373 | 1 / 23 |
+  | 25 → 24 | expel | 2 | 0.9 | 654 / 32 | 96 | 25162 / 1253 | 376 | 20 / 125 |
+
+  What the numbers say:
+  - **Idle is not idle (C67).** Nine members spend 0.9 cores and 4 MB/s on nothing, 24 spend 3.5
+    cores and 16 MB/s, and it does not settle: over a 5-minute idle at 9 members it held, and the
+    busiest node's memory grew from 146 to 389 MiB. Each node runs about ten catalogue sync rounds
+    a second. Four members, whose peers all fit in one gossip active view, idle at 56 kB/s.
+  - **Joining and catching up are quick**: a newcomer has every member and 500 items in 3.5 s at
+    10 and 8.5 s at 25, a restarted member has the book written while it was down 2 s after it is
+    started, and every node counts an expulsion within a second.
+  - **Status stays responsive**, with no API error in any phase; its p95 rises to 125 ms while 24
+    nodes take an expulsion on one machine.
 - **6f-2 — status without a full count.** Incremental storage counters, so `node.status` no longer
   walks every kept blob (23 ms at 512 items in #242, linear in items).
 - **6f-3 — idle work bounded.** A missing-entry repair queue beside a slower bounded sweep (C3), and
@@ -351,6 +379,7 @@ The PR counts are estimates.
 | # | Item | Where it goes |
 |---|---|---|
 | **C66** | **Near the floor, admitted downloads can all fail at export.** A download reserves its fetch's bytes, while its export on the same volume is only checked; fetches admitted together fill what is left above `min_free_percent`, and then every export is refused (6e-4). The floor holds | **A later version** (Ivan). A download whose destination is on the blob store's volume reserves its export bytes at admission too. |
+| **C67** | **Idle catalogue sync loops once a group outgrows a gossip active view.** C31's sync again asks iroh-docs for a round with `start_sync`, which also joins gossip with the peer and up to five remembered ones; past five neighbours HyParView evicts one to take another, the new neighbour comes up while a round with it runs, and that asks for another sync again. At 9 members a node sees about one such request a second and ten rounds, and its memory grows (6f-1a). | 6f-3, before 6f-1b's numbers |
 
 ## Verification
 
