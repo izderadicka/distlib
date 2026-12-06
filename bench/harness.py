@@ -192,13 +192,20 @@ def pledge(group: Group, node: Node) -> None:
 
 
 def admit(group: Group, node: Node) -> None:
-    """Admits `node` through the founder, and starts it on a ticket."""
+    """Admits `node` through the founder, and has it join on the ticket."""
     founder = group.nodes[0]
     group.call(founder, "group.propose_add", {"member": node.member, "name": node.service})
     ticket = group.call(founder, "group.ticket")["ticket"]
     group.compose("run", "--rm", "--no-deps", node.service, "join", ticket)
+
+
+def start(group: Group, node: Node) -> float:
+    """Starts `node`'s container; answers when it was asked to, once its API
+    answers."""
+    asked = time.monotonic()
     group.compose("up", "-d", node.service)
     read_token(group, node)
+    return asked
 
 
 def seed(group: Group, numbers: range) -> None:
@@ -230,10 +237,12 @@ COUNTERS = (
 )
 
 
-def counters(group: Group, node: Node) -> dict[str, int]:
-    """The node's container's cumulative CPU, block IO and network counters."""
+def counters(group: Group, node: Node) -> dict[str, float]:
+    """The node's container's cumulative CPU, block IO and network counters,
+    and `at`, when they were read."""
+    asked = time.monotonic()
     out = group.compose("exec", "-T", node.service, "sh", "-c", COUNTERS, check=False)
-    values = {"cpu_usec": 0, "io_ops": 0, "net_bytes": 0}
+    values = {"at": (asked + time.monotonic()) / 2, "cpu_usec": 0, "io_ops": 0, "net_bytes": 0}
     for line in out.splitlines():
         words = line.split()
         if not words:
@@ -251,12 +260,16 @@ def counters(group: Group, node: Node) -> dict[str, int]:
 
 @dataclass
 class Phase:
+    """One phase's numbers; the rates are per second of each node's own
+    interval between its two counter readings."""
+
     name: str
+    members: str
     seconds: float = 0
     catch_up: float | None = None
-    cpu_seconds: dict[str, float] = field(default_factory=dict)
-    io_ops: dict[str, int] = field(default_factory=dict)
-    net_bytes: dict[str, int] = field(default_factory=dict)
+    cpu_percent: dict[str, float] = field(default_factory=dict)
+    iops: dict[str, float] = field(default_factory=dict)
+    net_kb_per_second: dict[str, float] = field(default_factory=dict)
     memory_peak: dict[str, int] = field(default_factory=dict)
     api_ms: list[float] = field(default_factory=list)
     api_errors: int = 0
@@ -267,10 +280,10 @@ class Measuring:
     `docker stats`, and `node.status` asked of every running node each
     second for its latency."""
 
-    def __init__(self, group: Group, name: str, nodes: list[Node]):
+    def __init__(self, group: Group, name: str, members: str, nodes: list[Node]):
         self.group = group
         self.nodes = nodes
-        self.phase = Phase(name)
+        self.phase = Phase(name, members)
         self.stop = threading.Event()
         self.before = {node.service: counters(group, node) for node in nodes}
         self.started = time.monotonic()
@@ -283,8 +296,9 @@ class Measuring:
 
     def sample_memory(self) -> None:
         while not self.stop.is_set():
+            containers = [f"{PROJECT}-{node.service}-1" for node in self.nodes]
             out = subprocess.run(
-                ["docker", "stats", "--no-stream", "--format", "{{.Name}} {{.MemUsage}}"],
+                ["docker", "stats", "--no-stream", "--format", "{{.Name}} {{.MemUsage}}", *containers],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -307,10 +321,11 @@ class Measuring:
                     self.phase.api_errors += 1
             self.stop.wait(1)
 
-    def started_afresh(self, node: Node) -> None:
-        """`node`'s container started during the phase, with new counters:
-        measured from zero, and asked for its latency from now on."""
-        self.before[node.service] = dict.fromkeys(self.before[self.nodes[0].service], 0)
+    def started_afresh(self, node: Node, since: float) -> None:
+        """`node`'s container started during the phase, no earlier than
+        `since`, with new counters: measured from zero at `since`, and asked
+        for its latency from now on."""
+        self.before[node.service] = {"at": since, "cpu_usec": 0, "io_ops": 0, "net_bytes": 0}
         if node not in self.nodes:
             self.nodes = [*self.nodes, node]
 
@@ -323,9 +338,12 @@ class Measuring:
         for node in self.nodes:
             after = counters(self.group, node)
             before = self.before[node.service]
-            self.phase.cpu_seconds[node.service] = (after["cpu_usec"] - before["cpu_usec"]) / 1e6
-            self.phase.io_ops[node.service] = after["io_ops"] - before["io_ops"]
-            self.phase.net_bytes[node.service] = after["net_bytes"] - before["net_bytes"]
+            seconds = after["at"] - before["at"]
+            cpu = (after["cpu_usec"] - before["cpu_usec"]) / 1e6
+            self.phase.cpu_percent[node.service] = cpu / seconds * 100
+            self.phase.iops[node.service] = (after["io_ops"] - before["io_ops"]) / seconds
+            net = (after["net_bytes"] - before["net_bytes"]) / 1e3
+            self.phase.net_kb_per_second[node.service] = net / seconds
         return self.phase
 
 
@@ -344,17 +362,16 @@ def percentile(values: list[float], fraction: float) -> float:
     return ordered[round((len(ordered) - 1) * fraction)]
 
 
-def row(phase: Phase, members: int) -> str:
-    cpu = phase.cpu_seconds.values()
-    ops = phase.io_ops.values()
-    net = phase.net_bytes.values()
+def row(phase: Phase) -> str:
+    cpu = phase.cpu_percent.values()
+    net = phase.net_kb_per_second.values()
     memory = phase.memory_peak.values()
     catch_up = "–" if phase.catch_up is None else f"{phase.catch_up:.1f}"
     return (
-        f"| {members} | {phase.name} | {phase.seconds:.0f} | {catch_up} "
-        f"| {sum(cpu) / phase.seconds * 100:.0f} / {max(cpu, default=0) / phase.seconds * 100:.0f} "
-        f"| {max(ops, default=0) / phase.seconds:.0f} "
-        f"| {sum(net) / phase.seconds / 1e3:.0f} / {max(net, default=0) / phase.seconds / 1e3:.0f} "
+        f"| {phase.members} | {phase.name} | {phase.seconds:.0f} | {catch_up} "
+        f"| {sum(cpu):.0f} / {max(cpu, default=0):.0f} "
+        f"| {max(phase.iops.values(), default=0):.0f} "
+        f"| {sum(net):.0f} / {max(net, default=0):.0f} "
         f"| {max(memory, default=0) / (1 << 20):.0f} "
         f"| {percentile(phase.api_ms, 0.5):.0f} / {percentile(phase.api_ms, 0.95):.0f} "
         f"| {phase.api_errors} |"
@@ -372,7 +389,7 @@ HEADER = (
 
 
 def idle(group: Group, running: list[Node], seconds: float) -> Phase:
-    measuring = Measuring(group, "idle", running)
+    measuring = Measuring(group, "idle", str(len(running)), running)
     time.sleep(seconds)
     return measuring.end()
 
@@ -380,10 +397,10 @@ def idle(group: Group, running: list[Node], seconds: float) -> Phase:
 def join(group: Group, running: list[Node], newcomer: Node, items: int) -> Phase:
     """`newcomer` admitted and started; caught up once it has every member and
     every item."""
-    measuring = Measuring(group, "join", running)
+    measuring = Measuring(group, "join", f"{len(running)} → {len(running) + 1}", running)
     started = time.monotonic()
     admit(group, newcomer)
-    measuring.started_afresh(newcomer)
+    measuring.started_afresh(newcomer, start(group, newcomer))
     until(
         "the newcomer catches up",
         lambda: members_seen(group, newcomer) == len(running) + 1
@@ -397,14 +414,13 @@ def join(group: Group, running: list[Node], newcomer: Node, items: int) -> Phase
 
 def restart(group: Group, running: list[Node], member: Node, items: int) -> Phase:
     """`member` stopped, one book added while it is down, and started again;
-    caught up once it has that book too."""
-    measuring = Measuring(group, "restart", [node for node in running if node is not member])
-    started = time.monotonic()
+    caught up, counted from the start, once it has that book too."""
+    others = [node for node in running if node is not member]
+    measuring = Measuring(group, "restart", str(len(running)), others)
     group.compose("stop", member.service)
     seed(group, range(items, items + 1))
-    group.compose("start", member.service)
-    until(f"{member.service}'s API", lambda: group.call(member, "node.status"))
-    measuring.started_afresh(member)
+    started = start(group, member)
+    measuring.started_afresh(member, started)
     until(
         "the restarted member catches up",
         lambda: library_total(group, member) == items + 1,
@@ -416,7 +432,7 @@ def restart(group: Group, running: list[Node], member: Node, items: int) -> Phas
 def expel(group: Group, running: list[Node], member: Node) -> Phase:
     """`member` expelled; done once every other node counts one member fewer."""
     others = [node for node in running if node is not member]
-    measuring = Measuring(group, "expel", others)
+    measuring = Measuring(group, "expel", f"{len(running)} → {len(others)}", others)
     started = time.monotonic()
     group.call(group.nodes[0], "group.propose_expel", {"member": member.member, "reason": "bench"})
     until(
@@ -457,6 +473,7 @@ def main() -> int:
         newcomer = nodes[-1]
         for node in nodes[FOUNDERS:-1]:
             admit(group, node)
+            start(group, node)
             pledge(group, node)
         running = nodes[:-1]
         seed(group, range(args.items))
@@ -472,7 +489,7 @@ def main() -> int:
     finally:
         print(HEADER)
         for phase in phases:
-            print(row(phase, args.members))
+            print(row(phase))
         if args.out:
             args.out.write_text(
                 json.dumps(
