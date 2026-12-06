@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3.** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -270,6 +270,40 @@ The PR counts are estimates.
   inventories arriving at once and a backlog of last copies; peak RSS, the disk's high-water mark,
   foreground latency, and whether consensus and status stayed responsive, recorded here.
 
+  *6e-4 measured (2026-12-06):* `distlib/tests/bounds.rs`, ignored scenarios run by hand in
+  release, each in its own process: whole nodes in one process on one WSL2 disk, RSS for all of
+  them together. `node.status` is asked on the receiving node every 200 ms, and a consensus write
+  (`group.pledge_set`) made every second; "leader missing" counts the statuses naming none.
+
+  | Scenario | RSS MB, start → peak | Disk high-water MB | `node.status` ms p50 / p95 / max | Consensus write ms p50 / p95 / max | Leader missing | Outcome |
+  |---|---|---|---|---|---|---|
+  | 4 × 256 MB videos added | 51 → 100 | 1284 | 0 / 1 / 1 | 18 / 18 / 18 | 0 | all added |
+  | 4 × 256 MB downloaded at once | 102 → 153 | 2052 | 1 / 1 / 4656 | 6088 / 6088 / 6088 | 1 | 4 of 4 finished |
+  | 4 × 256 MB, a gigabyte above a 25% floor | 100 → 136 | 754 | 1 / 1 / 1 | 181 / 181 / 181 | 0 | 0 finished, 3 failed, 1 refused |
+  | 8 × 100 MB, 300 MB limit, GC stuck; 2000 writes | 111 → 135 | 1603 | 0 / 4 / 1158 | 46 / 648 / 1197 | 0 | 8 of 8 finished |
+  | 4 base lists of 2000 items at once | 1529 → 1535 | 5 | 0 / 1 / 1 | 27 / 33 / 33 | 0 | all known 2.9 s after a restart |
+  | 200 books, custodian full, `max_fetches` 1 | 196 → 198 | 117 | 7 / 17 / 26 | 12 / 18 / 18 | 0 | all kept in 7.2 s |
+
+  What the numbers say:
+  - **Memory stays flat** in every scenario but the adds and downloads, which grow by about 50 MB
+    for a gigabyte moved.
+  - **Status and consensus stall under a burst of large writes on one disk.** While four 256 MB
+    downloads ran, one status took 4.7 s, a consensus write 6.1 s, and one status named no leader.
+    Every node shared this one disk and one process, so 6f-1's separate processes measure it again.
+  - **Near the floor, the volume keeps its free space, but nothing finishes.** The three downloads
+    admitted fetched their blobs into the gigabyte left, and then each export was refused for the
+    bytes it needed on the same volume, which P6-7 checks and does not reserve. Peak use stayed
+    246 MB under the floor (C66).
+  - **With GC stuck, the store grows past its limit.** Eight 100 MB downloads stayed on disk
+    against a 300 MB limit, since evicted blobs are deleted only by GC (C42, as expected). Two
+    thousand catalogue writes changed RSS by nothing measurable.
+  - **Base lists are small in practice.** Four lists of 2000 items are 64 KB each and arrived in
+    under 3 s, far from the ~320 MB budget. Five nodes holding 8000 items took about 1.5 GB of RSS
+    in one process. iroh-blobs panicked while that scenario's nodes shut down ("poisoned storage
+    should not be used"), after the measurement.
+  - **A backlog of last copies drains at the fetch rate**: 200 books at one fetch at a time in
+    7 s, with RSS flat.
+
 ### 6f — gate 5: the supported scale, measured (3 PRs)
 
 - **6f-1 — a measurement harness.** Release builds, a scripted group at a chosen size (D2): idle,
@@ -311,6 +345,12 @@ The PR counts are estimates.
   loss stated, results attached to #242 as its sign-off evidence.
 
 ---
+
+## Carried forward
+
+| # | Item | Where it goes |
+|---|---|---|
+| **C66** | **Near the floor, admitted downloads can all fail at export.** A download reserves its fetch's bytes, while its export on the same volume is only checked; fetches admitted together fill what is left above `min_free_percent`, and then every export is refused (6e-4). The floor holds | **A later version** (Ivan). A download whose destination is on the blob store's volume reserves its export bytes at admission too. |
 
 ## Verification
 
