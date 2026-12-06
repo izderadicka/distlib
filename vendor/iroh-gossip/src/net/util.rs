@@ -13,6 +13,7 @@ use iroh::{
 };
 use n0_error::{e, stack_error};
 use n0_future::{
+    future::now_or_never,
     task::JoinSet,
     time::{sleep_until, Instant},
     FuturesUnordered, StreamExt,
@@ -112,7 +113,7 @@ impl RecvLoop {
 
     /// Reads until the connection closes, or until neither side sends on it
     /// any more: `send_done` has fired, and the remote has opened streams and
-    /// ended every one. Then it closes the connection (distlib patch: upstream
+    /// ended every one, with none left waiting to be accepted. Then it closes the connection (distlib patch: upstream
     /// waits for the remote to close, which waits for this side, and the
     /// connection's keep-alive holds it open for ever).
     ///
@@ -131,9 +132,16 @@ impl RecvLoop {
         tokio::pin!(closed);
         while !conn_is_closed || !read_futures.is_empty() {
             if !sending && remote_sent && !conn_is_closed && read_futures.is_empty() {
-                debug!("neither side sends on this connection; closing it");
-                self.conn.close(0u32.into(), b"unused");
-                conn_is_closed = true;
+                // A stream the remote opened that is not accepted yet still sends.
+                match now_or_never(self.conn.accept_uni()) {
+                    Some(Ok(stream)) => read_futures.push(self.read_header(stream).await?.next()),
+                    Some(Err(_)) => conn_is_closed = true,
+                    None => {
+                        debug!("neither side sends on this connection; closing it");
+                        self.conn.close(0u32.into(), b"unused");
+                        conn_is_closed = true;
+                    }
+                }
                 continue;
             }
             tokio::select! {
@@ -152,9 +160,7 @@ impl RecvLoop {
                         }
                     };
                     remote_sent = true;
-                    let state = RecvStreamState::new(stream, self.max_message_size).await?;
-                    debug!(topic=%state.header.topic_id.fmt_short(), "stream opened");
-                    read_futures.push(state.next());
+                    read_futures.push(self.read_header(stream).await?.next());
                 }
                 Some(res) = read_futures.next(), if !read_futures.is_empty() => {
                     let (state, msg) = match res {
@@ -179,6 +185,12 @@ impl RecvLoop {
         }
         debug!("recv loop closed");
         Ok(())
+    }
+
+    async fn read_header(&self, stream: RecvStream) -> Result<RecvStreamState, ReadError> {
+        let state = RecvStreamState::new(stream, self.max_message_size).await?;
+        debug!(topic=%state.header.topic_id.fmt_short(), "stream opened");
+        Ok(state)
     }
 }
 

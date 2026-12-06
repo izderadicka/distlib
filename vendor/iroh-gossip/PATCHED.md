@@ -13,7 +13,8 @@ connections after 25 minutes, and kept gaining more (phase 6's 6f-1 audit).
 1. `SendLoop::run` ends when its channel closes. Upstream matched `Some(msg)` and relied
    on `else => break`, which never runs while the `closed` branch is pending.
 2. `RecvLoop::run` closes the connection once the send loop has ended, and the remote
-   has opened streams and ended every one. A connection one side still sends on stays
+   has opened streams and ended every one, with none left waiting to be accepted
+   (a stream for another topic can queue behind the last one to end). A connection one side still sends on stays
    open, and so does one the remote has not sent on yet. When two peers dial each other
    at once, each may send on a different connection of the two, and the other side may
    not have opened its stream yet.
