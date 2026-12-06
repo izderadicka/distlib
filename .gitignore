@@ -29,3 +29,4 @@ lcov.info
 
 # cargo-mutants results
 mutants.out*/
+__pycache__/
