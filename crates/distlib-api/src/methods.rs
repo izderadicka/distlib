@@ -236,6 +236,7 @@ impl Api {
             "checks": checks_block(self.checks.status()),
             "storage": storage,
             "sync": sync_block(&self.catalogue.sync_status().borrow()),
+            "beats_dropped": self.availability.beats_dropped(),
         }))
     }
 

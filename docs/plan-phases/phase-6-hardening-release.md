@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2.** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -259,6 +259,12 @@ The PR counts are estimates.
 - **6e-3 — gossip is rate limited.** Messages from one member on the availability topic beyond a
   rate are dropped and counted. **Acceptance:** a member beating far faster than the interval has
   the excess dropped, and its ordinary beats still arrive.
+
+  *6e-3 done (P6-9):* each member's verified beats are heard ten at once and then one a second;
+  the rest are dropped, counted in `node.status`'s `beats_dropped`, with one `warn` as a member
+  starts losing them. Pinned in the heartbeat's unit test (a hundred beats at once: what those past
+  the limit say is not heard, and the next beat a second on is) and `beat_rate.rs`' (the count,
+  one a second heard under a flood, each member its own limit).
 - **6e-4 — the bounds measured.** Simultaneous large videos, an almost-full volume, stuck GC, many
   inventories arriving at once and a backlog of last copies; peak RSS, the disk's high-water mark,
   foreground latency, and whether consensus and status stayed responsive, recorded here.

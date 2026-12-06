@@ -379,7 +379,7 @@ curl -s http://127.0.0.1:11280/rpc \
 
 | Method | |
 |---|---|
-| `node.status` | Identity, group, whether this node votes, Raft state, current leader; its `custody`: the items it keeps for the group and their size, its `pledge_bytes`, and the group's `load_factor`; the bytes it keeps as own, custody and cache against its storage limit; its `protocol`: the group's, the newest this build speaks (`supported`), and the core members whose build does not speak the next one yet. |
+| `node.status` | Identity, group, whether this node votes, Raft state, current leader; its `custody`: the items it keeps for the group and their size, its `pledge_bytes`, and the group's `load_factor`; the bytes it keeps as own, custody and cache against its storage limit; its `protocol`: the group's, the newest this build speaks (`supported`), and the core members whose build does not speak the next one yet; `beats_dropped`, the heartbeats dropped as sent far faster than a member ever should. |
 | `group.members` | The membership as this node's log has it, with each member's pledge and what it is required to pledge, and its `coverage`: of the items this node holds that the member should keep too, how many it should (`expected`) and how many its heartbeat says it holds (`announced`) — `null` while it is offline or what it holds is not known yet. |
 | `group.propose_add` | `{member, name?}` — admit a member. |
 | `group.propose_expel` | `{member, reason}` — remove one. |

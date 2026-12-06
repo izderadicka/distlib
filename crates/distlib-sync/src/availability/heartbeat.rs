@@ -11,7 +11,10 @@
 
 use std::{
     collections::{BTreeSet, HashSet},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -41,6 +44,7 @@ use tracing::Instrument as _;
 
 use super::{
     Holdings,
+    beat_rate::BeatRate,
     holders::{Heard, Holders, SoleHolder},
     online::{MAX_INTERVAL, Online},
     rejoin::rejoin_while_alone,
@@ -113,6 +117,9 @@ struct Inner {
     /// The last beat sent, and where — what a goodbye follows. `None` until
     /// the first beat. Shared with the beating half, which records it.
     said: Arc<Mutex<Option<Said>>>,
+    /// The beats dropped as past a member's rate, counted by the listening
+    /// half.
+    beats_dropped: Arc<AtomicU64>,
     /// Waiting for the group, then beating and listening.
     task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -153,6 +160,7 @@ impl Availability {
         let (published, online) = watch::channel(BTreeSet::new());
         let holders = Arc::new(Mutex::new(Holders::default()));
         let said = Arc::new(Mutex::new(None));
+        let beats_dropped = Arc::new(AtomicU64::new(0));
         let span = tracing::debug_span!(parent: None, "availability", me = %me.fmt_short());
         let task = tokio::spawn(
             join_when_founded(Joining {
@@ -167,6 +175,7 @@ impl Availability {
                 holders: holders.clone(),
                 events: events.clone(),
                 said: said.clone(),
+                beats_dropped: beats_dropped.clone(),
             })
             .instrument(span),
         );
@@ -177,9 +186,15 @@ impl Availability {
                 holders,
                 events,
                 said,
+                beats_dropped,
                 task: Mutex::new(Some(task)),
             }),
         }
+    }
+
+    /// How many beats were dropped as past their member's rate (6e-3).
+    pub fn beats_dropped(&self) -> u64 {
+        self.inner.beats_dropped.load(Ordering::Relaxed)
     }
 
     /// The other members online now, by their heartbeats.
@@ -293,6 +308,17 @@ struct Joining {
     holders: Arc<Mutex<Holders>>,
     events: broadcast::Sender<Event>,
     said: Arc<Mutex<Option<Said>>>,
+    beats_dropped: Arc<AtomicU64>,
+}
+
+/// The group once it is founded, or `None` if this node is no longer in one.
+async fn founded_group(membership: &mut watch::Receiver<MembershipState>) -> Option<GroupId> {
+    loop {
+        if let Some(group) = membership.borrow_and_update().group_id() {
+            return Some(group);
+        }
+        membership.changed().await.ok()?;
+    }
 }
 
 /// Waits for the group, joins its topic, then beats and listens until
@@ -310,16 +336,12 @@ async fn join_when_founded(joining: Joining) {
         holders,
         events,
         said,
+        beats_dropped,
     } = joining;
     let me = MemberId::from(secret.public());
-    let group = loop {
-        if let Some(group) = membership.borrow_and_update().group_id() {
-            break group;
-        }
-        if membership.changed().await.is_err() {
-            tracing::error!("this node is no longer in a group; availability task ends");
-            return;
-        }
+    let Some(group) = founded_group(&mut membership).await else {
+        tracing::error!("this node is no longer in a group; availability task ends");
+        return;
     };
 
     // Only those this node can reach, for the reason the membership topic
@@ -376,6 +398,7 @@ async fn join_when_founded(joining: Joining) {
                 published,
                 holders,
                 events,
+                beats_dropped,
             },
             &neighbours,
         ),
@@ -523,6 +546,7 @@ struct Listening {
     published: watch::Sender<BTreeSet<MemberId>>,
     holders: Arc<Mutex<Holders>>,
     events: broadcast::Sender<Event>,
+    beats_dropped: Arc<AtomicU64>,
 }
 
 /// Hears the group's beats, and publishes who is online after each change.
@@ -544,8 +568,10 @@ async fn listen(listening: Listening, neighbours: &watch::Sender<usize>) {
         published,
         holders,
         events,
+        beats_dropped,
     } = listening;
     let mut online = Online::new(me);
+    let mut rate = BeatRate::new(beats_dropped);
     let mut fetches = BaseFetches::new(endpoint, holders.clone(), events.clone());
     loop {
         let expiry = online.next_expiry();
@@ -555,6 +581,7 @@ async fn listen(listening: Listening, neighbours: &watch::Sender<usize>) {
                     let heard = hear(
                         Hearing {
                             online: &mut online,
+                            rate: &mut rate,
                             holders: &mut lock(&holders),
                             directory: &directory,
                             group: &group,
@@ -596,6 +623,7 @@ async fn listen(listening: Listening, neighbours: &watch::Sender<usize>) {
                 }
                 let now = membership.borrow_and_update();
                 online.retain_members(|member| now.is_member(member));
+                rate.retain_members(|member| now.is_member(member));
                 lock(&holders).retain_members(|member| now.is_member(member));
             }
         }
@@ -636,6 +664,7 @@ fn lock(holders: &Mutex<Holders>) -> MutexGuard<'_, Holders> {
 /// What hearing a beat changes.
 struct Hearing<'a> {
     online: &'a mut Online,
+    rate: &'a mut BeatRate,
     holders: &'a mut Holders,
     directory: &'a Directory,
     group: &'a GroupId,
@@ -656,13 +685,15 @@ fn tell(events: &broadcast::Sender<Event>, member: MemberId) {
 }
 
 /// D4's receive rule for one message: decoded within the size, both
-/// signatures verified, then news only from another member and only if newer
+/// signatures verified, within its member's rate (6e-3), then news only from
+/// another member and only if newer
 /// than what is held — and then its address goes to the directory, and what
 /// it holds to the map. The base list to fetch, if the beat names one this
 /// node lacks.
 fn hear(hearing: Hearing<'_>, content: &[u8]) -> distlib_core::error::Result<Option<Fetch>> {
     let Hearing {
         online,
+        rate,
         holders,
         directory,
         group,
@@ -671,7 +702,12 @@ fn hear(hearing: Hearing<'_>, content: &[u8]) -> distlib_core::error::Result<Opt
     } = hearing;
     let signed = SignedHeartbeat::decode(content)?;
     let beat = signed.open(group)?;
-    if !online.heard(beat, Instant::now(), |member| membership.is_member(member)) {
+    let now = Instant::now();
+    let from = beat.address.member();
+    if membership.is_member(&from) && !rate.hears(from, now) {
+        return Ok(None);
+    }
+    if !online.heard(beat, now, |member| membership.is_member(member)) {
         return Ok(None);
     }
     if let Err(error) = directory.learn(&beat.address) {
@@ -1004,6 +1040,7 @@ mod tests {
         member_key: SecretKey,
         membership: MembershipState,
         online: Online,
+        rate: BeatRate,
         holders: Holders,
         directory: Directory,
         events: broadcast::Sender<Event>,
@@ -1035,6 +1072,7 @@ mod tests {
                 member_key,
                 membership,
                 online: Online::new(MemberId::from(me.public())),
+                rate: BeatRate::new(Arc::default()),
                 holders: Holders::default(),
                 directory: Directory::default(),
                 events: broadcast::channel(16).0,
@@ -1070,6 +1108,7 @@ mod tests {
         fn hear(&mut self, encoded: &[u8]) {
             let hearing = Hearing {
                 online: &mut self.online,
+                rate: &mut self.rate,
                 holders: &mut self.holders,
                 directory: &self.directory,
                 group: &self.membership.group_id().unwrap(),
@@ -1082,6 +1121,26 @@ mod tests {
         fn member_is_online(&self) -> bool {
             self.online.online().contains(&self.member())
         }
+    }
+
+    /// **6e-3's acceptance.** A member sends a hundred beats at once: those
+    /// past the limit are dropped, so what the later ones say is not heard,
+    /// and its next beat, a second on, is.
+    #[tokio::test(start_paused = true)]
+    async fn a_member_beating_far_too_fast_has_the_excess_dropped_and_its_next_beat_heard() {
+        let mut receiver = Receiver::new();
+        let item = ItemId::from_bytes([7; 32]);
+        for seq in 1..=100 {
+            let holds = (seq > 50).then_some(item);
+            receiver.hear(&receiver.beat(10, seq, holds, false));
+        }
+        assert!(receiver.member_is_online());
+        assert!(receiver.holders.real_holders(&item).is_empty());
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        receiver.hear(&receiver.beat(10, 101, Some(item), false));
+
+        assert_eq!(receiver.holders.real_holders(&item), [receiver.member()]);
     }
 
     /// #210: a beat sent before a restart, arriving after it, does not bring

@@ -1177,6 +1177,7 @@ async fn node_status_reports_the_group_this_node_founded() {
         json!({"neighbours": [], "last_sync": []}),
         "a node alone has nobody to be a neighbour of (C14)"
     );
+    assert_eq!(status["beats_dropped"], json!(0), "nobody beats too fast");
 
     harness.shutdown().await;
 }
