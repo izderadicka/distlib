@@ -412,7 +412,20 @@ impl Catalogue {
     /// documents, iroh-docs' namespaces, of which a node has one, its
     /// group's catalogue. That stops for good once a write to its database
     /// fails, a full disk's for one (6e-0).
+    ///
+    /// **Within [`STORE_ANSWERS_WITHIN`]**: a request that reaches iroh-docs'
+    /// store as it stops is never answered, nor dropped. The store replies to
+    /// its shutdown before it lets go of its queue, and the queue keeps what
+    /// is in it for as long as anyone can still send to it.
     pub async fn check(&self) -> Result<()> {
+        tokio::time::timeout(STORE_ANSWERS_WITHIN, self.first_document())
+            .await
+            .map_err(|_| SyncError::NoAnswer {
+                within: STORE_ANSWERS_WITHIN,
+            })?
+    }
+
+    async fn first_document(&self) -> Result<()> {
         let mut documents = self
             .inner
             .docs
@@ -1151,6 +1164,11 @@ impl Catalogue {
             .ok_or(SyncError::NoGroupYet)
     }
 }
+
+/// How long [`Catalogue::check`] waits for the documents' store. Long enough
+/// for a store busy with large writes, which answered status in 4.7 s at
+/// 6e-4's worst.
+const STORE_ANSWERS_WITHIN: Duration = Duration::from_secs(10);
 
 /// Each entry's value keyed by the member its key names — for the kinds of
 /// entry a member writes once per key, as a rating of an item is.
