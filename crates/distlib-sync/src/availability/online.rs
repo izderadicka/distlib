@@ -83,31 +83,36 @@ impl Online {
         self.heard.retain(|member, _| is_member(member));
     }
 
-    /// Takes in one beat, verified, heard at `now`; whether it was news.
+    /// Whether one beat, verified, is news, changing nothing.
     ///
-    /// Refused: one from this node, one from somebody `is_member` does not
+    /// Not news: one from this node, one from somebody `is_member` does not
     /// admit — a relaying neighbour may not have applied an expulsion yet,
     /// and the connection-level allowlist checks only that neighbour — and
     /// one no newer than what is held: a higher epoch is a restart and
     /// always news, within an epoch only a higher `seq` is, and a lower
     /// epoch only once the held one has run out.
+    pub(super) fn is_news(&self, beat: &Heartbeat, is_member: impl Fn(&MemberId) -> bool) -> bool {
+        let member = beat.address.member();
+        member != self.me
+            && is_member(&member)
+            && self
+                .heard
+                .get(&member)
+                .is_none_or(|held| held.is_superseded_by(beat))
+    }
+
+    /// Takes in one beat, verified, heard at `now`, if it [`Self::is_news`];
+    /// whether it was.
     pub(super) fn heard(
         &mut self,
         beat: &Heartbeat,
         now: Instant,
         is_member: impl Fn(&MemberId) -> bool,
     ) -> bool {
+        if !self.is_news(beat, is_member) {
+            return false;
+        }
         let member = beat.address.member();
-        if member == self.me || !is_member(&member) {
-            return false;
-        }
-        if self
-            .heard
-            .get(&member)
-            .is_some_and(|held| !held.is_superseded_by(beat))
-        {
-            return false;
-        }
         let until = (!beat.leaving).then(|| now + ttl(beat.interval_secs));
         self.heard.insert(
             member,

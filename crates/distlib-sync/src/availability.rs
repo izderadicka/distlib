@@ -28,6 +28,7 @@ use tokio::{sync::watch, time::Instant};
 use crate::error::{Result, SyncError};
 
 mod ask_order;
+mod beat_rate;
 mod heartbeat;
 mod holders;
 mod online;
