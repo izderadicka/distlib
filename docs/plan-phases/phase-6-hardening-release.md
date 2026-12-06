@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded.** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -362,6 +362,17 @@ The PR counts are estimates.
   30.5 s expulsion is one follower that missed the gossip hint and read the log at its 30 s poll,
   as designed; two runs more expelled in 0.1 s. What idle still costs, about 3% of a core per
   node, is the audit that follows (Ivan).
+
+  *Idle audited (2026-12-06):* 25 members on the same harness, each node's CPU, network and
+  memory over a minute, debug logs of a voter and a follower, and its packets. Voters and
+  followers cost the same, about 3.5% of a core, 35 kB/s and 135 MiB, and a node restarted
+  minutes before cost half of that: what grew was connections. A node up 25 minutes held some
+  500, each kept by iroh's keep-alive, 165 packets a second of 80 bytes. iroh-gossip 0.101
+  never closed a connection to a peer it dropped, and HyParView drops and redials peers every
+  few seconds (Ivan: patched, P6-13). Raft's heartbeats, the beats and every timer were small
+  beside it. After the patch, 24 members idle at 50% of a core and 307 kB/s in all, about 2%
+  and 10 kB/s a node, with 32 connections on the node measured, and memory flat at about
+  90 MiB.
 - **6f-2 — status without a full count.** Incremental storage counters, so `node.status` no longer
   walks every kept blob (23 ms at 512 items in #242, linear in items).
 - **6f-3 — idle work bounded.** A missing-entry repair queue beside a slower bounded sweep (C3), and
