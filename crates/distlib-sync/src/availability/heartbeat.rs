@@ -703,11 +703,12 @@ fn hear(hearing: Hearing<'_>, content: &[u8]) -> distlib_core::error::Result<Opt
     let signed = SignedHeartbeat::decode(content)?;
     let beat = signed.open(group)?;
     let now = Instant::now();
-    let from = beat.address.member();
-    if membership.is_member(&from) && !rate.hears(from, now) {
+    let is_member = |member: &MemberId| membership.is_member(member);
+    // News first: a replayed old beat must not spend its member's rate.
+    if !online.is_news(beat, is_member) || !rate.hears(beat.address.member(), now) {
         return Ok(None);
     }
-    if !online.heard(beat, now, |member| membership.is_member(member)) {
+    if !online.heard(beat, now, is_member) {
         return Ok(None);
     }
     if let Err(error) = directory.learn(&beat.address) {
@@ -1139,6 +1140,25 @@ mod tests {
 
         tokio::time::advance(Duration::from_secs(1)).await;
         receiver.hear(&receiver.beat(10, 101, Some(item), false));
+
+        assert_eq!(receiver.holders.real_holders(&item), [receiver.member()]);
+    }
+
+    /// Old beats of a member, replayed by another, are not news, so they do
+    /// not spend the member's rate: its own next beat is heard.
+    #[tokio::test(start_paused = true)]
+    async fn replayed_beats_do_not_spend_their_members_rate() {
+        let mut receiver = Receiver::new();
+        let item = ItemId::from_bytes([7; 32]);
+        let old: Vec<_> = (1..=50)
+            .map(|seq| receiver.beat(10, seq, None, false))
+            .collect();
+        receiver.hear(&receiver.beat(10, 51, None, false));
+
+        for replayed in &old {
+            receiver.hear(replayed);
+        }
+        receiver.hear(&receiver.beat(10, 52, Some(item), false));
 
         assert_eq!(receiver.holders.real_holders(&item), [receiver.member()]);
     }

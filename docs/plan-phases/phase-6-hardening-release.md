@@ -263,7 +263,8 @@ The PR counts are estimates.
   *6e-3 done (P6-9):* each member's verified beats are heard ten at once and then one a second;
   the rest are dropped, counted in `node.status`'s `beats_dropped`, with one `warn` as a member
   starts losing them. Pinned in the heartbeat's unit test (a hundred beats at once: what those past
-  the limit say is not heard, and the next beat a second on is) and `beat_rate.rs`' (the count,
+  the limit say is not heard, and the next beat a second on is; replayed old beats spend nothing)
+  and `beat_rate.rs`' (the count,
   one a second heard under a flood, each member its own limit).
 - **6e-4 — the bounds measured.** Simultaneous large videos, an almost-full volume, stuck GC, many
   inventories arriving at once and a backlog of last copies; peak RSS, the disk's high-water mark,
