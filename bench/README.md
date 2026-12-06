@@ -2,7 +2,8 @@
 
 `harness.py` runs a group of release nodes in containers on one Docker network and measures it
 (phase 6's 6f-1). It founds a group of three, admits the others by ticket, seeds a catalogue
-through the upload API, and then measures four phases:
+through the upload API, waits until every item has the group's `replicas` copies, and then
+measures these phases:
 
 | Phase | What happens | Done when |
 |---|---|---|
@@ -10,6 +11,15 @@ through the upload API, and then measures four phases:
 | join | the last node is admitted and started | it counts every member and every item |
 | restart | a non-core member stops, a book is added, it starts again | it has that book |
 | expel | a member is expelled | every other node counts one member fewer |
+| replicas | the expelled member's copies are placed again | every item has `replicas` copies; timed from the expulsion |
+| bulk | `--bulk` books added on one member, one after another | every node has them |
+| downloads | `--downloaders` members ask for one `--download-mb` item at once, from members that do not hold it | every download has finished |
+| split | a third of the members, none of the founders, cut off from the rest by iptables for `--split` seconds; a book added on each side | the time is up |
+| heal | the cut removed | every node has both books |
+
+The group is founded with `settle_secs` of `--settle` (10) rather than an hour, so that copies
+are placed within the run. The containers run the release image with iptables added
+(`<image>-iptables`, built by the harness) and `NET_ADMIN`, for the split.
 
 For each phase it reports CPU (cgroup `usage_usec`), block IO operations (`io.stat`),
 network bytes (`/proc/net/dev`), peak memory (`docker stats`), and the latency of

@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed.** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed (#263), 6f-1b.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -373,6 +373,45 @@ The PR counts are estimates.
   beside it. After the patch, 24 members idle at 50% of a core and 307 kB/s in all, about 2%
   and 10 kB/s a node, with 32 connections on the node measured, and memory flat at about
   90 MiB.
+
+  *6f-1b measured (2026-12-06):* the rest of the phases (P6-14). The group is founded with a
+  10-second settle, so every item has its three copies before idle; time back to `replicas` is
+  counted from the expulsion. The bulk import is 200 books on one member, the downloads five
+  members fetching one 64 MB item none of them held, the split a third of the members, no
+  founder among them, cut off for a minute with a book added on each side.
+
+  | Members | Phase | Seconds | Catch-up s | CPU % all / busiest | IOPS busiest | Network kB/s all / busiest | Memory MiB busiest | `node.status` ms p50 / p95 |
+  |---|---|---|---|---|---|---|---|---|
+  | 9 | idle | 61 | – | 23 / 4 | 0 | 69 / 9 | 99 | 8 / 30 |
+  | 9 → 10 | join | 4 | 3.5 | 226 / 50 | 72 | 6990 / 1611 | 104 | 10 / 38 |
+  | 10 | restart | 4 | 1.5 | 52 / 17 | 16 | 1261 / 241 | 103 | 8 / 32 |
+  | 10 → 9 | expel | 2 | 0.2 | 230 / 28 | 54 | 1944 / 232 | 106 | 9 / 68 |
+  | 9 | replicas | 16 | 20.6 | 27 / 5 | 4 | 534 / 121 | 107 | 8 / 25 |
+  | 9 | bulk 200 | 8 | 6.6 | 210 / 30 | 494 | 2951 / 777 | 111 | 21 / 49 |
+  | 9 | downloads × 5 | 2 | 0.5 | 99 / 16 | 4 | 212386 / 43270 | 187 | 17 / 61 |
+  | 6 + 3 | split | 61 | – | 33 / 5 | 2 | 113 / 19 | 188 | 14 / 42 |
+  | 6 + 3 → 9 | heal | 491 | 490.3 | 35 / 6 | 0 | 241 / 77 | 188 | 14 / 42 |
+  | 24 | idle | 61 | – | 60 / 4 | 0 | 305 / 17 | 120 | 3 / 14 |
+  | 24 → 25 | join | 9 | 7.3 | 313 / 48 | 47 | 16328 / 1842 | 124 | 4 / 48 |
+  | 25 | restart | 4 | 1.7 | 113 / 11 | 12 | 3533 / 377 | 128 | 4 / 22 |
+  | 25 → 24 | expel | 2 | 1.2 | 328 / 17 | 45 | 11087 / 532 | 128 | 16 / 124 |
+  | 24 | replicas | 12 | 21.0 | 64 / 5 | 1 | 600 / 89 | 130 | 4 / 12 |
+  | 24 | bulk 200 | 13 | 11.5 | 354 / 22 | 270 | 6002 / 565 | 136 | 5 / 27 |
+  | 24 | downloads × 5 | 2 | 0.5 | 104 / 9 | 5 | 121738 / 25626 | 210 | 6 / 29 |
+  | 16 + 8 | split | 62 | – | 74 / 5 | 2 | 351 / 18 | 211 | 5 / 20 |
+  | 16 + 8 → 24 | heal | 45 | 43.2 | 83 / 5 | 2 | 543 / 34 | 211 | 5 / 22 |
+
+  What the numbers say:
+  - **A healed partition can wait for the ten-minute backstop.** At 9 members the two sides
+    had each other's book only after 490 s; at 24, after 43 s. Nothing signals a heal: each
+    side's gossip neighbours are its own members, so no new neighbour starts a round, and the
+    catalogue's full offer of its peers runs every ten minutes (4b-6, Ivan's call, written for
+    exactly this split). Ivan to decide whether that bound stands.
+  - **Copies come back about 10 s after the settle**: 21 s from the expulsion at both sizes.
+  - **A bulk import reaches every node at about 30 books a second** at 9 and 17 at 24, and five
+    concurrent downloads of 64 MB finish in half a second on one machine.
+  - **Idle with copies placed** costs 23% of a core and 69 kB/s at 9, 60% and 305 kB/s at 24:
+    2.5% and 13 kB/s a node, as after #263. No API error in any phase.
 - **6f-2 — status without a full count.** Incremental storage counters, so `node.status` no longer
   walks every kept blob (23 ms at 512 items in #242, linear in items).
 - **6f-3 — idle work bounded.** A missing-entry repair queue beside a slower bounded sweep (C3), and
