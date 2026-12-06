@@ -293,7 +293,7 @@ The PR counts are estimates.
   - **Near the floor, the volume keeps its free space, but nothing finishes.** The three downloads
     admitted fetched their blobs into the gigabyte left, and then each export was refused for the
     bytes it needed on the same volume, which P6-7 checks and does not reserve. Peak use stayed
-    246 MB under the floor.
+    246 MB under the floor (C66).
   - **With GC stuck, the store grows past its limit.** Eight 100 MB downloads stayed on disk
     against a 300 MB limit, since evicted blobs are deleted only by GC (C42, as expected). Two
     thousand catalogue writes changed RSS by nothing measurable.
@@ -345,6 +345,12 @@ The PR counts are estimates.
   loss stated, results attached to #242 as its sign-off evidence.
 
 ---
+
+## Carried forward
+
+| # | Item | Where it goes |
+|---|---|---|
+| **C66** | **Near the floor, admitted downloads can all fail at export.** A download reserves its fetch's bytes, while its export on the same volume is only checked; fetches admitted together fill what is left above `min_free_percent`, and then every export is refused (6e-4). The floor holds | **A later version** (Ivan). A download whose destination is on the blob store's volume reserves its export bytes at admission too. |
 
 ## Verification
 
