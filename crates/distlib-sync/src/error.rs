@@ -1,6 +1,6 @@
 //! The error type for everything in `distlib-sync`.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 use distlib_core::MemberId;
 
@@ -56,6 +56,10 @@ pub enum SyncError {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+
+    /// The documents' store did not answer a check in time.
+    #[error("the documents' store did not answer within {within:?}")]
+    NoAnswer { within: Duration },
 
     /// Asked for the catalogue before there is a group to have one.
     ///

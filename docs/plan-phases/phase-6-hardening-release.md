@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67.** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -236,6 +236,12 @@ The PR counts are estimates.
   runtime reports its iroh-docs engine shut down under it), the stores' own tests (each fails
   its check once shut down) and the watch's unit test (three in a row, an answer starting the
   count again).
+
+  *The documents' check bounded (2026-12-06):* it answers within 10 s or fails. A request that
+  reaches iroh-docs' store as it stops was never answered nor dropped: the store replies to its
+  shutdown before it lets go of its queue, and an `async_channel` keeps what is queued while any
+  sender is alive. The watch would have waited on it for ever; `converge`'s shut-down check hung
+  in CI on two PRs, and in 82 of 480 runs on a loaded machine, none after.
 
   *6e-1c done:* an upload `library.add` has not taken within six hours is removed, checked every
   ten minutes; one taken can no longer expire. An upload holds a reservation for its declared
