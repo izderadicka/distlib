@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a.** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -337,6 +337,25 @@ The PR counts are estimates.
     started, and every node counts an expulsion within a second.
   - **Status stays responsive**, with no API error in any phase; its p95 rises to 125 ms while 24
     nodes take an expulsion on one machine.
+
+  *C67 fixed (2026-12-06):* a sync again only after a write of this node's (Ivan; P6-12). The
+  same harness, after:
+
+  | Members | Phase | Catch-up s | CPU % all / busiest | Network kB/s all / busiest | Memory MiB busiest |
+  |---|---|---|---|---|---|
+  | 9 | idle | – | 25 / 5 | 152 / 40 | 141 |
+  | 9 → 10 | join | 3.4 | 231 / 51 | 6238 / 1567 | 146 |
+  | 10 | restart | 1.5 | 65 / 20 | 1556 / 509 | 132 |
+  | 10 → 9 | expel | 30.5 | 50 / 11 | 378 / 49 | 133 |
+  | 24 | idle | – | 83 / 7 | 858 / 63 | 223 |
+  | 24 → 25 | join | 7.1 | 354 / 45 | 15751 / 1750 | 231 |
+  | 25 | restart | 5.6 | 125 / 11 | 2705 / 307 | 238 |
+  | 25 → 24 | expel | 1.5 | 399 / 20 | 12612 / 594 | 238 |
+
+  Idle network fell 29 times at 9 members and 18 times at 24, idle CPU 3.7 and 4.2 times, and over a 5-minute idle at 9 the busiest node peaked at 101 MiB, where it had grown to 389. The
+  30.5 s expulsion is one follower that missed the gossip hint and read the log at its 30 s poll,
+  as designed; two runs more expelled in 0.1 s. What idle still costs, about 3% of a core per
+  node, is the audit that follows (Ivan).
 - **6f-2 — status without a full count.** Incremental storage counters, so `node.status` no longer
   walks every kept blob (23 ms at 512 items in #242, linear in items).
 - **6f-3 — idle work bounded.** A missing-entry repair queue beside a slower bounded sweep (C3), and
@@ -379,7 +398,7 @@ The PR counts are estimates.
 | # | Item | Where it goes |
 |---|---|---|
 | **C66** | **Near the floor, admitted downloads can all fail at export.** A download reserves its fetch's bytes, while its export on the same volume is only checked; fetches admitted together fill what is left above `min_free_percent`, and then every export is refused (6e-4). The floor holds | **A later version** (Ivan). A download whose destination is on the blob store's volume reserves its export bytes at admission too. |
-| **C67** | **Idle catalogue sync loops once a group outgrows a gossip active view.** C31's sync again asks iroh-docs for a round with `start_sync`, which also joins gossip with the peer and up to five remembered ones; past five neighbours HyParView evicts one to take another, the new neighbour comes up while a round with it runs, and that asks for another sync again. At 9 members a node sees about one such request a second and ten rounds, and its memory grows (6f-1a). | 6f-3, before 6f-1b's numbers |
+| **C67** | **Idle catalogue sync loops once a group outgrows a gossip active view.** C31's sync again asks iroh-docs for a round with `start_sync`, which also joins gossip with the peer and up to five remembered ones; past five neighbours HyParView evicts one to take another, the new neighbour comes up while a round with it runs, and that asks for another sync again. At 9 members a node sees about one such request a second and ten rounds, and its memory grows (6f-1a). | **Fixed** (P6-12): asked for only after a write of this node's; idle network at 9 members fell from 4.4 MB/s to 152 kB/s. |
 
 ## Verification
 

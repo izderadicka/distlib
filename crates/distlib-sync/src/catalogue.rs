@@ -1295,12 +1295,11 @@ async fn open_when_founded(opening: Opening) {
 }
 
 /// Syncs once more with each neighbour the pump says may have missed
-/// something — see `Pump::began_before_neighbour` (C31).
+/// something — see `Pump::may_have_missed_a_write` (C31).
 ///
 /// `start_sync` because it is the only way to ask iroh-docs for a round. It
-/// dials the document's remembered peers too, at most five of them, and this
-/// is asked for at most once per round that began before its neighbour did —
-/// a startup's worth, not a steady cost.
+/// dials the document's remembered peers too, at most five of them, and joins
+/// gossip with them, so it is asked for only after this node wrote (C67).
 ///
 /// **Not at once**: see [`SETTLE`].
 async fn sync_again_when_asked(doc: Doc, mut asked: mpsc::UnboundedReceiver<EndpointId>) {

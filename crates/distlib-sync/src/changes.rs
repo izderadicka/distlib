@@ -120,6 +120,7 @@ pub(crate) fn feed() -> (Pump, Feed) {
             },
             sync,
             up_since: HashMap::new(),
+            last_local_write: None,
         },
         Feed {
             pending,
@@ -252,8 +253,11 @@ pub(crate) struct Pump {
     news: News,
     sync: watch::Sender<SyncState>,
     /// When each current neighbour was heard to come up, by this node's clock
-    /// — see [`Pump::began_before_neighbour`].
+    /// — see [`Pump::may_have_missed_a_write`].
     up_since: HashMap<EndpointId, SystemTime>,
+    /// When this node's last write was heard, by its clock — see
+    /// [`Pump::may_have_missed_a_write`].
+    last_local_write: Option<SystemTime>,
 }
 
 impl Pump {
@@ -295,6 +299,9 @@ impl Pump {
 
     /// Records one event, answering whether the read model has news.
     fn note(&mut self, event: LiveEvent, sync_again: &mpsc::UnboundedSender<EndpointId>) -> bool {
+        if matches!(event, LiveEvent::InsertLocal { .. }) {
+            self.last_local_write = Some(SystemTime::now());
+        }
         match event {
             LiveEvent::InsertLocal { entry } | LiveEvent::InsertRemote { entry, .. } => note(
                 &mut self.news.batch(),
@@ -328,7 +335,7 @@ impl Pump {
                     error = sync.result.as_ref().err(),
                     "catalogue sync round finished",
                 );
-                if self.began_before_neighbour(&sync) {
+                if self.may_have_missed_a_write(&sync) {
                     // Unbounded so the pump never waits; at most one per round.
                     let _ = sync_again.send(sync.peer);
                 }
@@ -346,8 +353,9 @@ impl Pump {
         }
     }
 
-    /// Whether a sync round with a neighbour began before it became one, and
-    /// so may have missed what was written in between (C31).
+    /// Whether a sync round with a neighbour began before it became one, with
+    /// a write of this node's since, which neither the round nor the broadcast
+    /// may have carried (C31).
     ///
     /// iroh-docs syncs with every new neighbour — but not while a round with
     /// that peer is already running: `start_connect` drops the request, and
@@ -361,13 +369,26 @@ impl Pump {
     /// round more, asked for once this one is over, is the round iroh-docs
     /// dropped.
     ///
-    /// "Up" is when the pump *heard* it, which is no earlier than it happened,
-    /// so the comparison can cost one spare round and never a missed one. The
-    /// round it asks for starts after that, so it never asks again.
-    fn began_before_neighbour(&self, sync: &SyncEvent) -> bool {
-        self.up_since
+    /// **Only for this node's own writes**: the neighbour's are its pump's
+    /// to ask about, from its side of the same round. Without a write the
+    /// round is not asked for, and it must not be: `start_sync` joins gossip
+    /// with the peer too, which in a group past gossip's five neighbours makes
+    /// room by dropping one, whose new neighbour comes up mid-round — a loop
+    /// that kept an idle group of nine syncing ten rounds a second (C67).
+    ///
+    /// "Up" and the write are when the pump *heard* them, which is no earlier
+    /// than they happened, so the comparison can cost one spare round and
+    /// never a missed one. The round it asks for starts after that, so it
+    /// never asks again for the same write.
+    fn may_have_missed_a_write(&self, sync: &SyncEvent) -> bool {
+        let began_before_neighbour = self
+            .up_since
             .get(&sync.peer)
-            .is_some_and(|up| sync.started < *up)
+            .is_some_and(|up| sync.started < *up);
+        let wrote_since = self
+            .last_local_write
+            .is_some_and(|wrote| sync.started < wrote);
+        began_before_neighbour && wrote_since
     }
 }
 
@@ -419,7 +440,10 @@ mod tests {
 
     use distlib_core::BookmarkId;
     use iroh::SecretKey;
-    use iroh_docs::engine::{Origin, SyncReason};
+    use iroh_docs::{
+        AuthorId, Entry, NamespaceId, RecordIdentifier,
+        engine::{Origin, SyncReason},
+    };
 
     use super::*;
 
@@ -431,6 +455,18 @@ mod tests {
             started,
             result: Err("only when it started matters here".to_owned()),
         }))
+    }
+
+    /// One write of this node's, as the document reports it.
+    fn local_write() -> anyhow::Result<LiveEvent> {
+        let id = RecordIdentifier::new(
+            NamespaceId::from(&[1; 32]),
+            AuthorId::from(&[2; 32]),
+            b"rating/somebody",
+        );
+        Ok(LiveEvent::InsertLocal {
+            entry: Entry::new_empty(id),
+        })
     }
 
     /// Who the pump asks to sync with again, after it has read `events`.
@@ -562,29 +598,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_round_that_began_before_its_neighbour_came_up_is_run_again() {
+    async fn a_round_that_began_before_its_neighbour_came_up_is_run_again_after_a_write() {
         let peer = SecretKey::generate().public();
         let before = SystemTime::now() - Duration::from_secs(1);
         let after = SystemTime::now() + Duration::from_secs(3600);
+        let up = || Ok(LiveEvent::NeighborUp(peer));
 
         assert_eq!(
-            asked_after(vec![Ok(LiveEvent::NeighborUp(peer)), round(peer, before)]).await,
+            asked_after(vec![up(), local_write(), round(peer, before)]).await,
             vec![peer],
             "the round iroh-docs dropped for the new neighbour is asked for"
         );
         assert_eq!(
-            asked_after(vec![Ok(LiveEvent::NeighborUp(peer)), round(peer, after)]).await,
+            asked_after(vec![up(), round(peer, before)]).await,
+            Vec::new(),
+            "without a write of this node's there is nothing to have missed (C67)"
+        );
+        assert_eq!(
+            asked_after(vec![local_write(), up(), round(peer, after)]).await,
             Vec::new(),
             "a round that began once the neighbour was up already covers it"
         );
         assert_eq!(
-            asked_after(vec![round(peer, before)]).await,
+            asked_after(vec![local_write(), round(peer, before)]).await,
             Vec::new(),
             "a peer that is not a neighbour has nothing it could have missed by broadcast"
         );
         assert_eq!(
             asked_after(vec![
-                Ok(LiveEvent::NeighborUp(peer)),
+                up(),
+                local_write(),
                 Ok(LiveEvent::NeighborDown(peer)),
                 round(peer, before),
             ])
@@ -592,5 +635,18 @@ mod tests {
             Vec::new(),
             "nor does one that has gone again"
         );
+    }
+
+    /// A write made before the round began is in the round.
+    #[test]
+    fn a_write_before_the_round_began_is_not_asked_about() {
+        let peer = SecretKey::generate().public();
+        let (mut pump, _feed) = feed();
+        let (sync_again, mut asked) = mpsc::unbounded_channel();
+        pump.note(local_write().unwrap(), &sync_again);
+        let started = SystemTime::now() + Duration::from_secs(1);
+        pump.up_since.insert(peer, started + Duration::from_secs(1));
+        pump.note(round(peer, started).unwrap(), &sync_again);
+        assert!(asked.try_recv().is_err());
     }
 }
