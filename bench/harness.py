@@ -3,8 +3,10 @@
 
 Starts N release nodes with Docker Compose on one network, founds a group of
 the first three, admits the rest by ticket, seeds a catalogue through the API,
-and measures each phase: idle, a member joining, a member restarting, a member
-expelled. Prints a markdown table and writes the numbers as JSON.
+waits for its copies to be placed, and measures each phase: idle, a member
+joining, restarting and expelled, the copies placed again, a bulk import,
+concurrent downloads, and a partition and its heal. Prints a markdown table and
+writes the numbers as JSON.
 
     python3 bench/harness.py --members 10 --build
 
@@ -15,12 +17,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -31,6 +35,14 @@ NODE_PORT = 11204
 API_PORT = 11280
 PLEDGE = 100_000_000_000
 PROJECT = "distlib-bench"
+MAX_PAGE = 500
+# The release image with iptables, for the partition.
+BENCH_IMAGE = """FROM {image}
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends iptables \\
+    && rm -rf /var/lib/apt/lists/*
+USER distlib
+"""
 
 
 @dataclass
@@ -84,7 +96,7 @@ class Group:
 
     def upload(self, node: Node, filename: str, data: bytes) -> str:
         request = urllib.request.Request(
-            f"http://127.0.0.1:{node.api_port}/upload?filename={filename}",
+            f"http://127.0.0.1:{node.api_port}/upload?filename={urllib.parse.quote(filename)}",
             data=data,
             headers={"Authorization": f"Bearer {node.token}"},
         )
@@ -101,6 +113,7 @@ def compose_file(nodes: list[Node], image: str, subnet: str, founding: bool) -> 
             f"""  {node.service}:
     image: {image}
     command: {command}
+    cap_add: [NET_ADMIN]
     environment:
       DISTLIB_NET__RELAY_MODE: disabled
     volumes:
@@ -144,8 +157,9 @@ def read_token(group: Group, node: Node) -> None:
     until(f"{node.service}'s API", lambda: group.call(node, "node.status"))
 
 
-def prepare(group: Group) -> None:
-    """Creates every identity and gives the founders their core group."""
+def prepare(group: Group, settle_secs: int) -> None:
+    """Creates every identity, gives the founders their core group, and the
+    group its settle time."""
     for node in group.nodes:
         out = group.compose("run", "--rm", "--no-deps", node.service, "whoami")
         node.member = next(
@@ -156,6 +170,8 @@ def prepare(group: Group) -> None:
         for node in group.nodes[:FOUNDERS]
     )
     for node in group.nodes[:FOUNDERS]:
+        # Only the founding node's `[group]` is read.
+        settings = f"\\n[group]\\nsettle_secs = {settle_secs}" if node.index == 0 else ""
         group.compose(
             "run",
             "--rm",
@@ -164,7 +180,7 @@ def prepare(group: Group) -> None:
             "sh",
             node.service,
             "-c",
-            f"printf '\\n[consensus]\\ncore = [{core}]\\n' >> /data/config.toml",
+            f"printf '\\n[consensus]\\ncore = [{core}]{settings}\\n' >> /data/config.toml",
         )
 
 
@@ -208,17 +224,18 @@ def start(group: Group, node: Node) -> float:
     return asked
 
 
-def seed(group: Group, numbers: range) -> None:
-    """Small books, one per number, added on the founder through the upload API."""
-    founder = group.nodes[0]
+def seed(group: Group, numbers: range, on: Node | None = None) -> None:
+    """Small books, one per number, added through the upload API on `on`, the
+    founder if not given."""
     for n in numbers:
-        data = f"book {n}\n".encode() * 1_000
-        upload = group.upload(founder, f"book-{n}.epub", data)
-        group.call(
-            founder,
-            "library.add",
-            {"kind": "ebook", "uploads": [upload], "title": f"Book {n}"},
-        )
+        add(group, on or group.nodes[0], f"Book {n}", f"book {n}\n".encode() * 1_000)
+
+
+def add(group: Group, node: Node, title: str, data: bytes) -> str:
+    """One ebook of `data` added on `node`; answers its item id."""
+    upload = group.upload(node, f"{title}.epub", data)
+    added = group.call(node, "library.add", {"kind": "ebook", "uploads": [upload], "title": title})
+    return added["item_id"]
 
 
 def library_total(group: Group, node: Node) -> int:
@@ -227,6 +244,42 @@ def library_total(group: Group, node: Node) -> int:
 
 def members_seen(group: Group, node: Node) -> int:
     return group.call(node, "node.status")["members"]
+
+
+def short_of_copies(group: Group, node: Node, replicas: int) -> int:
+    """The items with fewer than `replicas` online holders as `node` sees
+    them, itself included, or with holders it cannot count yet."""
+    short, offset = 0, 0
+    while True:
+        page = group.call(node, "library.list", {"offset": offset, "limit": MAX_PAGE})
+        short += sum(
+            hit["providers"] is None or hit["providers"] + hit["held"] < replicas
+            for hit in page["results"]
+        )
+        offset += len(page["results"])
+        if offset >= page["total"] or not page["results"]:
+            return short
+
+
+def holds(group: Group, node: Node, item: str) -> bool:
+    return group.call(node, "library.item", {"item_id": item})["availability"]["held"]
+
+
+def every_copy_placed(group: Group, node: Node, replicas: int) -> None:
+    until(
+        f"every item has {replicas} copies",
+        lambda: short_of_copies(group, node, replicas) == 0,
+        within=900,
+        every=2,
+    )
+
+
+def every_node_has(group: Group, nodes: list[Node], items: int, what: str) -> None:
+    until(
+        what,
+        lambda: all(library_total(group, node) == items for node in nodes),
+        within=900,
+    )
 
 
 # --- measurement ------------------------------------------------------------
@@ -429,19 +482,85 @@ def restart(group: Group, running: list[Node], member: Node, items: int) -> Phas
     return measuring.end(time.monotonic() - started)
 
 
-def expel(group: Group, running: list[Node], member: Node) -> Phase:
-    """`member` expelled; done once every other node counts one member fewer."""
+def expel(group: Group, running: list[Node], member: Node) -> tuple[Phase, float]:
+    """`member` expelled; done once every other node counts one member fewer.
+    Answers the phase and when the expulsion was proposed."""
     others = [node for node in running if node is not member]
     measuring = Measuring(group, "expel", f"{len(running)} → {len(others)}", others)
-    started = time.monotonic()
+    proposed = time.monotonic()
     group.call(group.nodes[0], "group.propose_expel", {"member": member.member, "reason": "bench"})
     until(
         "every node counts the expulsion",
         lambda: all(members_seen(group, node) == len(others) for node in others),
         within=900,
     )
-    done = time.monotonic() - started
-    return measuring.end(done)
+    return measuring.end(time.monotonic() - proposed), proposed
+
+
+def copies_placed_again(group: Group, running: list[Node], replicas: int, since: float) -> Phase:
+    """After a member left: done once every item has `replicas` copies again,
+    counted from `since`, the expulsion."""
+    measuring = Measuring(group, "replicas", str(len(running)), running)
+    every_copy_placed(group, group.nodes[0], replicas)
+    return measuring.end(time.monotonic() - since)
+
+
+def bulk_import(group: Group, running: list[Node], member: Node, items: int, count: int) -> Phase:
+    """`count` books added on `member` one after another, as fast as its API
+    takes them; done once every node has them."""
+    measuring = Measuring(group, f"bulk {count}", str(len(running)), running)
+    started = time.monotonic()
+    seed(group, range(items, items + count), on=member)
+    every_node_has(group, running, items + count, "every node has the import")
+    return measuring.end(time.monotonic() - started)
+
+
+def downloads(group: Group, running: list[Node], downloaders: list[Node], item: str) -> Phase:
+    """`downloaders` ask for `item` at once; done once every download has
+    finished."""
+    measuring = Measuring(group, f"downloads × {len(downloaders)}", str(len(running)), running)
+    started = time.monotonic()
+    tasks = {node.service: group.call(node, "library.download", {"item_id": item})["task_id"] for node in downloaders}
+
+    def finished() -> bool:
+        states = [group.call(node, "library.task", {"task_id": tasks[node.service]}) for node in downloaders]
+        failed = [state["error"] for state in states if state["state"] == "failed"]
+        if failed:
+            raise SystemExit(f"a download failed: {failed[0]}")
+        return all(state["state"] == "finished" for state in states)
+
+    until("every download finishes", finished, within=900)
+    return measuring.end(time.monotonic() - started)
+
+
+def firewall(group: Group, nodes: list[Node], rules: str) -> None:
+    for node in nodes:
+        group.compose("exec", "-T", "-u", "root", node.service, "sh", "-c", rules)
+
+
+def partition(
+    group: Group, running: list[Node], minority: list[Node], items: int, seconds: float
+) -> list[Phase]:
+    """`minority` cut off from the rest for `seconds`, a book added on each
+    side; then healed, and done once every node has both books."""
+    majority = [node for node in running if node not in minority]
+    cut = "; ".join(
+        f"iptables -A INPUT -s {node.ip} -j DROP; iptables -A OUTPUT -d {node.ip} -j DROP"
+        for node in majority
+    )
+    members = f"{len(majority)} + {len(minority)}"
+    measuring = Measuring(group, "split", members, running)
+    firewall(group, minority, cut)
+    add(group, majority[0], "Written on the majority", b"majority\n" * 1_000)
+    add(group, minority[0], "Written on the minority", b"minority\n" * 1_000)
+    time.sleep(seconds)
+    split = measuring.end()
+
+    measuring = Measuring(group, "heal", f"{members} → {len(running)}", running)
+    healed = time.monotonic()
+    firewall(group, minority, "iptables -F")
+    every_node_has(group, running, items + 2, "every node has both sides' books")
+    return [split, measuring.end(time.monotonic() - healed)]
 
 
 def main() -> int:
@@ -449,6 +568,11 @@ def main() -> int:
     parser.add_argument("--members", type=int, default=10, help="nodes in the group, at least 5")
     parser.add_argument("--items", type=int, default=500, help="books seeded before the phases")
     parser.add_argument("--idle", type=float, default=60, help="seconds of the idle phase")
+    parser.add_argument("--bulk", type=int, default=200, help="books in the bulk import")
+    parser.add_argument("--download-mb", type=int, default=64, help="size of the downloaded item")
+    parser.add_argument("--downloaders", type=int, default=5, help="members downloading it at once")
+    parser.add_argument("--split", type=float, default=60, help="seconds the partition lasts")
+    parser.add_argument("--settle", type=int, default=10, help="the group's settle_secs")
     parser.add_argument("--image", default="distlib-bench", help="the image to run")
     parser.add_argument("--build", action="store_true", help="build the image from this checkout")
     parser.add_argument("--subnet", default="10.231.0.0/24", help="the compose network's subnet")
@@ -460,32 +584,59 @@ def main() -> int:
 
     if args.build:
         subprocess.run(["docker", "build", "-t", args.image, str(REPO)], check=True)
+    image = f"{args.image}-iptables"
+    subprocess.run(
+        ["docker", "build", "-q", "-t", image, "-"],
+        input=BENCH_IMAGE.format(image=args.image),
+        text=True,
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
     prefix = args.subnet.rsplit(".", 1)[0]
     nodes = [Node(index, f"{prefix}.{10 + index}", 12280 + index) for index in range(args.members)]
     workdir = Path(tempfile.mkdtemp(prefix="distlib-bench-"))
-    group = Group(nodes, workdir / "compose.yaml", args.image)
-    group.compose_file.write_text(compose_file(nodes, args.image, args.subnet, founding=True))
+    group = Group(nodes, workdir / "compose.yaml", image)
+    group.compose_file.write_text(compose_file(nodes, image, args.subnet, founding=True))
 
     phases: list[Phase] = []
     try:
-        prepare(group)
+        prepare(group, args.settle)
         found(group, args.subnet)
-        newcomer = nodes[-1]
+        founder, newcomer = nodes[0], nodes[-1]
         for node in nodes[FOUNDERS:-1]:
             admit(group, node)
             start(group, node)
             pledge(group, node)
         running = nodes[:-1]
-        seed(group, range(args.items))
-        for node in running:
-            until(f"{node.service} has the catalogue", lambda node=node: library_total(group, node) == args.items, within=900)
+        items = args.items
+        seed(group, range(items))
+        every_node_has(group, running, items, "every node has the catalogue")
+        replicas = group.call(founder, "node.status")["settings"]["replicas"]
+        every_copy_placed(group, founder, replicas)
 
         phases.append(idle(group, running, args.idle))
-        phases.append(join(group, running, newcomer, args.items))
+        phases.append(join(group, running, newcomer, items))
         running = nodes
-        phases.append(restart(group, running, nodes[FOUNDERS], args.items))
+        phases.append(restart(group, running, nodes[FOUNDERS], items))
+        items += 1
         expelled = nodes[FOUNDERS + 1]
-        phases.append(expel(group, running, expelled))
+        phase, proposed = expel(group, running, expelled)
+        phases.append(phase)
+        running = [node for node in running if node is not expelled]
+        phases.append(copies_placed_again(group, running, replicas, proposed))
+
+        phases.append(bulk_import(group, running, nodes[FOUNDERS], items, args.bulk))
+        items += args.bulk
+
+        large = add(group, founder, "Large", os.urandom(args.download_mb << 20))
+        items += 1
+        every_node_has(group, running, items, "every node has the large item")
+        every_copy_placed(group, founder, replicas)
+        downloaders = [node for node in running if not holds(group, node, large)][-args.downloaders :]
+        phases.append(downloads(group, running, downloaders, large))
+
+        minority = running[-max(1, len(running) // 3) :]
+        phases.extend(partition(group, running, minority, items, args.split))
     finally:
         print(HEADER)
         for phase in phases:
