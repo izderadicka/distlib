@@ -70,6 +70,16 @@ impl Node {
         blobs.kept(reason).await.unwrap().contains(&(item, blob)) && blobs.has(blob).await.unwrap()
     }
 
+    /// Whether it counts each of `members` as holding `item`: they are among
+    /// `library.item`'s online holders.
+    async fn counts_as_holders(&self, item: ItemId, members: &[MemberId]) -> bool {
+        let record = self.call("library.item", json!({ "item_id": item })).await;
+        let holders = &record["availability"]["holders"];
+        members
+            .iter()
+            .all(|member| holders.as_array().unwrap().contains(&json!(member)))
+    }
+
     /// Whether its `group.members` says `member` is red.
     async fn says_red(&self, member: MemberId) -> bool {
         let members = self.call("group.members", json!({})).await;
@@ -235,7 +245,15 @@ async fn three_copies_are_kept_through_a_lost_copy_an_expulsion_and_stopped_hold
     .await;
 
     // All but the founder's copy stopped: after the delay, the one member
-    // left keeps an emergency copy.
+    // left keeps an emergency copy. First it must count every holder, or the
+    // book is alone to it from the first stop rather than the second.
+    let holders = [founder.id, custodian.id, next.id];
+    until(
+        "the member left counts every holder",
+        || last.counts_as_holders(book, &holders),
+        |counted| *counted,
+    )
+    .await;
     custodian.runtime.shutdown().await;
     let alone_from = Instant::now();
     next.runtime.shutdown().await;
