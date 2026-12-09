@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed (#263), 6f-1b.** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed (#263), 6f-1b (#264), 6f-2.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -406,7 +406,7 @@ The PR counts are estimates.
     had each other's book only after 490 s; at 24, after 43 s. Nothing signals a heal: each
     side's gossip neighbours are its own members, so no new neighbour starts a round, and the
     catalogue's full offer of its peers runs every ten minutes (4b-6, Ivan's call, written for
-    exactly this split). Ivan to decide whether that bound stands.
+    exactly this split). Ivan: it stands for v1 (C68).
   - **Copies come back about 10 s after the settle**: 21 s from the expulsion at both sizes.
   - **A bulk import reaches every node at about 30 books a second** at 9 and 17 at 24, and five
     concurrent downloads of 64 MB finish in half a second on one machine.
@@ -414,6 +414,14 @@ The PR counts are estimates.
     2.5% and 13 kB/s a node, as after #263. No API error in any phase.
 - **6f-2 — status without a full count.** Incremental storage counters, so `node.status` no longer
   walks every kept blob (23 ms at 512 items in #242, linear in items).
+
+  *Done (2026-12-09):* a cached count rather than counters (Ivan; P6-15). `Blobs::usage` keeps
+  the last count and the number of changes it was started at; a keep, a release or the end of
+  a fetch is a change, and nothing is reused while a fetch runs. Status walks the store once
+  per change rather than once per asking. Room-making and the checks still walk, as they need
+  the count at that moment. On the harness, 5 members and 2,000 books, idle with status asked of
+  every node each second: `node.status` p50 / p95 93 / 188 ms before, 2 / 8 ms after, and the
+  group's idle CPU 57% before, 40% after.
 - **6f-3 — idle work bounded.** A missing-entry repair queue beside a slower bounded sweep (C3), and
   the peer offers (C1) measured; changed only where 6f-1's numbers say. The supported size is
   written into the README and the founding guide.
@@ -455,6 +463,7 @@ The PR counts are estimates.
 |---|---|---|
 | **C66** | **Near the floor, admitted downloads can all fail at export.** A download reserves its fetch's bytes, while its export on the same volume is only checked; fetches admitted together fill what is left above `min_free_percent`, and then every export is refused (6e-4). The floor holds | **A later version** (Ivan). A download whose destination is on the blob store's volume reserves its export bytes at admission too. |
 | **C67** | **Idle catalogue sync loops once a group outgrows a gossip active view.** C31's sync again asks iroh-docs for a round with `start_sync`, which also joins gossip with the peer and up to five remembered ones; past five neighbours HyParView evicts one to take another, the new neighbour comes up while a round with it runs, and that asks for another sync again. At 9 members a node sees about one such request a second and ten rounds, and its memory grows (6f-1a). | **Fixed** (P6-12): asked for only after a write of this node's; idle network at 9 members fell from 4.4 MB/s to 152 kB/s. |
+| **C68** | **A healed partition can wait for the ten-minute backstop.** Each side's gossip neighbours are its own members, so nothing starts a round across the cut until the catalogue offers every peer again; 490 s at 9 members, 43 s at 24 (6f-1b). | **A later version** (Ivan): ten minutes stands for v1, a sync started when a member comes back online is the candidate. |
 
 ## Verification
 

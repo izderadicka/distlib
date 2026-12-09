@@ -242,7 +242,7 @@ impl Api {
 
     /// The bytes this node keeps, by reason, against its storage limit.
     async fn storage(&self) -> Result<Value, Error> {
-        let usage = self.blobs.kept_blobs().await.map_err(net_error)?.usage();
+        let usage = self.blobs.usage().await.map_err(net_error)?;
         let unpublished = self
             .missing_from_catalogue(self.unpublished_own.items())
             .await;
