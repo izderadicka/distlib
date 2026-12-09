@@ -73,7 +73,7 @@ windows-sys = { version = "=0.61.2", features = ["Win32_System_Console", "Win32_
 anyhow = "=1.0.104"
 
 # --- config, serialisation, CLI --------------------------------------------
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.230", features = ["derive"] }
 # Canonical binary encoding: signing pre-images and (from the next PR) the raft
 # log and RPC framing. Chosen over bincode for consistency with the iroh family,
 # which already uses postcard throughout `irpc`.
@@ -140,7 +140,7 @@ tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
 # Pinned to what iroh already brings in, so the local API adds no second copy.
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
-serde_json = "=1.0.151"
+serde_json = "=1.0.157"
 getrandom = "=0.3.4"
 data-encoding = "=2.11.1"
 secrecy = "=0.10.3"
