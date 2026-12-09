@@ -39,12 +39,15 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
 use bao_tree::{ChunkNum, io::BaoContentItem};
-use distlib_core::{ContentHash, ItemId, KeepReason, KeptBlobs, MemberId};
+use distlib_core::{ContentHash, ItemId, KeepReason, KeptBlobs, MemberId, StorageUse};
 use futures_lite::StreamExt as _;
 use iroh::Endpoint;
 use iroh_blobs::{
@@ -91,6 +94,60 @@ pub struct Blobs {
     /// [`EXPORTS_AT_ONCE`] places, shared by every clone, one held through
     /// each export's copy and hash.
     exports: Arc<Semaphore>,
+    /// What [`Self::usage`] last counted, shared by every clone.
+    counted: Arc<CountedUsage>,
+}
+
+/// The last [`StorageUse`] counted, reused until what is kept changes (6f-2).
+///
+/// Every tag goes through [`Blobs::keep`] and [`Blobs::release`], and a kept
+/// blob's bytes arrive through [`Blobs::fetch_with_progress`], so those are
+/// what count as changes.
+#[derive(Debug, Default)]
+struct CountedUsage {
+    /// Bumped once each keep, release or fetch has finished.
+    changes: AtomicU64,
+    /// Fetches under way. A fetched blob's size can appear at any moment, so
+    /// nothing is reused while one runs.
+    fetching: AtomicUsize,
+    /// The count, and the number of changes it was started at.
+    last: Mutex<Option<(u64, StorageUse)>>,
+}
+
+impl CountedUsage {
+    fn changed(&self) {
+        self.changes.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The last count, if nothing has changed since it was started.
+    fn reusable(&self, changes: u64) -> Option<StorageUse> {
+        if self.fetching.load(Ordering::Acquire) > 0 {
+            return None;
+        }
+        let last = *self.last.lock().expect("no count panics while holding it");
+        last.and_then(|(counted_at, usage)| (counted_at == changes).then_some(usage))
+    }
+
+    fn remember(&self, changes: u64, usage: StorageUse) {
+        *self.last.lock().expect("no count panics while holding it") = Some((changes, usage));
+    }
+}
+
+/// Counts a fetch as under way until dropped, however it ends.
+struct Fetching<'a>(&'a CountedUsage);
+
+impl<'a> Fetching<'a> {
+    fn start(counted: &'a CountedUsage) -> Self {
+        counted.fetching.fetch_add(1, Ordering::AcqRel);
+        Self(counted)
+    }
+}
+
+impl Drop for Fetching<'_> {
+    fn drop(&mut self) {
+        self.0.changed();
+        self.0.fetching.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// How many exports run at once on a node, each copying and hashing a whole
@@ -107,6 +164,7 @@ impl Blobs {
             download_pacer: Arc::new(BytePacer::new(None)),
             files: None,
             exports: Arc::new(Semaphore::new(EXPORTS_AT_ONCE)),
+            counted: Arc::default(),
         }
     }
 
@@ -245,6 +303,20 @@ impl Blobs {
         Ok(kept)
     }
 
+    /// The bytes kept for each reason: [`KeptBlobs::usage`] of
+    /// [`Self::kept_blobs`], counted again only once something kept has
+    /// changed since the last count, so a status asked for often walks the
+    /// store once per change rather than once per asking.
+    pub async fn usage(&self) -> Result<StorageUse> {
+        let changes = self.counted.changes.load(Ordering::Acquire);
+        if let Some(usage) = self.counted.reusable(changes) {
+            return Ok(usage);
+        }
+        let usage = self.kept_blobs().await?.usage();
+        self.counted.remember(changes, usage);
+        Ok(usage)
+    }
+
     /// Keeps `hash`, one of `item`'s blobs, for `reason`, until that reason
     /// is released: garbage collection deletes only what no tag keeps.
     ///
@@ -252,7 +324,8 @@ impl Blobs {
     /// the fetch's bytes from the moment they land.
     pub async fn keep(&self, reason: KeepReason, item: ItemId, hash: ContentHash) -> Result<()> {
         let tag = reason.tag(item, hash);
-        self.store
+        let kept = self
+            .store
             .tags()
             .set(&tag, to_blobs(hash))
             .await
@@ -260,7 +333,9 @@ impl Blobs {
                 hash,
                 tag,
                 source: Box::new(source),
-            })
+            });
+        self.counted.changed();
+        kept
     }
 
     /// Stops keeping `hash`, one of `item`'s blobs, for `reason`. The blob
@@ -268,7 +343,8 @@ impl Blobs {
     /// collection when none does.
     pub async fn release(&self, reason: KeepReason, item: ItemId, hash: ContentHash) -> Result<()> {
         let tag = reason.tag(item, hash);
-        self.store
+        let released = self
+            .store
             .tags()
             .delete(&tag)
             .await
@@ -276,7 +352,9 @@ impl Blobs {
             .map_err(|source| NetError::Release {
                 tag,
                 source: Box::new(source),
-            })
+            });
+        self.counted.changed();
+        released
     }
 
     /// Every item and blob kept for `reason`, whether its bytes are here yet
@@ -378,6 +456,7 @@ impl Blobs {
         providers: Vec<MemberId>,
         mut progress: impl FnMut(u64),
     ) -> Result<()> {
+        let _fetching = Fetching::start(&self.counted);
         let failed =
             |source: Box<dyn std::error::Error + Send + Sync>| NetError::Fetch { hash, source };
         let providers: Vec<_> = providers

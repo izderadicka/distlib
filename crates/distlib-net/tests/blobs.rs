@@ -1035,6 +1035,89 @@ async fn each_kept_blob_counts_once_under_its_strongest_reason() {
     );
 }
 
+fn own_bytes(own_bytes: u64) -> StorageUse {
+    StorageUse {
+        own_bytes,
+        ..StorageUse::default()
+    }
+}
+
+/// The count is reused until a keep or a release: a tag set behind
+/// `Blobs`' back is not seen until then.
+#[tokio::test]
+async fn the_count_is_reused_until_a_keep_or_a_release() {
+    let store = MemStore::new();
+    let endpoint = endpoint(SecretKey::generate(), Vec::new()).await;
+    let blobs = Blobs::new(&store, &endpoint);
+    let item = ItemId::from_bytes([1; 32]);
+    let (first, second, third) = (
+        added(&store, b"first").await,
+        added(&store, b"second").await,
+        added(&store, b"third").await,
+    );
+    blobs.keep(KeepReason::Own, item, first).await.unwrap();
+    assert_eq!(blobs.usage().await.unwrap(), own_bytes(5));
+
+    let behind = KeepReason::Own.tag(item, second);
+    store.tags().set(&behind, to_blobs(second)).await.unwrap();
+    assert_eq!(blobs.usage().await.unwrap(), own_bytes(5), "reused");
+
+    blobs.keep(KeepReason::Own, item, third).await.unwrap();
+    assert_eq!(blobs.usage().await.unwrap(), own_bytes(16), "a keep");
+
+    store.tags().set(&behind, to_blobs(second)).await.unwrap();
+    blobs.release(KeepReason::Own, item, first).await.unwrap();
+    assert_eq!(blobs.usage().await.unwrap(), own_bytes(11), "a release");
+}
+
+/// A blob kept before its bytes arrived is counted once its fetch ends.
+#[tokio::test]
+async fn a_fetched_blob_is_counted_once_its_fetch_ends() {
+    let store = MemStore::new();
+    let hash = added(&store, b"a book on its way").await;
+    let (id, addr, router) = serving(&store).await;
+    let blobs = fetcher(id, &addr).await;
+    let item = ItemId::from_bytes([1; 32]);
+    blobs.keep(KeepReason::Own, item, hash).await.unwrap();
+    assert_eq!(blobs.usage().await.unwrap(), own_bytes(0));
+
+    blobs.fetch(hash, vec![id]).await.unwrap();
+
+    assert_eq!(blobs.usage().await.unwrap(), own_bytes(17));
+    let _ = router.shutdown().await;
+}
+
+/// A blob being fetched counts at its whole size once the store knows it,
+/// before the fetch ends: nothing is reused while a fetch runs.
+#[tokio::test]
+async fn a_blob_being_fetched_is_counted_before_its_fetch_ends() {
+    const SIZE: u64 = 256 * 1024;
+    let store = MemStore::new();
+    let hash = added_bytes(&store, SIZE, 0).await;
+    let (id, addr, router) = serving(&store).await;
+    // Eight seconds at this rate.
+    let blobs = limited_fetcher(id, &addr, SIZE / 8).await;
+    let item = ItemId::from_bytes([1; 32]);
+    blobs.keep(KeepReason::Own, item, hash).await.unwrap();
+    assert_eq!(blobs.usage().await.unwrap(), own_bytes(0));
+
+    let fetching = tokio::spawn({
+        let blobs = blobs.clone();
+        async move { blobs.fetch(hash, vec![id]).await }
+    });
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while blobs.usage().await.unwrap() != own_bytes(SIZE) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("counted while it is still being fetched");
+
+    assert!(!fetching.is_finished());
+    fetching.abort();
+    let _ = router.shutdown().await;
+}
+
 /// A blob this node serves is told, so its items count as used.
 #[tokio::test]
 async fn a_served_blob_is_told() {
