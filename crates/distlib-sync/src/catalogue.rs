@@ -1627,10 +1627,11 @@ async fn fetch_content_nobody_offered(doc: Doc, fetching: Fetching, repairing: R
         if next_sweep <= Instant::now() {
             match content_not_here(&doc, &blobs).await {
                 Ok(wanted) => {
-                    // Pruned to what is still wanted, so it cannot outlive
-                    // what it is about.
+                    // What the document wants now, and only that: a retry
+                    // or a queued hash for an entry since overwritten is
+                    // dropped, so it cannot outlive what it is about.
                     unanswered.hashes.retain(|hash, _| wanted.contains(hash));
-                    looked_for.extend(wanted);
+                    looked_for = wanted;
                     next_sweep = Instant::now() + SWEEP_EVERY;
                 }
                 Err(error) => {
