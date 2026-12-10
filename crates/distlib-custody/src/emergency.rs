@@ -53,13 +53,35 @@ use crate::{
 /// makes the copy too, in case those before keep failing (5i-6).
 const EMERGENCY_FALLBACK_AFTER: Duration = Duration::from_secs(60 * 60);
 
-/// An item this node does not hold, down to one live copy since `since`, and
-/// its copy here. Due once alone for the group's delay; whose the copy is to
-/// make depends on who is online, so it is worked out again at each look.
+/// An item this node does not hold, down to one live copy since it was
+/// `seen` alone, after `alone_before` it already had been before a restart,
+/// and its copy here. Due once alone for the group's delay; whose the copy is
+/// to make depends on who is online, so it is worked out again at each look.
+/// A duration rather than an `Instant` back in time: on Windows an `Instant`
+/// cannot go back past the boot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Alone {
-    since: Instant,
+    seen: Instant,
+    alone_before: Duration,
     copy: CopyHere,
+}
+
+impl Alone {
+    fn new(seen: Instant, alone_before: Duration) -> Self {
+        Self {
+            seen,
+            alone_before,
+            copy: CopyHere::NotStarted {
+                failures: Failures::default(),
+            },
+        }
+    }
+
+    /// How long it has been alone `at`.
+    fn alone_for(&self, at: Instant) -> Duration {
+        at.saturating_duration_since(self.seen)
+            .saturating_add(self.alone_before)
+    }
 }
 
 /// Where an item's emergency copy here stands.
@@ -92,17 +114,10 @@ impl AloneItems {
         recorded: impl IntoIterator<Item = (ItemId, SystemTime)>,
         now: Instant,
         wall_now: SystemTime,
-        delay: Duration,
     ) {
         self.items.extend(recorded.into_iter().map(|(item, since)| {
-            let alone_for = wall_now.duration_since(since).unwrap_or_default();
-            let alone = Alone {
-                since: instant_before(now, alone_for, delay),
-                copy: CopyHere::NotStarted {
-                    failures: Failures::default(),
-                },
-            };
-            (item, alone)
+            let alone_before = wall_now.duration_since(since).unwrap_or_default();
+            (item, Alone::new(now, alone_before))
         }));
     }
 
@@ -114,7 +129,7 @@ impl AloneItems {
     ) -> impl Iterator<Item = (ItemId, SystemTime)> + '_ {
         self.items.iter().map(move |(item, alone)| {
             let since = wall_now
-                .checked_sub(now.duration_since(alone.since))
+                .checked_sub(alone.alone_for(now))
                 .unwrap_or(UNIX_EPOCH);
             (*item, since)
         })
@@ -134,12 +149,7 @@ impl AloneItems {
     ) -> Vec<(ItemId, Duration)> {
         self.looked_at = Some(now);
         let mut previous = std::mem::take(&mut self.items);
-        let new = Alone {
-            since: now,
-            copy: CopyHere::NotStarted {
-                failures: Failures::default(),
-            },
-        };
+        let new = Alone::new(now, Duration::ZERO);
         let mut alone: HashMap<ItemId, Alone> = alone_now
             .iter()
             .map(|item| (*item, previous.remove(item).unwrap_or(new)))
@@ -162,7 +172,7 @@ impl AloneItems {
                 {
                     alone.copy = CopyHere::NotStarted { failures };
                 }
-                let due_for = now.checked_duration_since(alone.since + delay)?;
+                let due_for = alone.alone_for(now).checked_sub(delay)?;
                 (matches!(alone.copy, CopyHere::NotStarted { .. }) && alone_now.contains(item))
                     .then_some((*item, due_for))
             })
@@ -185,7 +195,9 @@ impl AloneItems {
         self.items
             .values()
             .filter_map(|alone| match alone.copy {
-                CopyHere::NotStarted { .. } => next_turn(alone.since + delay, looked_at),
+                CopyHere::NotStarted { .. } => {
+                    next_turn(looked_at, alone.alone_for(looked_at), delay)
+                }
                 CopyHere::Failed { retry_at, .. } => Some(retry_at),
                 CopyHere::Copying { .. } => None,
             })
@@ -223,24 +235,19 @@ impl AloneItems {
     }
 }
 
-/// The instant `alone_for` before `now`. On Windows an `Instant` cannot go
-/// back past the boot, so an item alone for longer counts as alone for the
-/// `delay`: due at once.
-fn instant_before(now: Instant, alone_for: Duration, delay: Duration) -> Instant {
-    now.checked_sub(alone_for)
-        .or_else(|| now.checked_sub(delay))
-        .unwrap_or(now)
-}
-
-/// The first member's turn after the look at `looked_at`, for an item due
-/// from `due_at`: `due_at` itself, then each [`EMERGENCY_FALLBACK_AFTER`] on.
-fn next_turn(due_at: Instant, looked_at: Instant) -> Option<Instant> {
-    let Some(due_for) = looked_at.checked_duration_since(due_at) else {
-        return Some(due_at);
+/// The first member's turn after the look at `looked_at`, for an item alone
+/// for `alone_for` then: once alone for `delay`, then each
+/// [`EMERGENCY_FALLBACK_AFTER`] on.
+fn next_turn(looked_at: Instant, alone_for: Duration, delay: Duration) -> Option<Instant> {
+    let Some(due_for) = alone_for.checked_sub(delay) else {
+        return looked_at.checked_add(delay - alone_for);
     };
     let turns_passed = due_for.as_secs() / EMERGENCY_FALLBACK_AFTER.as_secs();
     let next = u32::try_from(turns_passed.saturating_add(1)).ok()?;
-    due_at.checked_add(EMERGENCY_FALLBACK_AFTER.checked_mul(next)?)
+    let next_turn_in = EMERGENCY_FALLBACK_AFTER
+        .checked_mul(next)?
+        .checked_sub(due_for)?;
+    looked_at.checked_add(next_turn_in)
 }
 
 /// Whether the member at `rank` after an item's custodians, counting from
@@ -434,7 +441,7 @@ impl Emergency {
             Ok(recorded) => {
                 self.recorded_alone = recorded.keys().copied().collect();
                 self.alone
-                    .restore(recorded, Instant::now(), SystemTime::now(), self.delay());
+                    .restore(recorded, Instant::now(), SystemTime::now());
             }
             Err(error) => {
                 tracing::warn!(%error, "could not read which items were alone; their time starts over");
@@ -604,12 +611,15 @@ mod tests {
     /// A look comes when an item becomes due, and at each member's turn on.
     #[test]
     fn a_look_comes_at_each_members_turn() {
-        let (due_at, second) = (Instant::now(), Duration::from_secs(1));
-        assert_eq!(next_turn(due_at + second, due_at), Some(due_at + second));
-        assert_eq!(next_turn(due_at, due_at), Some(due_at + HOUR));
+        let (looked_at, second) = (Instant::now(), Duration::from_secs(1));
         assert_eq!(
-            next_turn(due_at, due_at + HOUR + second),
-            Some(due_at + HOUR * 2)
+            next_turn(looked_at, DELAY - second, DELAY),
+            Some(looked_at + second)
+        );
+        assert_eq!(next_turn(looked_at, DELAY, DELAY), Some(looked_at + HOUR));
+        assert_eq!(
+            next_turn(looked_at, DELAY + HOUR + second, DELAY),
+            Some(looked_at + HOUR - second)
         );
     }
 
@@ -668,7 +678,7 @@ mod tests {
     fn a_restored_item_keeps_its_time_alone() {
         let (mut alone, start, wall) = (AloneItems::default(), Instant::now(), SystemTime::now());
         let since = wall - DELAY / 2;
-        alone.restore([(item(1), since)], start, wall, DELAY);
+        alone.restore([(item(1), since)], start, wall);
         assert_eq!(alone.next_due(DELAY), None, "not before the first look");
         assert_eq!(
             alone
@@ -684,12 +694,17 @@ mod tests {
         assert_eq!(alone.due(&one, [], start + DELAY / 2, DELAY), [item(1)]);
     }
 
-    /// An item alone since before an `Instant` can go back to is due at once.
+    /// An item alone since before an `Instant` can go back to, on Windows
+    /// before the boot, is due at the first look (Codex on #268).
     #[test]
-    fn an_item_alone_since_before_an_instant_reaches_is_due_at_once() {
-        let now = Instant::now();
-        assert_eq!(instant_before(now, DELAY / 2, DELAY), now - DELAY / 2);
-        assert_eq!(instant_before(now, Duration::MAX, DELAY), now - DELAY);
+    fn an_item_alone_since_long_before_a_restart_is_due_at_once() {
+        let (mut alone, start, wall) = (AloneItems::default(), Instant::now(), SystemTime::now());
+        let ten_years = Duration::from_secs(10 * 365 * 24 * 60 * 60);
+        alone.restore([(item(1), wall - ten_years)], start, wall);
+        assert_eq!(
+            alone.update(&HashSet::from([item(1)]), [], start, DELAY),
+            [(item(1), ten_years - DELAY)]
+        );
     }
 
     #[test]
