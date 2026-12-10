@@ -1179,6 +1179,53 @@ async fn a_failed_emergency_copy_is_tried_again_within_its_backoff() {
     }
 }
 
+/// **A restart keeps an item's time alone** (C60). The custodian stops,
+/// leaving the founder's copy the only one; halfway through the delay the
+/// other is restarted. It copies on the clock started before the restart, not
+/// on one started over at it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_restarted_part_way_through_the_delay_copies_at_the_original_time() {
+    const EMERGENCY_AFTER: Duration = Duration::from_secs(30);
+    init_logging();
+    let dir = TempDir::new().unwrap();
+    let settings = GroupSettings {
+        emergency_after_secs: u32::try_from(EMERGENCY_AFTER.as_secs()).unwrap(),
+        ..settings()
+    };
+    let (founder, second, third) = a_founder_and_two_followers(dir.path(), &settings).await;
+    let (item, file) = add_a_book(&founder, dir.path(), "Dune", BOOK).await;
+    let (custodian, other) = custodian_and_other(&founder, second, third, item);
+    custodian
+        .until_keeps(true, KeepReason::Custody, item, file)
+        .await;
+    other.until_it_sees(founder.id, item).await;
+    let custodians_id = custodian.id;
+    custodian.stop().await;
+    until(
+        "the other sees the custodian gone",
+        || async { other.runtime.availability().online().borrow().clone() },
+        |online| !online.contains(&custodians_id),
+    )
+    .await;
+
+    tokio::time::sleep(EMERGENCY_AFTER / 2).await;
+    let restarted_at = Instant::now();
+    let (others_key, others_dir) = other.stop().await;
+    let other = Node::follow(others_key, &founder, others_dir).await;
+    other
+        .until_keeps(true, KeepReason::Emergency, item, file)
+        .await;
+    assert!(
+        restarted_at.elapsed() < EMERGENCY_AFTER,
+        "the emergency copy waited a whole delay after the restart: {:?}",
+        restarted_at.elapsed()
+    );
+
+    for node in [founder, other] {
+        node.stop().await;
+    }
+}
+
 /// **An item keeps its time alone while its only copy fails a probe**
 /// (#185 finding 11). The custodian stops, leaving the founder's copy the
 /// only one online. Probe failures of both copies are recorded, so for a look

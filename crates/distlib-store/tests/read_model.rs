@@ -755,6 +755,7 @@ async fn a_store_of_another_version_is_started_afresh() {
     assert_eq!(
         tables,
         [
+            "alone_since",
             "blob_last_used",
             "bookmarks",
             "item_files",
@@ -837,6 +838,33 @@ async fn an_items_last_use_is_stamped_by_item_or_by_blob() {
         store.last_used().await.expect("read"),
         BTreeMap::from([(one, at(200)), (other, at(200))]),
         "every item of the blob, the later stamp, kept through a replay"
+    );
+}
+
+/// The items recorded alone are read back after a reopen, an item
+/// recorded again takes its new time, and one ended is gone (C60).
+#[tokio::test]
+async fn the_items_alone_are_read_back_after_a_reopen() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let open = || Store::open(Some(dir.path().to_path_buf()));
+    let [one, two] = [1, 2].map(|seed| ItemId::from_bytes([seed; 32]));
+    let at = |secs| UNIX_EPOCH + Duration::from_secs(secs);
+
+    let store = open().await.expect("the store opens");
+    store
+        .record_alone(vec![(one, at(100)), (two, at(200))], vec![])
+        .await
+        .expect("written");
+    store
+        .record_alone(vec![(two, at(300))], vec![one])
+        .await
+        .expect("written");
+    drop(store);
+
+    let store = open().await.expect("the store opens again");
+    assert_eq!(
+        store.alone_since().await.expect("read"),
+        BTreeMap::from([(two, at(300))])
     );
 }
 

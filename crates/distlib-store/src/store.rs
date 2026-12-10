@@ -421,6 +421,46 @@ impl Store {
         .await
     }
 
+    /// Records the items that became alone, with since when, and forgets
+    /// those that `ended` being alone (C60).
+    pub async fn record_alone(
+        &self,
+        started: Vec<(ItemId, SystemTime)>,
+        ended: Vec<ItemId>,
+    ) -> Result<()> {
+        self.write("told which items are alone", move |tx| {
+            let mut insert = tx.prepare(
+                "INSERT INTO alone_since (item, since) VALUES (?1, ?2) \
+                 ON CONFLICT (item) DO UPDATE SET since = excluded.since",
+            )?;
+            for (item, since) in started {
+                insert.execute(params![item.to_string(), millis_since_epoch(since)])?;
+            }
+            let mut delete = tx.prepare("DELETE FROM alone_since WHERE item = ?1")?;
+            for item in ended {
+                delete.execute(params![item.to_string()])?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Since when each item recorded alone has been.
+    pub async fn alone_since(&self) -> Result<BTreeMap<ItemId, SystemTime>> {
+        self.read(|conn| {
+            conn.prepare("SELECT item, since FROM alone_since")?
+                .query_map([], |row| {
+                    let millis: u64 = row.get(1)?;
+                    Ok((
+                        identifier(row, 0, "item")?,
+                        UNIX_EPOCH + Duration::from_millis(millis),
+                    ))
+                })?
+                .collect()
+        })
+        .await
+    }
+
     /// One item, or `None` if the projection has not written it.
     pub async fn item(&self, id: ItemId) -> Result<Option<StoredItem>> {
         self.read(move |conn| {

@@ -14,6 +14,8 @@
 //! due again once its retry is (5i-4). An item seen alone keeps its time until a
 //! look sees its copies, or it leaves the catalogue (5i-5): a copy failing a
 //! probe, or its holder's index being fetched again, does not start it over.
+//! Nor does a restart: since when each item has been alone is recorded in the
+//! read model and read back at start (C60).
 //!
 //! **Per observer, like availability itself.** Each node works out from who
 //! it sees online whether the copy is its own to make; two that disagree may
@@ -22,7 +24,7 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use distlib_consensus::UpgradeRequired;
@@ -75,7 +77,8 @@ enum CopyHere {
 }
 
 /// Every item down to one live copy that this node does not hold, and when
-/// they were last looked at.
+/// they were last looked at: `None` before the first look, which waits for
+/// availability to be gathered.
 #[derive(Debug, Default)]
 struct AloneItems {
     items: HashMap<ItemId, Alone>,
@@ -83,6 +86,40 @@ struct AloneItems {
 }
 
 impl AloneItems {
+    /// The items recorded alone before a restart, each with its time kept.
+    fn restore(
+        &mut self,
+        recorded: impl IntoIterator<Item = (ItemId, SystemTime)>,
+        now: Instant,
+        wall_now: SystemTime,
+        delay: Duration,
+    ) {
+        self.items.extend(recorded.into_iter().map(|(item, since)| {
+            let alone_for = wall_now.duration_since(since).unwrap_or_default();
+            let alone = Alone {
+                since: instant_before(now, alone_for, delay),
+                copy: CopyHere::NotStarted {
+                    failures: Failures::default(),
+                },
+            };
+            (item, alone)
+        }));
+    }
+
+    /// Since when each item has been alone, on the wall clock at `wall_now`.
+    fn alone_since(
+        &self,
+        now: Instant,
+        wall_now: SystemTime,
+    ) -> impl Iterator<Item = (ItemId, SystemTime)> + '_ {
+        self.items.iter().map(move |(item, alone)| {
+            let since = wall_now
+                .checked_sub(now.duration_since(alone.since))
+                .unwrap_or(UNIX_EPOCH);
+            (*item, since)
+        })
+    }
+
     /// Brings the items up to those alone `now`, and returns the ones due,
     /// with how long they have been: alone for `delay`, no copy under way or
     /// waiting for its retry, and with their holder online. One
@@ -141,16 +178,14 @@ impl AloneItems {
 
     /// When the next look is due: an item becoming due, the next member's
     /// turn at one due (5i-6), or a failed copy's retry. Counted from the
-    /// last look, so a turn that passed without one is due at once.
+    /// last look, so a turn that passed without one is due at once. None
+    /// before the first look.
     fn next_due(&self, delay: Duration) -> Option<Instant> {
+        let looked_at = self.looked_at?;
         self.items
             .values()
             .filter_map(|alone| match alone.copy {
-                CopyHere::NotStarted { .. } => {
-                    let due_at = alone.since + delay;
-                    self.looked_at
-                        .map_or(Some(due_at), |looked_at| next_turn(due_at, looked_at))
-                }
+                CopyHere::NotStarted { .. } => next_turn(alone.since + delay, looked_at),
                 CopyHere::Failed { retry_at, .. } => Some(retry_at),
                 CopyHere::Copying { .. } => None,
             })
@@ -188,6 +223,15 @@ impl AloneItems {
     }
 }
 
+/// The instant `alone_for` before `now`. On Windows an `Instant` cannot go
+/// back past the boot, so an item alone for longer counts as alone for the
+/// `delay`: due at once.
+fn instant_before(now: Instant, alone_for: Duration, delay: Duration) -> Instant {
+    now.checked_sub(alone_for)
+        .or_else(|| now.checked_sub(delay))
+        .unwrap_or(now)
+}
+
 /// The first member's turn after the look at `looked_at`, for an item due
 /// from `due_at`: `due_at` itself, then each [`EMERGENCY_FALLBACK_AFTER`] on.
 fn next_turn(due_at: Instant, looked_at: Instant) -> Option<Instant> {
@@ -221,6 +265,8 @@ pub(crate) struct Emergency {
     /// room.
     room_made: Arc<Notify>,
     alone: AloneItems,
+    /// The items the read model records alone.
+    recorded_alone: HashSet<ItemId>,
     /// Set by a look that found a copy to make and no fetch slot free for it.
     short_of_fetch_slots: bool,
 }
@@ -238,6 +284,7 @@ impl Emergency {
             upgrade_required,
             room_made,
             alone: AloneItems::default(),
+            recorded_alone: HashSet::new(),
             short_of_fetch_slots: false,
         }
     }
@@ -248,6 +295,7 @@ impl Emergency {
         mut changes: broadcast::Receiver<CustodyChange>,
     ) {
         let mut copies = JoinSet::new();
+        self.restore_alone().await;
         // A first look, for whatever was alone before this started.
         let mut look_at_availability = Some(Instant::now() + AVAILABILITY_GATHERED_FOR);
         loop {
@@ -350,6 +398,7 @@ impl Emergency {
         let due = self
             .alone
             .update(&alone_now, without_a_source, Instant::now(), self.delay());
+        self.record_alone().await;
         for (item, due_for) in due {
             let holder = holders[&item];
             match self.is_mine_to_copy(item, holder, &online, due_for).await {
@@ -375,6 +424,45 @@ impl Emergency {
                 Err(error) => {
                     tracing::warn!(%item, %error, "could not work out whose emergency copy an item is; asked again at the next look");
                 }
+            }
+        }
+    }
+
+    /// Reads back the items recorded alone before this started (C60).
+    async fn restore_alone(&mut self) {
+        match self.keeper.store.alone_since().await {
+            Ok(recorded) => {
+                self.recorded_alone = recorded.keys().copied().collect();
+                self.alone
+                    .restore(recorded, Instant::now(), SystemTime::now(), self.delay());
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not read which items were alone; their time starts over");
+            }
+        }
+    }
+
+    /// Records the items that became alone since the last record, and
+    /// forgets those no longer alone.
+    async fn record_alone(&mut self) {
+        let started: Vec<(ItemId, SystemTime)> = self
+            .alone
+            .alone_since(Instant::now(), SystemTime::now())
+            .filter(|(item, _)| !self.recorded_alone.contains(item))
+            .collect();
+        let ended: Vec<ItemId> = self
+            .recorded_alone
+            .iter()
+            .filter(|item| !self.alone.items.contains_key(item))
+            .copied()
+            .collect();
+        if started.is_empty() && ended.is_empty() {
+            return;
+        }
+        match self.keeper.store.record_alone(started, ended).await {
+            Ok(()) => self.recorded_alone = self.alone.items().collect(),
+            Err(error) => {
+                tracing::warn!(%error, "could not record which items are alone; recorded at the next look");
             }
         }
     }
@@ -572,6 +660,36 @@ mod tests {
 
     fn item(seed: u8) -> ItemId {
         ItemId::from_bytes([seed; 32])
+    }
+
+    /// C60: an item recorded alone before a restart keeps its time, from the
+    /// first look on, which waits for availability to be gathered.
+    #[test]
+    fn a_restored_item_keeps_its_time_alone() {
+        let (mut alone, start, wall) = (AloneItems::default(), Instant::now(), SystemTime::now());
+        let since = wall - DELAY / 2;
+        alone.restore([(item(1), since)], start, wall, DELAY);
+        assert_eq!(alone.next_due(DELAY), None, "not before the first look");
+        assert_eq!(
+            alone
+                .alone_since(start + DELAY, wall + DELAY)
+                .collect::<Vec<_>>(),
+            [(item(1), since)],
+            "recorded again as it was"
+        );
+
+        let one = HashSet::from([item(1)]);
+        assert!(alone.due(&one, [], start, DELAY).is_empty());
+        assert_eq!(alone.next_due(DELAY), Some(start + DELAY / 2));
+        assert_eq!(alone.due(&one, [], start + DELAY / 2, DELAY), [item(1)]);
+    }
+
+    /// An item alone since before an `Instant` can go back to is due at once.
+    #[test]
+    fn an_item_alone_since_before_an_instant_reaches_is_due_at_once() {
+        let now = Instant::now();
+        assert_eq!(instant_before(now, DELAY / 2, DELAY), now - DELAY / 2);
+        assert_eq!(instant_before(now, Duration::MAX, DELAY), now - DELAY);
     }
 
     #[test]
