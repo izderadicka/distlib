@@ -57,7 +57,7 @@ use tracing::Instrument as _;
 
 use crate::{
     availability::Holdings,
-    changes::{self, Changes, Feed, News, Pump, SyncState},
+    changes::{self, Asks, Changes, Feed, News, Pump, SyncState},
     error::{Result, SyncError},
     protection::{CatalogueProtection, WritesSinceTheLastPass},
 };
@@ -1201,6 +1201,15 @@ struct Fetching {
     news: News,
 }
 
+/// What the content sweep looks for content with: who may serve it, and
+/// what the pump says arrived without it.
+struct Repairing {
+    membership: watch::Receiver<MembershipState>,
+    me: MemberId,
+    directory: Directory,
+    missed: mpsc::Receiver<Hash>,
+}
+
 /// Opens the catalogue once the log says which group this node is in, and
 /// starts syncing it with the core group.
 ///
@@ -1281,11 +1290,16 @@ async fn open_when_founded(opening: Opening) {
     // see: it holds `opened`, so when its receivers go it returns and the
     // others are dropped with it.
     let (sync_again, asked) = mpsc::unbounded_channel();
+    let (missing, missed) = mpsc::channel(MISSING_QUEUED);
+    let asks = Asks {
+        sync_again,
+        missing,
+    };
     let news = pump.news();
     tokio::select! {
         () = async move {
             match events {
-                Some(events) => pump.run(events, &sync_again).await,
+                Some(events) => pump.run(events, &asks).await,
                 // Nothing to read. The reader still hears from the content
                 // sweep, which holds its own handle on the same news.
                 None => drop(pump),
@@ -1305,9 +1319,7 @@ async fn open_when_founded(opening: Opening) {
         () = fetch_content_nobody_offered(
             doc,
             Fetching { blobs, downloader, news },
-            membership,
-            me,
-            directory,
+            Repairing { membership, me, directory, missed },
         ) => {}
     }
 }
@@ -1508,12 +1520,8 @@ async fn offer_peers_as_they_are_learned(
     }
 }
 
-/// How long between one sweep of the document and the next.
-///
-/// A repair path rather than the way content normally arrives, so it is paced
-/// against the cost of being wrong. On a node that has everything a round is a
-/// document scan and nothing on the wire: a hash whose bytes are here is never
-/// asked for.
+/// How long between one round of the content sweep and the next: the hashes
+/// the pump queued and those waiting to be asked again are looked at.
 ///
 /// **This used to be the only thing pacing the opposite case**, and the comment
 /// here claimed that case cost one round of dials every five seconds. Measured,
@@ -1526,9 +1534,24 @@ async fn offer_peers_as_they_are_learned(
 /// *newly* stranded entry waits behind it to be asked even once.
 ///
 /// So the pacing is no longer here. It is each hash's own wait, [`Unanswered`],
-/// and this is once again what it says it is: how often the document is looked
-/// at.
+/// and this is once again what it says it is: how often the round runs.
 const FETCH_AGAIN: Duration = Duration::from_secs(5);
+
+/// How long between two reads of the whole document for content not here
+/// (6f-3, C3).
+///
+/// It was every round, and at 2,000 books that was nine tenths of an idle
+/// group's CPU: every entry read and every hash asked of the store every five
+/// seconds. An entry that arrives without its content is queued by the pump
+/// instead, so this is the backstop for what the queue did not hold — a full
+/// queue, or content lost after it arrived — and runs at once when the
+/// membership changes.
+const SWEEP_EVERY: Duration = Duration::from_secs(300);
+
+/// How many hashes the pump may queue for the sweep before it drops one,
+/// which then waits for the next full read (Ivan: a hard cap rather than a
+/// set). Half a megabyte at most.
+const MISSING_QUEUED: usize = 10_000;
 
 /// The longest a hash nobody could serve waits before it is asked about again.
 ///
@@ -1562,26 +1585,28 @@ const FETCH_DEADLINE: Duration = Duration::from_secs(20);
 /// this, such content never arrives. It works only because members announce
 /// where they are (P2-15): the downloader is given bare ids.
 ///
-/// A hash that did not arrive waits longer at each failure, up to
-/// [`ASK_AGAIN`], and every hash is asked about again when the membership
-/// changes, the likeliest moment for somebody to have the bytes. What it
-/// fetches it tells the read model about, since no `ContentReady` follows
-/// (ground truth 12).
-async fn fetch_content_nobody_offered(
-    doc: Doc,
-    fetching: Fetching,
-    mut membership: watch::Receiver<MembershipState>,
-    me: MemberId,
-    directory: Directory,
-) {
+/// Each round looks at what the pump queued and at what is waiting to be asked
+/// again; the whole document is read every [`SWEEP_EVERY`] and when the
+/// membership changes, the likeliest moment for somebody to have the bytes. A
+/// hash that did not arrive waits longer at each failure, up to [`ASK_AGAIN`].
+/// What it fetches it tells the read model about, since no `ContentReady`
+/// follows (ground truth 12).
+async fn fetch_content_nobody_offered(doc: Doc, fetching: Fetching, repairing: Repairing) {
     let Fetching {
         blobs,
         downloader,
         news,
     } = fetching;
+    let Repairing {
+        mut membership,
+        me,
+        directory,
+        mut missed,
+    } = repairing;
     let mut unanswered = Unanswered::default();
+    let mut next_sweep = Instant::now();
     loop {
-        if !wait_for_the_next_round(&mut membership, &mut unanswered).await {
+        if !wait_for_the_next_round(&mut membership, &mut unanswered, &mut next_sweep).await {
             tracing::error!("the membership log is gone; stopping the catalogue's repair task");
             return;
         }
@@ -1595,24 +1620,46 @@ async fn fetch_content_nobody_offered(
         if providers.is_empty() {
             continue;
         }
-        let wanted = match content_not_here(&doc, &blobs).await {
-            Ok(wanted) => wanted,
-            Err(error) => {
-                tracing::debug!(%error, "could not look for content that has not arrived");
+        let mut looked_for: HashSet<Hash> = unanswered.hashes.keys().copied().collect();
+        while let Ok(hash) = missed.try_recv() {
+            looked_for.insert(hash);
+        }
+        if next_sweep <= Instant::now() {
+            match content_not_here(&doc, &blobs).await {
+                Ok(wanted) => {
+                    // Pruned to what is still wanted, so it cannot outlive
+                    // what it is about.
+                    unanswered.hashes.retain(|hash, _| wanted.contains(hash));
+                    looked_for.extend(wanted);
+                    next_sweep = Instant::now() + SWEEP_EVERY;
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "could not look for content that has not arrived");
+                }
+            }
+        }
+        let round = Instant::now();
+        for hash in looked_for {
+            if !unanswered.due(&hash, round) {
                 continue;
             }
-        };
-        // Pruned to what is still wanted, so it cannot outlive what it is about.
-        unanswered.hashes.retain(|hash, _| wanted.contains(hash));
-        let round = Instant::now();
-        for hash in wanted {
-            if unanswered.due(&hash, round)
-                && !fetch_one(&downloader, hash, &providers, &news).await
+            if is_here(&blobs, hash).await || fetch_one(&downloader, hash, &providers, &news).await
             {
+                unanswered.hashes.remove(&hash);
+            } else {
                 unanswered.failed(hash, Instant::now());
             }
         }
     }
+}
+
+/// Whether all of `hash` is in the store; a store that cannot say is taken to
+/// lack it, so it is asked for.
+async fn is_here(blobs: &BlobStore, hash: Hash) -> bool {
+    matches!(
+        blobs.blobs().status(hash).await,
+        Ok(BlobStatus::Complete { .. })
+    )
 }
 
 /// The hashes asked about that did not arrive, and when each may be asked
@@ -1658,13 +1705,15 @@ impl Unanswered {
     }
 }
 
-/// Waits [`FETCH_AGAIN`], forgetting every hash's wait whenever the
-/// membership changes meanwhile; `false` once the membership log is gone. A
-/// deadline rather than a fresh sleep, so a group whose membership keeps
-/// changing cannot hold the round off for ever.
+/// Waits [`FETCH_AGAIN`]; whenever the membership changes meanwhile, every
+/// hash's wait is forgotten and the next round reads the whole document.
+/// `false` once the membership log is gone. A deadline rather than a fresh
+/// sleep, so a group whose membership keeps changing cannot hold the round
+/// off for ever.
 async fn wait_for_the_next_round(
     membership: &mut watch::Receiver<MembershipState>,
     unanswered: &mut Unanswered,
+    next_sweep: &mut Instant,
 ) -> bool {
     let next_round = Instant::now() + FETCH_AGAIN;
     loop {
@@ -1676,6 +1725,7 @@ async fn wait_for_the_next_round(
                 }
                 tracing::debug!("the group changed; asking again for content that is missing");
                 unanswered.forget_all();
+                *next_sweep = Instant::now();
             }
         }
     }

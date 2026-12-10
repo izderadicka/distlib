@@ -34,7 +34,11 @@ use std::{
 use distlib_core::{CommunityKey, ItemId, Key, MemberId, WishId};
 use futures_lite::stream::{Stream, StreamExt as _};
 use iroh::EndpointId;
-use iroh_docs::engine::{LiveEvent, SyncEvent};
+use iroh_blobs::Hash;
+use iroh_docs::{
+    ContentStatus,
+    engine::{LiveEvent, SyncEvent},
+};
 use tokio::sync::{mpsc, watch};
 
 /// Everything that has changed since the reader last looked.
@@ -247,6 +251,17 @@ impl News {
     }
 }
 
+/// What the pump asks of the catalogue's other tasks.
+#[derive(Debug)]
+pub(crate) struct Asks {
+    /// A neighbour to sync with once more (C31).
+    pub(crate) sync_again: mpsc::UnboundedSender<EndpointId>,
+    /// Content of an entry that arrived without it, for the repair task to
+    /// look for (6f-3). Bounded: a hash that does not fit is dropped, and the
+    /// repair task's full scan finds it.
+    pub(crate) missing: mpsc::Sender<Hash>,
+}
+
 /// The writing end, run by the catalogue's task once the document is open.
 #[derive(Debug)]
 pub(crate) struct Pump {
@@ -273,12 +288,10 @@ impl Pump {
     /// arm is a lock or a `watch` update, and nothing awaits but the stream.
     ///
     /// A neighbour whose sync round may have missed something is sent on
-    /// `sync_again`, for the catalogue to sync with it once more.
-    pub(crate) async fn run<S>(
-        mut self,
-        mut events: S,
-        sync_again: &mpsc::UnboundedSender<EndpointId>,
-    ) where
+    /// `asks.sync_again`, for the catalogue to sync with it once more, and
+    /// content an entry arrived without on `asks.missing`.
+    pub(crate) async fn run<S>(mut self, mut events: S, asks: &Asks)
+    where
         S: Stream<Item = anyhow::Result<LiveEvent>> + Unpin,
     {
         while let Some(event) = events.next().await {
@@ -291,16 +304,24 @@ impl Pump {
                     continue;
                 }
             };
-            if self.note(event, sync_again) {
+            if self.note(event, asks) {
                 self.news.wake();
             }
         }
     }
 
     /// Records one event, answering whether the read model has news.
-    fn note(&mut self, event: LiveEvent, sync_again: &mpsc::UnboundedSender<EndpointId>) -> bool {
-        if matches!(event, LiveEvent::InsertLocal { .. }) {
-            self.last_local_write = Some(SystemTime::now());
+    fn note(&mut self, event: LiveEvent, asks: &Asks) -> bool {
+        match &event {
+            LiveEvent::InsertLocal { .. } => self.last_local_write = Some(SystemTime::now()),
+            LiveEvent::InsertRemote {
+                entry,
+                content_status,
+                ..
+            } if *content_status != ContentStatus::Complete && entry.content_len() > 0 => {
+                let _ = asks.missing.try_send(entry.content_hash());
+            }
+            _ => {}
         }
         match event {
             LiveEvent::InsertLocal { entry } | LiveEvent::InsertRemote { entry, .. } => note(
@@ -337,7 +358,7 @@ impl Pump {
                 );
                 if self.may_have_missed_a_write(&sync) {
                     // Unbounded so the pump never waits; at most one per round.
-                    let _ = sync_again.send(sync.peer);
+                    let _ = asks.sync_again.send(sync.peer);
                 }
                 self.sync.send_modify(|state| {
                     state.last_sync.insert(
@@ -441,7 +462,7 @@ mod tests {
     use distlib_core::BookmarkId;
     use iroh::SecretKey;
     use iroh_docs::{
-        AuthorId, Entry, NamespaceId, RecordIdentifier,
+        AuthorId, Entry, NamespaceId, Record, RecordIdentifier,
         engine::{Origin, SyncReason},
     };
 
@@ -469,13 +490,30 @@ mod tests {
         })
     }
 
+    /// What the pump asks of the catalogue, and the two ends asked on.
+    fn asks() -> (
+        Asks,
+        mpsc::UnboundedReceiver<EndpointId>,
+        mpsc::Receiver<Hash>,
+    ) {
+        let (sync_again, asked) = mpsc::unbounded_channel();
+        let (missing, missed) = mpsc::channel(2);
+        (
+            Asks {
+                sync_again,
+                missing,
+            },
+            asked,
+            missed,
+        )
+    }
+
     /// Who the pump asks to sync with again, after it has read `events`.
     async fn asked_after(events: Vec<anyhow::Result<LiveEvent>>) -> Vec<EndpointId> {
         let (pump, _feed) = feed();
-        let (sync_again, mut asked) = mpsc::unbounded_channel();
-        pump.run(futures_lite::stream::iter(events), &sync_again)
-            .await;
-        drop(sync_again);
+        let (asks, mut asked, _missed) = asks();
+        pump.run(futures_lite::stream::iter(events), &asks).await;
+        drop(asks);
         let mut peers = Vec::new();
         while let Some(peer) = asked.recv().await {
             peers.push(peer);
@@ -562,11 +600,73 @@ mod tests {
         let (pump, feed) = feed();
         let _kept_open = pump.news();
         let probe_failures = feed.probe_failures_changed();
-        let (sync_again, _asked) = mpsc::unbounded_channel();
+        let (asks, _asked, _missed) = asks();
         let events = vec![Ok(LiveEvent::PendingContentReady)];
-        pump.run(futures_lite::stream::iter(events), &sync_again)
-            .await;
+        pump.run(futures_lite::stream::iter(events), &asks).await;
         assert!(probe_failures.has_changed().unwrap());
+    }
+
+    /// An entry from a peer, of `len` bytes, its content `status` here.
+    fn remote_insert(content: u8, len: u64, status: ContentStatus) -> anyhow::Result<LiveEvent> {
+        let id = RecordIdentifier::new(
+            NamespaceId::from(&[1; 32]),
+            AuthorId::from(&[2; 32]),
+            [b'k', content],
+        );
+        Ok(LiveEvent::InsertRemote {
+            from: SecretKey::generate().public(),
+            entry: Entry::new(id, Record::new(content_hash(content, len), len, 1)),
+            content_status: status,
+        })
+    }
+
+    /// The hash of `content`, or of nothing for an entry of no length.
+    fn content_hash(content: u8, len: u64) -> Hash {
+        if len == 0 {
+            Hash::EMPTY
+        } else {
+            Hash::new([content])
+        }
+    }
+
+    /// What the pump queued for the content sweep after reading `events`.
+    async fn missing_after(events: Vec<anyhow::Result<LiveEvent>>) -> Vec<Hash> {
+        let (pump, _feed) = feed();
+        let (asks, _asked, mut missed) = asks();
+        pump.run(futures_lite::stream::iter(events), &asks).await;
+        drop(asks);
+        let mut hashes = Vec::new();
+        while let Some(hash) = missed.recv().await {
+            hashes.push(hash);
+        }
+        hashes
+    }
+
+    /// An entry that arrived without all of its content is queued for the
+    /// sweep; one whose content is here, or that has none, is not.
+    #[tokio::test]
+    async fn an_entry_that_arrived_without_its_content_is_queued() {
+        let queued = missing_after(vec![
+            remote_insert(1, 10, ContentStatus::Missing),
+            remote_insert(2, 10, ContentStatus::Incomplete),
+            remote_insert(3, 10, ContentStatus::Complete),
+            remote_insert(4, 0, ContentStatus::Missing),
+        ])
+        .await;
+        assert_eq!(queued, [Hash::new([1]), Hash::new([2])]);
+    }
+
+    /// A full queue drops what does not fit rather than holding the pump,
+    /// which would stall iroh-docs' live actor.
+    #[tokio::test]
+    async fn a_full_queue_drops_rather_than_waits() {
+        let events = (1..=3)
+            .map(|content| remote_insert(content, 10, ContentStatus::Missing))
+            .collect();
+        let queued = tokio::time::timeout(Duration::from_secs(5), missing_after(events))
+            .await
+            .expect("the pump does not wait for room");
+        assert_eq!(queued, [Hash::new([1]), Hash::new([2])]);
     }
 
     /// The content sweep's nudge: one wake however often it is told, until
@@ -642,11 +742,11 @@ mod tests {
     fn a_write_before_the_round_began_is_not_asked_about() {
         let peer = SecretKey::generate().public();
         let (mut pump, _feed) = feed();
-        let (sync_again, mut asked) = mpsc::unbounded_channel();
-        pump.note(local_write().unwrap(), &sync_again);
+        let (asks, mut asked, _missed) = asks();
+        pump.note(local_write().unwrap(), &asks);
         let started = SystemTime::now() + Duration::from_secs(1);
         pump.up_since.insert(peer, started + Duration::from_secs(1));
-        pump.note(round(peer, started).unwrap(), &sync_again);
+        pump.note(round(peer, started).unwrap(), &asks);
         assert!(asked.try_recv().is_err());
     }
 }

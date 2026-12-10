@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed (#263), 6f-1b (#264), 6f-2.** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed (#263), 6f-1b (#264), 6f-2 (#265), 6f-3.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -426,6 +426,34 @@ The PR counts are estimates.
   the peer offers (C1) measured; changed only where 6f-1's numbers say. The supported size is
   written into the README and the founding guide.
 
+  *Done (2026-12-10):* the content sweep read the whole document every five seconds, and at
+  2,000 books on 5 members that was nine tenths of the idle CPU: 52% of a core for the group,
+  4% with the read every 300 s. The read is every 300 s now, and at once when the membership
+  changes; between reads the pump queues each entry that arrives without its content, and the
+  round every five seconds looks at the queue and the hashes waiting to be asked again (P6-16).
+  The queue holds 10,000 hashes and drops what does not fit, which the next read finds (Ivan).
+  It is not idle polish: past gossip's five neighbours an entry arrives relayed, without a
+  provider, and only the sweep fetches its content. 24 members, harness defaults:
+
+  | 24 members | 5-second read (6f-1b) | 300 s, no queue | 300 s and the queue |
+  |---|---|---|---|
+  | idle CPU % all | 60 | 10 | 12 |
+  | idle network kB/s all | 305 | 336 | 335 |
+  | bulk 200 on every node, s | 11.5 | 574 | 15.1, 13.4 |
+  | 20 books from each of five members, s | – | – | 2–6 |
+
+  Every node's log shows the queue at work: 56 to 108 contents fetched by the round.
+
+  *The peer offers (C1), measured:* the same group idle for 662 s, past one ten-minute full
+  offer, averaged 509 kB/s against 335 over a minute: one full offer moves about 115 MB across
+  24 members, some 200 kB a round, and 14% CPU against 12. Left as it is.
+
+  *Not explained (C69):* two runs of four on the 300 s build, one with the queue, took 574 s
+  for the bulk import to reach every node, and the heal after it 504 s; the other two took
+  15 s and 13 s. Both slow numbers match the ten-minute backstop, as in C68, which points at
+  entries not reaching some node rather than content; not yet confirmed. Twenty-book imports from five members on a kept group
+  never reproduced it.
+
 ### 6g — gate 6: recovery, upgrades and release controls (6 PRs)
 
 - **6g-1 — the alone time survives a restart (C60).** Stored locally and read back at start.
@@ -464,6 +492,7 @@ The PR counts are estimates.
 | **C66** | **Near the floor, admitted downloads can all fail at export.** A download reserves its fetch's bytes, while its export on the same volume is only checked; fetches admitted together fill what is left above `min_free_percent`, and then every export is refused (6e-4). The floor holds | **A later version** (Ivan). A download whose destination is on the blob store's volume reserves its export bytes at admission too. |
 | **C67** | **Idle catalogue sync loops once a group outgrows a gossip active view.** C31's sync again asks iroh-docs for a round with `start_sync`, which also joins gossip with the peer and up to five remembered ones; past five neighbours HyParView evicts one to take another, the new neighbour comes up while a round with it runs, and that asks for another sync again. At 9 members a node sees about one such request a second and ten rounds, and its memory grows (6f-1a). | **Fixed** (P6-12): asked for only after a write of this node's; idle network at 9 members fell from 4.4 MB/s to 152 kB/s. |
 | **C68** | **A healed partition can wait for the ten-minute backstop.** Each side's gossip neighbours are its own members, so nothing starts a round across the cut until the catalogue offers every peer again; 490 s at 9 members, 43 s at 24 (6f-1b). | **A later version** (Ivan): ten minutes stands for v1, a sync started when a member comes back online is the candidate. |
+| **C69** | **A write sometimes reaches the whole group only at the ten-minute backstop.** At 24 members, two harness runs of four took 574 s for a 200-book import on one member to reach every node, where the others took 13–15 s; the heal after it took 504 s. Both match the backstop, which points at entries rather than content; it did not reproduce in repeated smaller imports (6f-3). | **Open** — needs a run that catches it with debug logs, before 6h's soak. |
 
 ## Verification
 
