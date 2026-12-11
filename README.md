@@ -369,7 +369,7 @@ them hold for every protocol added later.
 | `distlib wish comment <wish_id> <text>` / `wish comment <wish_id> --clear` | Comment on a wish (one comment per member), or clear yours. |
 | `distlib wish fulfill <wish_id> <item_id>` | Say that an item in the catalogue answers a wish. |
 | `distlib download <item_id> [--dest] [--file]` | Fetch an item's files from the group and write them out. |
-| `distlib admin reindex` | Rebuild the read model and search index from the catalogue. |
+| `distlib admin reindex` | Rebuild the read model and search index from the catalogue; names, and fails on, items that did not project. |
 | `distlib members` | List the group. Asks the running node, or reads its log if it is stopped. A running node adds each member's coverage, "coverage 3 of 4", once there is something to cover. |
 | `distlib status [--online]` | Identity, paths, relay mode, group and role — plus Raft role and leader while the node runs. `--online` also binds and prints the dialable address. |
 | `distlib ping <member> [--addr] [--relay]` | Send a ping and wait for the echo. |
@@ -410,7 +410,7 @@ curl -s http://127.0.0.1:11280/rpc \
 | `community.wish_create` / `community.wish_list` | `{title, kind?, authors?, description?}` / `{status?}` — wish for something; list every wish, newest first, with its `creator`, `status`, `fulfilled_by` (each member's `item_id`, and its `title` once this node has the item) and `comments`. |
 | `community.wish_comment` / `community.wish_fulfill` | `{wish_id, comment}` / `{wish_id, item_id}` — comment on a wish (`null` clears yours); say an item answers it. |
 | `community.bookmarks` | `{q?, member?, item_id?}` — every member's bookmarks, newest first, with the item's `title` and the `member_name`; `q` searches the note, the title and the name. |
-| `admin.reindex` | Rebuild the read model. |
+| `admin.reindex` | Rebuild the read model; answers with the items that did not project. |
 
 Beside `/rpc`, `GET /events` streams what changes (membership, catalogue items, an item's
 bookmarks, wishes, a member's availability, download progress) as server-sent events, and `POST /upload?filename=…` takes one

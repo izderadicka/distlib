@@ -466,6 +466,58 @@ async fn reindex_repairs_a_search_index_that_has_drifted_from_the_document() {
     runtime.shutdown().await;
 }
 
+/// **A reindex answers with what did not project, and status counts it**
+/// (6g-3). An item whose file declares more bytes than SQLite can hold —
+/// any member's word, since `library.add` is not the only writer — is
+/// refused by the read model: status counts it and a reindex names it, while
+/// the item written after it projects all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reindex_names_an_item_that_did_not_project_and_status_counts_it() {
+    init_logging();
+    let dir = TempDir::new().unwrap();
+    let key = SecretKey::generate();
+    let id = MemberId::from(key.public());
+    let runtime = Runtime::start(&key, &config(&[id]), &DataDir::new(dir.path().join("solo")))
+        .await
+        .unwrap();
+    runtime
+        .node()
+        .init_group(
+            vec![(profile(id, "solo"), bound(&runtime))],
+            group_settings(),
+            &key,
+        )
+        .await
+        .unwrap();
+    runtime.catalogue().ready().await;
+    let mut events = runtime.events().subscribe();
+
+    let mut absurd = listed_item(1);
+    for file in absurd.files.values_mut() {
+        file.size = u64::MAX;
+    }
+    runtime.catalogue().write(&absurd).await.unwrap();
+    let after = listed_item(2).id;
+    runtime.catalogue().write(&listed_item(2)).await.unwrap();
+    until_heard(
+        "the item written after it is projected",
+        &mut events,
+        |event| *event == (Event::ItemAdded { item_id: after }),
+    )
+    .await;
+
+    let api = api(&runtime, &key);
+    let status = api.call("node.status", None).await.unwrap();
+    assert_eq!(
+        status["read_model"],
+        json!({ "stopped": false, "items_not_projected": 1 })
+    );
+    let reindexed = api.call("admin.reindex", None).await.unwrap();
+    assert_eq!(reindexed, json!({ "not_projected": [absurd.id] }));
+
+    runtime.shutdown().await;
+}
+
 /// The regression this is named for: `run` awaits `catalogue.ready()` before
 /// its main loop even starts, and a node that has been started but has not
 /// yet founded or joined a group sits there forever. `admin.reindex` must not

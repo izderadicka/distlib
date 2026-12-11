@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed (#263), 6f-1b (#264), 6f-2 (#265), 6f-3 (#267), 6g-1 (#268), 6g-2.** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed (#263), 6f-1b (#264), 6f-2 (#265), 6f-3 (#267), 6g-1 (#268), 6g-2 (#269), 6g-3.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -471,6 +471,11 @@ The PR counts are estimates.
   `two_tracks_with_the_same_bytes_download_as_two_files`.
 - **6g-3 — reindex reports what failed.** `admin.reindex` answers with the items that did not
   project; status shows a stale projection.
+  *Done (P6-19):* the projection keeps the items whose read, index, write or index commit failed;
+  a replay replaces them with its own and answers `admin.reindex` with them. `node.status` has
+  `read_model: {stopped, items_not_projected}`, and `distlib status` warns on either;
+  `distlib admin reindex` names the items and exits non-zero.
+  `a_reindex_names_an_item_that_did_not_project_and_status_counts_it`.
 - **6g-4 — a promotion cancelled before Raft adds the node (C46).** The reproducing test first, then
   the fix if small (see [Decided](#decided-in-discussion)).
 - **6g-5 — release controls.** The tag workflow publishes only for a SHA with green full CI and an

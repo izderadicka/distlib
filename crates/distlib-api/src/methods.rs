@@ -29,7 +29,8 @@ use distlib_custody::{
 };
 use distlib_net::{Blobs, NetError, blobs::Probed};
 use distlib_store::{
-    BookmarkFilter, ReindexHandle, SearchIndex, Store, StoreError, StoredBookmark, StoredItem,
+    BookmarkFilter, ProjectionHandle, ReadModelStatus, SearchIndex, Store, StoreError,
+    StoredBookmark, StoredItem,
 };
 use distlib_sync::{Availability, Catalogue, ImportedFile, SyncError, SyncState};
 use iroh::SecretKey;
@@ -67,9 +68,10 @@ pub struct Api {
     /// Needed for `group.ticket`: a joiner has to reach the group the way this
     /// node does, so the directions have to carry it.
     pub net: NetConfig,
-    /// `admin.reindex`'s way of asking the projection task to run, without
-    /// this struct owning the task itself.
-    pub reindex_handle: ReindexHandle,
+    /// `admin.reindex`'s way of asking the projection task to run, and
+    /// status's of seeing whether the read model is behind, without this
+    /// struct owning the task itself.
+    pub projection: ProjectionHandle,
     /// What `library.add` writes into. Every other `library.*` method reads
     /// `store`/`search` instead — the read model a projection keeps in step —
     /// because a write has to reach the document itself, and a read model is
@@ -237,6 +239,7 @@ impl Api {
             "storage": storage,
             "sync": sync_block(&self.catalogue.sync_status().borrow()),
             "beats_dropped": self.availability.beats_dropped(),
+            "read_model": read_model_block(self.projection.status()),
         }))
     }
 
@@ -671,13 +674,15 @@ impl Api {
     /// `admin.reindex` — rebuilds the read model from the document, the same
     /// replay a cold start runs (§5.4, P2-19). Blocks until it has finished,
     /// which for a settled catalogue is the point: a caller asking to reindex
-    /// wants to know it is done, not that it was queued.
+    /// wants to know it is done, not that it was queued, and which items did
+    /// not project (6g-3).
     async fn reindex(&self) -> Result<Value, Error> {
-        self.reindex_handle
-            .request()
+        let not_projected = self
+            .projection
+            .reindex()
             .await
             .map_err(|error| Error::failed(error.to_string()))?;
-        Ok(json!({}))
+        Ok(json!({ "not_projected": not_projected }))
     }
 
     /// `library.search` — ranks items in the search index for `query`, then
@@ -1961,6 +1966,15 @@ fn files_or_uploads<'a>(
             "library.add takes files or uploads, not both",
         )),
     }
+}
+
+/// Status's `read_model`: whether its projection stopped, and how many
+/// items did not project (6g-3).
+fn read_model_block(status: ReadModelStatus) -> Value {
+    json!({
+        "stopped": status.stopped,
+        "items_not_projected": status.items_not_projected,
+    })
 }
 
 /// The files of `item_id` a download asks for, by name: the one `file`

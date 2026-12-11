@@ -193,7 +193,7 @@ async fn start_local_api(
         node: Arc::clone(runtime.node()),
         secret: secret.clone(),
         net: config.net.clone(),
-        reindex_handle: runtime.projection().reindex_handle(),
+        projection: runtime.projection().handle(),
         catalogue: runtime.catalogue().clone(),
         blobs: runtime.blobs().clone(),
         store: runtime.store().clone(),
@@ -704,11 +704,24 @@ fn under_pledged_warning(under_pledged: &Value) -> Option<String> {
     ))
 }
 
-/// `distlib admin reindex`
+/// `distlib admin reindex`: fails, after naming them, when any item did not
+/// project (6g-3).
 pub async fn reindex(paths: &Paths) -> Result<()> {
-    ask(paths, "admin.reindex", Value::Null).await?;
-    println!("reindexed   the read model and search index match the document");
-    Ok(())
+    let answer = ask(paths, "admin.reindex", Value::Null).await?;
+    let not_projected = answer["not_projected"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    if not_projected.is_empty() {
+        println!("reindexed   the read model and search index match the document");
+        return Ok(());
+    }
+    for item in not_projected {
+        println!("not projected  {}", item.as_str().unwrap_or("?"));
+    }
+    bail!(
+        "{} item(s) did not project into the read model; the node's log says why",
+        not_projected.len()
+    )
 }
 
 /// `distlib search`
@@ -1489,6 +1502,9 @@ fn print_live_status(live: &Value) {
         println!("{line}");
     }
     print_storage(&live["storage"]);
+    if let Some(line) = read_model_line(&live["read_model"]) {
+        println!("{line}");
+    }
     println!("node        running");
 }
 
@@ -2107,6 +2123,24 @@ fn repairs_lines(repairs: &Value) -> Option<String> {
     })
 }
 
+/// A warning when the read model is behind the catalogue: its projection
+/// stopped, or items did not project (6g-3). None while it is in step.
+fn read_model_line(read_model: &Value) -> Option<String> {
+    if read_model["stopped"].as_bool().unwrap_or(false) {
+        return Some(
+            "WARNING     the read model stopped following the catalogue; restart the node"
+                .to_owned(),
+        );
+    }
+    match read_model["items_not_projected"].as_u64().unwrap_or(0) {
+        0 => None,
+        items => Some(format!(
+            "WARNING     {items} item(s) did not project into the read model; the node's log \
+             says why, and `distlib admin reindex` tries them again"
+        )),
+    }
+}
+
 /// How long ago the last whole pass of the checks of kept copies ended, and
 /// the one under way began. None before the first began.
 fn checks_line(checks: &Value, now: SystemTime) -> Option<String> {
@@ -2343,6 +2377,24 @@ mod tests {
         assert!(
             waiting.starts_with("repairs     1 damaged, 0 repaired\nWARNING     1 damaged"),
             "{waiting}"
+        );
+    }
+
+    #[test]
+    fn a_read_model_behind_the_catalogue_is_a_warning() {
+        let line = |stopped, items| {
+            read_model_line(&json!({ "stopped": stopped, "items_not_projected": items }))
+        };
+        assert_eq!(line(false, 0), None);
+        assert!(
+            line(false, 2)
+                .expect("two items warn")
+                .starts_with("WARNING     2 item(s) did not project")
+        );
+        assert!(
+            line(true, 0)
+                .expect("a stopped projection warns")
+                .contains("stopped following")
         );
     }
 
