@@ -61,6 +61,10 @@
 //! one operation this task already has for "make every row true again". A
 //! membership change that leaves the set alone (a pledge, a proposal, an
 //! approval) replays nothing.
+//!
+//! **It says what it could not project** (6g-3): the items whose last read,
+//! index or write failed are kept, a replay answers `admin.reindex` with its
+//! own, and status reads how many there are and whether this task stopped.
 
 use std::collections::BTreeSet;
 
@@ -85,39 +89,72 @@ use crate::{
 /// since it will re-read whatever a queued request would have asked for too.
 const REINDEX_QUEUE: usize = 1;
 
-/// A cheap-to-clone way to ask the projection task to reindex, without
-/// holding the task itself.
+/// What a reindex answers: the items that did not project.
+pub type Reindexed = Result<BTreeSet<ItemId>>;
+
+/// How a reindex is asked for: answered once the replay has finished.
+pub type ReindexRequest = oneshot::Sender<Reindexed>;
+
+/// A cheap-to-clone way to ask the projection task to reindex, and to see
+/// how far behind the document it is, without holding the task itself.
 ///
 /// Split out from [`Projection`] because [`Projection`] aborts its task when
 /// dropped — the local API server needs to *ask* for a reindex, not to own
 /// the projection's lifetime, and those cannot be the same handle.
 #[derive(Debug, Clone)]
-pub struct ReindexHandle(mpsc::Sender<oneshot::Sender<()>>);
+pub struct ProjectionHandle {
+    reindex: mpsc::Sender<ReindexRequest>,
+    not_projected: watch::Receiver<BTreeSet<ItemId>>,
+}
 
-impl ReindexHandle {
-    /// Wraps a raw channel as a handle.
+/// How far the read model is behind the document, for status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadModelStatus {
+    /// The projection task has stopped: nothing new reaches the read model.
+    pub stopped: bool,
+    /// Items whose last projection failed.
+    pub items_not_projected: usize,
+}
+
+impl ProjectionHandle {
+    /// Wraps raw channels as a handle.
     ///
     /// [`Projection::start`] is how production gets one; this is for a test
     /// double that wants to answer `admin.reindex` without a real catalogue
     /// and store behind it.
-    pub fn new(sender: mpsc::Sender<oneshot::Sender<()>>) -> Self {
-        Self(sender)
+    pub fn new(
+        reindex: mpsc::Sender<ReindexRequest>,
+        not_projected: watch::Receiver<BTreeSet<ItemId>>,
+    ) -> Self {
+        Self {
+            reindex,
+            not_projected,
+        }
     }
 
     /// `admin.reindex`: re-reads the whole document into the read model, the
-    /// same operation a cold start runs. Returns once it has finished.
+    /// same operation a cold start runs. Returns once it has finished, with
+    /// the items that did not project.
     ///
     /// Per P2-19, a start and a reindex are one operation — this asks the
-    /// running task to run [`replay`] again rather than rebuilding anything
-    /// itself, so there is exactly one implementation of "rebuild" to keep
-    /// true.
-    pub async fn request(&self) -> Result<()> {
+    /// running task to run [`ReadModelWriter::replay`] again rather than
+    /// rebuilding anything itself, so there is exactly one implementation of
+    /// "rebuild" to keep true.
+    pub async fn reindex(&self) -> Reindexed {
         let (done_tx, done_rx) = oneshot::channel();
-        self.0
+        self.reindex
             .send(done_tx)
             .await
             .map_err(|_| StoreError::ProjectionGone)?;
-        done_rx.await.map_err(|_| StoreError::ProjectionGone)
+        done_rx.await.map_err(|_| StoreError::ProjectionGone)?
+    }
+
+    /// Whether the task stopped, and how many items did not project.
+    pub fn status(&self) -> ReadModelStatus {
+        ReadModelStatus {
+            stopped: self.not_projected.has_changed().is_err(),
+            items_not_projected: self.not_projected.borrow().len(),
+        }
     }
 }
 
@@ -125,7 +162,7 @@ impl ReindexHandle {
 #[derive(Debug)]
 pub struct Projection {
     task: JoinHandle<()>,
-    reindex: ReindexHandle,
+    handle: ProjectionHandle,
     replays: watch::Receiver<()>,
 }
 
@@ -151,19 +188,29 @@ impl Projection {
     ) -> Self {
         let (reindex_tx, reindex_rx) = mpsc::channel(REINDEX_QUEUE);
         let (replays_tx, replays) = watch::channel(());
+        let (not_projected_tx, not_projected) = watch::channel(BTreeSet::new());
         // Names the node on every line the projection logs, as the catalogue's
         // span does: a test runs several nodes in one process.
         let span =
             tracing::debug_span!(parent: None, "projection", me = %catalogue.me().fmt_short());
         let task = tokio::spawn(
             run(
-                catalogue, store, index, membership, events, reindex_rx, replays_tx,
+                Sources {
+                    catalogue,
+                    store,
+                    index,
+                    membership,
+                    events,
+                },
+                reindex_rx,
+                replays_tx,
+                not_projected_tx,
             )
             .instrument(span),
         );
         Self {
             task,
-            reindex: ReindexHandle(reindex_tx),
+            handle: ProjectionHandle::new(reindex_tx, not_projected),
             replays,
         }
     }
@@ -189,26 +236,38 @@ impl Projection {
         self.task.abort();
     }
 
-    /// See [`ReindexHandle::request`].
-    pub async fn reindex(&self) -> Result<()> {
-        self.reindex.request().await
+    /// See [`ProjectionHandle::reindex`].
+    pub async fn reindex(&self) -> Reindexed {
+        self.handle.reindex().await
     }
 
-    /// A handle the local API can hold to ask for a reindex, independent of
-    /// this task's own lifetime.
-    pub fn reindex_handle(&self) -> ReindexHandle {
-        self.reindex.clone()
+    /// A handle the local API can hold to ask for a reindex and read the
+    /// task's status, independent of this task's own lifetime.
+    pub fn handle(&self) -> ProjectionHandle {
+        self.handle.clone()
     }
 }
 
-async fn run(
+/// What the projection reads from and writes to.
+struct Sources {
     catalogue: Catalogue,
     store: Store,
     index: SearchIndex,
-    mut membership: watch::Receiver<MembershipState>,
+    membership: watch::Receiver<MembershipState>,
     events: broadcast::Sender<Event>,
-    mut reindex_rx: mpsc::Receiver<oneshot::Sender<()>>,
+}
+
+async fn run(
+    Sources {
+        catalogue,
+        store,
+        index,
+        mut membership,
+        events,
+    }: Sources,
+    mut reindex_rx: mpsc::Receiver<ReindexRequest>,
     replays: watch::Sender<()>,
+    not_projected: watch::Sender<BTreeSet<ItemId>>,
 ) {
     // A node with no group yet — freshly started, not founded or joined —
     // waits here indefinitely, which `distlib run` warns about on its own. A
@@ -221,7 +280,7 @@ async fn run(
         tokio::select! {
             () = catalogue.ready() => break,
             Some(done) = reindex_rx.recv() => {
-                let _ = done.send(());
+                let _ = done.send(Ok(BTreeSet::new()));
             }
         }
     }
@@ -249,11 +308,14 @@ async fn run(
         index,
         members,
         replays,
+        not_projected,
         items_waiting_for_content: BTreeSet::new(),
         items_with_bookmarks_waiting_for_content: BTreeSet::new(),
         wishes_waiting_for_content: BTreeSet::new(),
     };
-    writer.replay().await;
+    if let Err(error) = writer.replay().await {
+        tracing::error!(%error, "could not replay the catalogue into the read model; it waits for the next change");
+    }
 
     loop {
         tokio::select! {
@@ -273,7 +335,7 @@ async fn run(
                         .extend(writer.items_with_bookmarks_waiting_for_content.iter().copied());
                     changed_wishes.extend(writer.wishes_waiting_for_content.iter().copied());
                 }
-                let mut written = writer.project_items(items).await;
+                let mut written = writer.project_changed_items(items).await;
                 written.extend(writer.project_bookmarks(items_with_changed_bookmarks).await);
                 written.extend(writer.project_wishes(changed_wishes).await);
                 for event in written {
@@ -292,15 +354,16 @@ async fn run(
                 if current_members != writer.members {
                     writer.members = current_members;
                     tracing::info!("the group's members changed; replaying the read model");
-                    writer.replay().await;
+                    if let Err(error) = writer.replay().await {
+                        tracing::error!(%error, "could not replay the catalogue into the read model; it waits for the next change");
+                    }
                 }
             }
             Some(done) = reindex_rx.recv() => {
                 tracing::info!("reindexing the read model on request");
-                writer.replay().await;
                 // Dropped if the caller stopped waiting — a reindex that ran
                 // is not undone by nobody being left to tell.
-                let _ = done.send(());
+                let _ = done.send(writer.replay().await);
             }
         }
     }
@@ -315,6 +378,8 @@ struct ReadModelWriter {
     members: BTreeSet<MemberId>,
     /// Counts each finished [`Self::replay`].
     replays: watch::Sender<()>,
+    /// Items whose last projection failed; closed when this task stops.
+    not_projected: watch::Sender<BTreeSet<ItemId>>,
     /// Items last projected with an entry missing its content.
     items_waiting_for_content: BTreeSet<ItemId>,
     /// Items whose bookmarks were last projected with one missing its content.
@@ -323,25 +388,51 @@ struct ReadModelWriter {
     wishes_waiting_for_content: BTreeSet<WishId>,
 }
 
+/// What projecting a set of items came to.
+#[derive(Debug, Default)]
+struct ProjectedItems {
+    /// What it wrote, as the events a watcher would be told.
+    written: Vec<Event>,
+    /// The items whose read, index or write failed.
+    failed: BTreeSet<ItemId>,
+}
+
 impl ReadModelWriter {
+    /// Projects `items`, changed since they were last projected, and keeps
+    /// which of them did not project.
+    async fn project_changed_items(&mut self, items: BTreeSet<ItemId>) -> Vec<Event> {
+        let ProjectedItems { written, failed } = self.project_items(&items).await;
+        self.not_projected.send_if_modified(|not_projected| {
+            items.iter().fold(false, |changed, id| {
+                let changed_now = if failed.contains(id) {
+                    not_projected.insert(*id)
+                } else {
+                    not_projected.remove(id)
+                };
+                changed || changed_now
+            })
+        });
+        written
+    }
+
     /// Re-reads each item and writes it over whatever the tables — and the
     /// search index — held, with what current members said about it.
     ///
-    /// Failures are logged per item rather than returned: one item that cannot
-    /// be read must not stop the rest of a replay, and the next change to it —
-    /// or the next start — reads it again. The index is committed once at the
-    /// end, not once per item: a tantivy commit is a segment flush and an
-    /// fsync, and a commit lost to a crash costs nothing — the next start
-    /// replays again (P2-19).
+    /// Failures are logged and counted per item rather than returned: one
+    /// item that cannot be read must not stop the rest of a replay, and the
+    /// next change to it — or the next start — reads it again. The index is
+    /// committed once at the end, not once per item: a tantivy commit is a
+    /// segment flush and an fsync, and a commit lost to a crash costs
+    /// nothing — the next start replays again (P2-19). A failed commit fails
+    /// every item it would have made searchable.
     ///
-    /// Returns what it wrote, as the events a watcher would be told — and
-    /// returns rather than publishes, so that the caller decides whether this
-    /// batch is news (see the module docs), and so that nothing is told before
-    /// the commit at the end.
-    async fn project_items(&mut self, items: BTreeSet<ItemId>) -> Vec<Event> {
-        let mut indexed = false;
-        let mut written = Vec::new();
-        for id in items {
+    /// Returns rather than publishes what it wrote, so that the caller
+    /// decides whether this batch is news (see the module docs), and so that
+    /// nothing is told before the commit at the end.
+    async fn project_items(&mut self, items: &BTreeSet<ItemId>) -> ProjectedItems {
+        let mut indexed = Vec::new();
+        let mut projected = ProjectedItems::default();
+        for &id in items {
             let mut read = match self.catalogue.read_item(id).await {
                 Ok(Some(read)) => read,
                 // No entry of the item's own: a rating or review that arrived
@@ -349,7 +440,8 @@ impl ReadModelWriter {
                 // the item's own entries mark it again when they land.
                 Ok(None) => continue,
                 Err(error) => {
-                    tracing::warn!(%id, %error, "could not read a catalogue item to project it");
+                    tracing::error!(%id, %error, "could not read a catalogue item to project it");
+                    projected.failed.insert(id);
                     continue;
                 }
             };
@@ -372,9 +464,10 @@ impl ReadModelWriter {
             }
 
             if let Err(error) = self.index.index_item(read.item.clone()).await {
-                tracing::warn!(%id, %error, "could not write a catalogue item to the search index");
+                tracing::error!(%id, %error, "could not write a catalogue item to the search index");
+                projected.failed.insert(id);
             } else {
-                indexed = true;
+                indexed.push(id);
             }
 
             read.ratings
@@ -394,22 +487,26 @@ impl ReadModelWriter {
             {
                 Ok(upserted) => {
                     tracing::debug!(%id, ?upserted, "projected");
-                    written.push(match upserted {
+                    projected.written.push(match upserted {
                         Upserted::Created => Event::ItemAdded { item_id: id },
                         Upserted::Updated => Event::ItemChanged { item_id: id },
                     });
                 }
                 Err(error) => {
-                    tracing::warn!(%id, %error, "could not write a catalogue item to the read model");
+                    tracing::error!(%id, %error, "could not write a catalogue item to the read model");
+                    projected.failed.insert(id);
                 }
             }
         }
 
         // Skipped when nothing reached the index above: a commit is not free.
-        if indexed && let Err(error) = self.index.commit().await {
+        if !indexed.is_empty()
+            && let Err(error) = self.index.commit().await
+        {
             tracing::error!(%error, "could not commit the search index");
+            projected.failed.extend(indexed);
         }
-        written
+        projected
     }
 
     /// Re-reads each item's bookmarks and writes them over what the table
@@ -501,29 +598,28 @@ impl ReadModelWriter {
     ///
     /// What a start does, and what [`Projection::reindex`] drives — one
     /// function, because they are the same operation. What it writes is not
-    /// published: a replay is not news (see the module docs).
-    async fn replay(&mut self) {
-        let (items, bookmarked_items, wishes) = match tokio::try_join!(
+    /// published: a replay is not news (see the module docs). Answers with
+    /// the items that did not project, which are then all that is kept as
+    /// not projected.
+    async fn replay(&mut self) -> Reindexed {
+        let (items, bookmarked_items, wishes) = tokio::try_join!(
             self.catalogue.item_ids(),
             self.catalogue.bookmarked_item_ids(),
             self.catalogue.wish_ids()
-        ) {
-            Ok(ids) => ids,
-            Err(error) => {
-                tracing::error!(%error, "could not replay the catalogue into the read model");
-                return;
-            }
-        };
+        )
+        .map_err(StoreError::Replay)?;
         tracing::info!(
             items = items.len(),
             bookmarked_items = bookmarked_items.len(),
             wishes = wishes.len(),
             "replaying the catalogue into the read model"
         );
-        self.project_items(items).await;
+        let ProjectedItems { failed, .. } = self.project_items(&items).await;
         self.project_bookmarks(bookmarked_items).await;
         self.project_wishes(wishes).await;
+        self.not_projected.send_replace(failed.clone());
         self.replays.send_replace(());
+        Ok(failed)
     }
 }
 

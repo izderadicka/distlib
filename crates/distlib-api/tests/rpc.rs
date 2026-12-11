@@ -9,7 +9,7 @@
 #![allow(clippy::too_many_lines)] // a test is a scenario, read top to bottom
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     net::{Ipv4Addr, SocketAddr},
     sync::Arc,
     time::Duration,
@@ -32,7 +32,7 @@ use distlib_custody::{
 };
 use distlib_net::{AllowlistHooks, Transport, allowlist, endpoint::configure};
 use distlib_store::{
-    ReindexHandle, SearchIndex, Store, StoredBookmark, StoredItem, StoredMember, StoredWish,
+    ProjectionHandle, SearchIndex, Store, StoredBookmark, StoredItem, StoredMember, StoredWish,
 };
 use distlib_sync::{Availability, Catalogue, CatalogueStorage, Sources};
 use http_body_util::{BodyExt as _, Full, StreamBody};
@@ -190,14 +190,15 @@ fn init_logging() {
 /// body limit, so a test can show that limit is not the one in force.
 const MAX_UPLOAD: u64 = 4_000_000;
 
-/// A handle nobody answers.
+/// A handle nobody answers, of a projection that has stopped.
 ///
 /// These tests exercise `group.*` and `node.status` against a bare consensus
 /// node — no catalogue, no read model — so `admin.reindex` has nothing behind
 /// it to call. Good enough here: nothing in this file asks for one.
-fn no_reindex() -> ReindexHandle {
+fn no_projection() -> ProjectionHandle {
     let (sender, _receiver) = tokio::sync::mpsc::channel(1);
-    ReindexHandle::new(sender)
+    let (_not_projected, not_projected) = tokio::sync::watch::channel(BTreeSet::new());
+    ProjectionHandle::new(sender, not_projected)
 }
 
 /// A founded one-node group with its API up.
@@ -229,13 +230,13 @@ struct Harness {
 impl Harness {
     /// Founds a group and serves the API on a port the OS picks.
     async fn start() -> Self {
-        Self::start_with(no_reindex()).await
+        Self::start_with(no_projection()).await
     }
 
-    /// [`Harness::start`], but with a `reindex_handle` the caller supplies —
-    /// for the tests that need to control what answers `admin.reindex`
-    /// rather than have nothing behind it.
-    async fn start_with(reindex_handle: ReindexHandle) -> Self {
+    /// [`Harness::start`], but with a projection handle the caller supplies —
+    /// for the tests that need to control what answers `admin.reindex` and
+    /// what status reads, rather than have nothing behind them.
+    async fn start_with(projection: ProjectionHandle) -> Self {
         init_logging();
         let store = Store::open(None).await.unwrap();
         let search = SearchIndex::open(None).await.unwrap();
@@ -331,7 +332,7 @@ impl Harness {
                 node: Arc::clone(&node),
                 secret,
                 net: distlib_core::NetConfig::default(),
-                reindex_handle,
+                projection,
                 catalogue: catalogue.clone(),
                 blobs: blobs.clone(),
                 store: store.clone(),
@@ -527,7 +528,7 @@ impl Harness {
                 node: Arc::clone(&nodes[0]),
                 secret: secrets[0].clone(),
                 net: distlib_core::NetConfig::default(),
-                reindex_handle: no_reindex(),
+                projection: no_projection(),
                 catalogue: catalogue.clone(),
                 blobs: blobs.clone(),
                 store: store.clone(),
@@ -1677,37 +1678,50 @@ async fn malformed_calls_are_reported_by_kind() {
 }
 
 /// `admin.reindex` actually calls through to the projection, over the real
-/// HTTP dispatch — not just `ReindexHandle::request` on its own, which is all
-/// the `distlib-store` and `distlib` test suites exercise. What is being
+/// HTTP dispatch — not just `ProjectionHandle::reindex` on its own, which is
+/// all the `distlib-store` and `distlib` test suites exercise. What is being
 /// pinned here is `Api::call`'s routing: that `"admin.reindex"` reaches
-/// [`distlib_api::Api::call`]'s `reindex` arm and blocks on the same handle a
-/// caller behind it would answer.
+/// [`distlib_api::Api::call`]'s `reindex` arm, blocks on the same handle a
+/// caller behind it would answer, and answers with what did not project; and
+/// that status reads the handle's count (6g-3).
 #[tokio::test]
 async fn admin_reindex_reaches_the_projection_through_the_rpc_dispatch() {
     let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
-    let harness = Harness::start_with(ReindexHandle::new(sender)).await;
+    let (not_projected_tx, not_projected) = tokio::sync::watch::channel(BTreeSet::new());
+    let harness = Harness::start_with(ProjectionHandle::new(sender, not_projected)).await;
+    let item = ItemId::from_bytes([9; 32]);
 
     // Stands in for the projection task: answers the one request this test
     // sends, the moment it arrives, the way `Projection::run` answers one it
     // is asked for.
     tokio::spawn(async move {
         if let Some(done) = receiver.recv().await {
-            let _ = done.send(());
+            not_projected_tx.send_replace(BTreeSet::from([item]));
+            let _ = done.send(Ok(BTreeSet::from([item])));
         }
+        not_projected_tx.closed().await;
     });
 
     let result = harness.call("admin.reindex", Value::Null).await;
-    assert_eq!(result, json!({}));
+    assert_eq!(result, json!({ "not_projected": [item] }));
+    let status = harness.call("node.status", Value::Null).await;
+    assert_eq!(
+        status["read_model"],
+        json!({ "stopped": false, "items_not_projected": 1 })
+    );
 
     harness.shutdown().await;
 }
 
 /// The other half: a projection that is gone — dropped, or never started —
-/// is reported as a call failure rather than a request that never returns.
-/// [`no_reindex`] drops its receiver immediately, which is exactly that case.
+/// is reported as a call failure rather than a request that never returns,
+/// and status says it stopped. [`no_projection`] drops its receiver and its
+/// status sender immediately, which is exactly that case.
 #[tokio::test]
 async fn admin_reindex_reports_a_projection_that_is_gone() {
-    let harness = Harness::start_with(no_reindex()).await;
+    let harness = Harness::start_with(no_projection()).await;
+    let status = harness.call("node.status", Value::Null).await;
+    assert_eq!(status["read_model"]["stopped"], true);
 
     let refused = harness.refuse("admin.reindex", Value::Null).await;
     assert_eq!(code(&refused), -32000);

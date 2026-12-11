@@ -46,6 +46,10 @@ pub enum StoreError {
     #[error("the read model's background task did not finish")]
     Stopped(#[source] tokio::task::JoinError),
 
+    /// A replay could not list what the catalogue holds.
+    #[error("could not list the catalogue to replay it into the read model")]
+    Replay(#[source] distlib_sync::SyncError),
+
     /// `Projection::reindex` was called after the projection task had already
     /// stopped — there is nobody left to ask.
     #[error("the read model's projection task is no longer running")]
