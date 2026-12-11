@@ -61,15 +61,15 @@ const PLEDGE: u64 = 1_000_000_000;
 /// its own file list, so it is an item (P5-66).
 fn listed_item(n: u8) -> Item {
     let file = FileRecord {
+        blob: ContentHash::from_bytes([n; 32]),
         format: "epub".to_owned(),
         size: 1,
-        filename: format!("{n}.epub"),
         seq: None,
         disc: None,
         title: None,
         duration: None,
     };
-    Item::of_files(BTreeMap::from([(ContentHash::from_bytes([n; 32]), file)])).expect("one file")
+    Item::of_files(BTreeMap::from([(format!("{n}.epub"), file)])).expect("one file")
 }
 
 fn settings() -> GroupSettings {
@@ -2455,8 +2455,8 @@ async fn an_uploaded_file_becomes_an_item_and_is_not_kept() {
 
     let item: ItemId = serde_json::from_value(added["item_id"].clone()).unwrap();
     let stored = harness.catalogue.item(item).await.unwrap().unwrap();
-    let file = stored.files.values().next().unwrap();
-    assert_eq!(file.filename, "Válka s mloky.epub");
+    let (filename, file) = stored.files.iter().next().unwrap();
+    assert_eq!(filename, "Válka s mloky.epub");
     assert_eq!(file.format, "epub");
     assert_eq!(file.size, 3_000_000);
 

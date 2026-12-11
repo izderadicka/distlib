@@ -13,6 +13,10 @@
 //! info against its infohash: a list that does not fingerprint to the id is
 //! left out.
 //!
+//! **Files are keyed by name**, each naming its blob, so two files with the
+//! same bytes stay two files (C63), and names an item's files are stored
+//! under are distinct by construction.
+//!
 //! **Every value is JSON**, including the ones §5.2 writes as bare strings.
 //! One rule beats a table of exceptions: the reader has one code path, and a
 //! `"Dune"` that arrives as `Dune` is a malformed value rather than a second
@@ -21,7 +25,10 @@
 //! Nothing here knows about iroh-docs. These are keys and bytes; `distlib-sync`
 //! is what puts them in a document.
 
-use std::{collections::BTreeMap, str::FromStr as _};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    str::FromStr as _,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -53,13 +60,14 @@ pub struct Series {
     pub index: Option<f32>,
 }
 
-/// One file of an item.
+/// One file of an item, under its name in [`Item::files`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FileRecord {
+    /// Its bytes, which another file of the item may share (C63).
+    pub blob: ContentHash,
     /// Container or codec as an operator would say it: `epub`, `mp3`, `mkv`.
     pub format: String,
     pub size: u64,
-    pub filename: String,
     /// Playback order for chapterised media, and the disc it came from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<u32>,
@@ -273,7 +281,8 @@ pub struct Item {
     pub year: Option<i32>,
     pub lang: Option<String>,
     pub description: Option<String>,
-    pub files: BTreeMap<ContentHash, FileRecord>,
+    /// By filename.
+    pub files: BTreeMap<String, FileRecord>,
 }
 
 impl Item {
@@ -344,7 +353,7 @@ impl Item {
 
     /// Takes a file list, if it is the one this item was added with.
     fn absorb_files(&mut self, value: &[u8]) -> Absorbed {
-        let Ok(files) = serde_json::from_slice::<BTreeMap<ContentHash, FileRecord>>(value) else {
+        let Ok(files) = serde_json::from_slice::<BTreeMap<String, FileRecord>>(value) else {
             return Absorbed::Unreadable;
         };
         if fingerprint_of(&files) != Some(self.id) {
@@ -356,7 +365,7 @@ impl Item {
 
     /// An item of `files` and nothing else said, under the id they
     /// fingerprint to; `None` for no files, as [`Self::fingerprint`].
-    pub fn of_files(files: BTreeMap<ContentHash, FileRecord>) -> Option<Self> {
+    pub fn of_files(files: BTreeMap<String, FileRecord>) -> Option<Self> {
         let id = fingerprint_of(&files)?;
         Some(Self {
             files,
@@ -372,11 +381,29 @@ impl Item {
     pub fn fingerprint(&self) -> Option<ItemId> {
         fingerprint_of(&self.files)
     }
+
+    /// The blobs of its files, each once.
+    pub fn blobs(&self) -> BTreeSet<ContentHash> {
+        self.files.values().map(|file| file.blob).collect()
+    }
+
+    /// Its blobs, each once, with their sizes: the largest, should two
+    /// files of one blob disagree.
+    pub fn blob_sizes(&self) -> BTreeMap<ContentHash, u64> {
+        self.files
+            .values()
+            .fold(BTreeMap::new(), |mut sizes, file| {
+                let size = sizes.entry(file.blob).or_insert(file.size);
+                *size = (*size).max(file.size);
+                sizes
+            })
+    }
 }
 
-/// The fingerprint of `files`, or `None` when there are none.
-fn fingerprint_of(files: &BTreeMap<ContentHash, FileRecord>) -> Option<ItemId> {
-    let hashes: Vec<[u8; 32]> = files.keys().map(|blob| *blob.as_bytes()).collect();
+/// The fingerprint of `files`, or `None` when there are none: every file's
+/// blob, so a blob two files share counts twice (C63).
+fn fingerprint_of(files: &BTreeMap<String, FileRecord>) -> Option<ItemId> {
+    let hashes: Vec<[u8; 32]> = files.values().map(|file| *file.blob.as_bytes()).collect();
     (!hashes.is_empty()).then(|| ItemId::from_content_hashes(&hashes))
 }
 

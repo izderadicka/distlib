@@ -21,16 +21,16 @@ fn an_item() -> Item {
     item.year = Some(1969);
     item.lang = Some("en".to_owned());
     item.description = Some("Winter, and an envoy.".to_owned());
-    item.files.insert(hash(1), a_file("01.mp3"));
-    item.files.insert(hash(2), a_file("02.mp3"));
+    item.files.insert("01.mp3".to_owned(), a_file(hash(1)));
+    item.files.insert("02.mp3".to_owned(), a_file(hash(2)));
     item
 }
 
-fn a_file(filename: &str) -> FileRecord {
+fn a_file(blob: ContentHash) -> FileRecord {
     FileRecord {
+        blob,
         format: "mp3".to_owned(),
         size: 4_200_000,
-        filename: filename.to_owned(),
         seq: Some(1),
         disc: None,
         title: None,
@@ -181,9 +181,9 @@ fn a_file_list_that_is_not_the_items_own_is_left_out() {
     }
 
     let mut one_more = item.files.clone();
-    one_more.insert(hash(3), a_file("03.mp3"));
+    one_more.insert("03.mp3".to_owned(), a_file(hash(3)));
     let mut one_fewer = item.files.clone();
-    one_fewer.remove(&hash(2));
+    one_fewer.remove("02.mp3");
     for stray in [one_more, one_fewer] {
         assert_eq!(
             read.absorb(key.as_bytes(), &serde_json::to_vec(&stray).unwrap()),
@@ -191,6 +191,29 @@ fn a_file_list_that_is_not_the_items_own_is_left_out() {
         );
         assert_eq!(read, item);
     }
+}
+
+/// **Two files may share their bytes** (C63): both are kept, under their own
+/// names, both count in the fingerprint, and the blob is one blob.
+#[test]
+fn two_files_with_the_same_bytes_are_two_files() {
+    let one = Item::of_files([("01.mp3".to_owned(), a_file(hash(1)))].into()).unwrap();
+    let two = Item::of_files(
+        [
+            ("01.mp3".to_owned(), a_file(hash(1))),
+            ("02.mp3".to_owned(), a_file(hash(1))),
+        ]
+        .into(),
+    )
+    .unwrap();
+    assert_ne!(one.id, two.id, "the second file counts in the fingerprint");
+    assert_eq!(two.blobs(), [hash(1)].into());
+
+    let mut read = Item::new(two.id);
+    for (key, value) in two.entries() {
+        assert_eq!(read.absorb(key.as_bytes(), &value), Absorbed::Took);
+    }
+    assert_eq!(read, two);
 }
 
 /// An item with no files has no fingerprint, rather than the same one every

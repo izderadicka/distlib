@@ -703,11 +703,11 @@ async fn an_item_written_on_one_node_reads_back_whole_on_the_other() {
     item.year = Some(1974);
     for (index, chapter) in chapters.iter().enumerate() {
         item.files.insert(
-            ContentHash::from_bytes(*chapter),
+            format!("{:02}.mp3", index + 1),
             FileRecord {
+                blob: ContentHash::from_bytes(*chapter),
                 format: "mp3".to_owned(),
                 size: 4_200_000,
-                filename: format!("{:02}.mp3", index + 1),
                 seq: Some(index as u32 + 1),
                 disc: None,
                 title: None,
@@ -1223,11 +1223,11 @@ async fn changes_are_reported_as_items_rather_than_as_entries() {
         authors: Some(vec!["Frank Herbert".to_owned()]),
         year: Some(1965),
         files: [(
-            ContentHash::from_bytes([12; 32]),
+            "dune.epub".to_owned(),
             FileRecord {
+                blob: ContentHash::from_bytes([12; 32]),
                 format: "epub".to_owned(),
                 size: 42,
-                filename: "dune.epub".to_owned(),
                 seq: None,
                 disc: None,
                 title: None,

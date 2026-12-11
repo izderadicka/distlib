@@ -1080,10 +1080,7 @@ impl Api {
         let growth: u64 = if existing.is_some() {
             0
         } else {
-            item.files
-                .values()
-                .map(|file| file.size)
-                .fold(0, u64::saturating_add)
+            item.blob_sizes().into_values().fold(0, u64::saturating_add)
         };
         let requirement = self.requirement(growth).await?;
         if growth > 0 && requirement.standing() == PledgeStanding::FarUnder {
@@ -1121,8 +1118,7 @@ impl Api {
             return Ok(());
         };
         let kept = self.blobs.kept_blobs().await.map_err(net_error)?;
-        let growth =
-            kept.mandatory_growth(item.files.iter().map(|(hash, file)| (*hash, file.size)));
+        let growth = kept.mandatory_growth(item.blob_sizes());
         let mandatory = kept.usage().mandatory_bytes() + growth;
         if growth > 0 && mandatory > limit.get() {
             return Err(Error::failed(format!(
@@ -1184,35 +1180,37 @@ impl Api {
     }
 
     /// An item of the files at `paths`, its id the fingerprint of what it
-    /// holds, and the imported files, kept until they are tagged. Two
-    /// different files under one name are refused here, while whoever named
-    /// them can still rename one.
+    /// holds, and the imported blobs, each once, kept until they are tagged.
+    /// Two files with the same bytes are two files (C63); two different files
+    /// under one name are refused here, while whoever named them can still
+    /// rename one, and the same file given twice is one.
     async fn item_from_files(&self, paths: &[PathBuf]) -> Result<(Item, Vec<ImportedFile>), Error> {
-        // Keyed on the blob, so the same file named twice is not a collision.
-        let mut named: BTreeMap<String, &PathBuf> = BTreeMap::new();
-        let mut files = BTreeMap::new();
-        let mut imported = Vec::with_capacity(paths.len());
+        let mut named: BTreeMap<String, (&PathBuf, FileRecord)> = BTreeMap::new();
+        let mut imported = BTreeMap::new();
         for path in paths {
-            let (file, record) = self.hash_file(path).await?;
-            let hash = file.hash;
-            imported.push(file);
-            if !files.contains_key(&hash)
-                && let Some(first) = named.get(&record.filename)
-            {
+            let (file, filename, record) = self.hash_file(path).await?;
+            if let Some((first, earlier)) = named.get(&filename) {
+                if earlier.blob == record.blob {
+                    continue;
+                }
                 return Err(Error::invalid_params(format!(
-                    "{} and {} are two different files both called {} — rename one, since an \
-                     item's files have to be tellable apart by the names they are stored under",
+                    "{} and {} are two different files both called {filename} — rename one, \
+                     since an item's files have to be tellable apart by the names they are \
+                     stored under",
                     first.display(),
                     path.display(),
-                    record.filename,
                 )));
             }
-            named.insert(record.filename.clone(), path);
-            files.insert(hash, record);
+            imported.entry(file.hash).or_insert(file);
+            named.insert(filename, (path, record));
         }
+        let files = named
+            .into_iter()
+            .map(|(filename, (_, record))| (filename, record))
+            .collect();
         let item = Item::of_files(files)
             .expect("`files` is non-empty: the params ask for at least one file");
-        Ok((item, imported))
+        Ok((item, imported.into_values().collect()))
     }
 
     /// Finds the own items the catalogue lacks, and warns once naming them.
@@ -1308,7 +1306,7 @@ impl Api {
             .map_err(|error| Error::failed(error.to_string()))?
             .ok_or_else(|| Error::failed(format!("no such item: {}", params.item_id)))?
             .item;
-        let wanted = files_to_download(params.item_id, item.files, params.file)?;
+        let wanted = files_to_download(params.item_id, item.files, params.file.as_deref())?;
         let targets = targets_in(&dest, wanted).await?;
         self.store
             .mark_used(params.item_id, SystemTime::now())
@@ -1332,8 +1330,8 @@ impl Api {
             "files": targets
                 .iter()
                 .map(|target| json!({
-                    "file": target.hash,
-                    "filename": target.record.filename,
+                    "file": target.record.blob,
+                    "filename": target.filename,
                     "path": target.path,
                 }))
                 .collect::<Vec<_>>(),
@@ -1352,10 +1350,12 @@ impl Api {
         item_id: ItemId,
         targets: &[Target],
     ) -> Result<Reservation, Error> {
-        let files = targets
+        // Each blob once: two files may share it (C63).
+        let files: BTreeMap<ContentHash, u64> = targets
             .iter()
             .filter(|target| !target.in_place)
-            .map(|target| (target.hash, target.record.size));
+            .map(|target| (target.record.blob, target.record.size))
+            .collect();
         let (room, reserved) = self
             .storage
             .make_room(item_id, files)
@@ -1471,18 +1471,19 @@ impl Api {
         let mut refresh = OneRefresh::of(self, providers);
         let mut done = 0;
         for Target {
-            hash,
+            filename,
             record,
             path,
             in_place,
         } in targets
         {
+            let hash = record.blob;
             if in_place {
                 done += record.size;
                 task.file_written(done);
                 files.push(Downloaded {
                     file: hash,
-                    filename: record.filename,
+                    filename,
                     path,
                     from: Source::Destination,
                 });
@@ -1528,7 +1529,7 @@ impl Api {
             task.file_written(done);
             files.push(Downloaded {
                 file: hash,
-                filename: record.filename,
+                filename,
                 path,
                 from: if already_here {
                     Source::Store
@@ -1664,7 +1665,10 @@ impl Api {
     /// left `None` for the same reason `library.add` takes no per-file
     /// arguments for them yet — chaptered audiobooks are real, but nothing
     /// calls this with that shape today.
-    async fn hash_file(&self, path: &std::path::Path) -> Result<(ImportedFile, FileRecord), Error> {
+    async fn hash_file(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<(ImportedFile, String, FileRecord), Error> {
         let filename = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -1700,19 +1704,16 @@ impl Api {
                 other => Error::failed(other.to_string()),
             })?;
 
-        let size = file.size;
-        Ok((
-            file,
-            FileRecord {
-                format,
-                size,
-                filename,
-                seq: None,
-                disc: None,
-                title: None,
-                duration: None,
-            },
-        ))
+        let record = FileRecord {
+            blob: file.hash,
+            format,
+            size: file.size,
+            seq: None,
+            disc: None,
+            title: None,
+            duration: None,
+        };
+        Ok((file, filename, record))
     }
 
     /// Commits an event, and reports what became of it.
@@ -1962,19 +1963,19 @@ fn files_or_uploads<'a>(
     }
 }
 
-/// The files of `item_id` a download asks for: the one `file` names, or all.
+/// The files of `item_id` a download asks for, by name: the one `file`
+/// names, or all.
 fn files_to_download(
     item_id: ItemId,
-    files: BTreeMap<ContentHash, FileRecord>,
-    file: Option<ContentHash>,
-) -> Result<Vec<(ContentHash, FileRecord)>, Error> {
-    let wanted: Vec<(ContentHash, FileRecord)> = match file {
-        Some(hash) => {
-            let record = files
-                .get(&hash)
-                .cloned()
-                .ok_or_else(|| Error::invalid_params(format!("{item_id} has no file {hash}")))?;
-            vec![(hash, record)]
+    mut files: BTreeMap<String, FileRecord>,
+    file: Option<&str>,
+) -> Result<Vec<(String, FileRecord)>, Error> {
+    let wanted: Vec<(String, FileRecord)> = match file {
+        Some(filename) => {
+            let record = files.remove(filename).ok_or_else(|| {
+                Error::invalid_params(format!("{item_id} has no file {filename:?}"))
+            })?;
+            vec![(filename.to_owned(), record)]
         }
         None => files.into_iter().collect(),
     };
@@ -1994,38 +1995,32 @@ fn files_to_download(
 /// another member's build may have written them, and `file` picks one. A
 /// filename comes from the shared document, so only its last component is
 /// used.
-async fn targets_in(
-    dest: &Path,
-    wanted: Vec<(ContentHash, FileRecord)>,
-) -> Result<Vec<Target>, Error> {
-    let mut taken: BTreeMap<PathBuf, ContentHash> = BTreeMap::new();
+async fn targets_in(dest: &Path, wanted: Vec<(String, FileRecord)>) -> Result<Vec<Target>, Error> {
+    let mut taken: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut targets: Vec<Target> = Vec::with_capacity(wanted.len());
-    for (hash, record) in wanted {
-        let name = Path::new(&record.filename).file_name().ok_or_else(|| {
-            Error::failed(format!(
-                "{hash}: {:?} is not a filename this can write",
-                record.filename
-            ))
+    for (filename, record) in wanted {
+        let name = Path::new(&filename).file_name().ok_or_else(|| {
+            Error::failed(format!("{filename:?} is not a filename this can write"))
         })?;
         let target = dest.join(name);
         if let Some(other) = taken.get(&target) {
             return Err(Error::failed(format!(
-                "{} and {other} are both called {}; download them one at a time with `file`",
-                hash,
+                "{filename:?} and {other:?} are both written as {}; download them one at a time \
+                 with `file`",
                 target.display()
             )));
         }
         let in_place = target.exists();
-        if in_place && !already_there(&target, hash, record.size).await? {
+        if in_place && !already_there(&target, record.blob, record.size).await? {
             return Err(Error::failed(format!(
                 "{} already exists and is not this file; move or delete it to download \
                  this file again",
                 target.display()
             )));
         }
-        taken.insert(target.clone(), hash);
+        taken.insert(target.clone(), filename.clone());
         targets.push(Target {
-            hash,
+            filename,
             record,
             path: target,
             in_place,
@@ -2037,7 +2032,7 @@ async fn targets_in(
 /// One file `library.download` is to write, worked out and checked before the
 /// task starts.
 struct Target {
-    hash: ContentHash,
+    filename: String,
     record: FileRecord,
     path: PathBuf,
     /// Already at `path`, byte for byte: nothing to fetch or write.
@@ -2530,8 +2525,9 @@ struct Download {
     /// The node's own `downloads` when left out.
     #[serde(default)]
     dest: Option<PathBuf>,
+    /// One file, by name; every file when left out.
     #[serde(default)]
-    file: Option<ContentHash>,
+    file: Option<String>,
 }
 
 /// `library.task`'s params.

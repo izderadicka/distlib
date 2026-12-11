@@ -3,7 +3,7 @@
 use std::{net::SocketAddr, path::PathBuf};
 
 use clap::{ArgAction, Parser, Subcommand};
-use distlib_core::{BookmarkId, ContentHash, ItemId, MemberId, WishId};
+use distlib_core::{BookmarkId, ItemId, MemberId, WishId};
 
 /// Distributed community media library for closed, trusted groups.
 #[derive(Debug, Parser)]
@@ -414,10 +414,10 @@ pub enum Command {
         #[arg(long, default_value = ".")]
         dest: PathBuf,
 
-        /// Fetch only this one file of the item, by the content hash
-        /// `distlib item` lists it under. Every file by default.
+        /// Fetch only this one file of the item, by the name `distlib item`
+        /// lists it under. Every file by default.
         #[arg(long)]
-        file: Option<ContentHash>,
+        file: Option<String>,
     },
 }
 

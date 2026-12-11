@@ -549,9 +549,9 @@ fn chapter_two() -> Vec<u8> {
     b"chapter two".repeat(20_000)
 }
 
-/// Adds a two-chapter audiobook to a solo node, answering with the item and
-/// the hash of its second chapter.
-async fn two_chapters(runtime: &Runtime, key: &SecretKey, dir: &Path) -> (ItemId, ContentHash) {
+/// Adds a two-chapter audiobook to a solo node, `chapter-1.mp3` and
+/// `chapter-2.mp3`, answering with the item.
+async fn two_chapters(runtime: &Runtime, key: &SecretKey, dir: &Path) -> ItemId {
     let first = dir.join("chapter-1.mp3");
     std::fs::write(&first, b"chapter one").unwrap();
     let second = dir.join("chapter-2.mp3");
@@ -570,21 +570,7 @@ async fn two_chapters(runtime: &Runtime, key: &SecretKey, dir: &Path) -> (ItemId
         .unwrap();
     let item: ItemId = serde_json::from_value(added["item_id"].clone()).unwrap();
     until_projected(runtime, item, 2, "the solo node").await;
-
-    let files = runtime
-        .store()
-        .item(item)
-        .await
-        .unwrap()
-        .unwrap()
-        .item
-        .files;
-    let second = *files
-        .iter()
-        .find(|(_, record)| record.filename == "chapter-2.mp3")
-        .expect("both files are in the item")
-        .0;
-    (item, second)
+    item
 }
 
 /// Asking again for an item part of which is already at its destination —
@@ -598,11 +584,11 @@ async fn two_chapters(runtime: &Runtime, key: &SecretKey, dir: &Path) -> (ItemId
 async fn downloading_again_takes_only_what_is_missing() {
     init_logging();
     let (dir, runtime, key) = a_solo_node().await;
-    let (item, second) = two_chapters(&runtime, &key, dir.path()).await;
+    let item = two_chapters(&runtime, &key, dir.path()).await;
     let dest = dest(dir.path(), "me");
     download(
         &api(&runtime, &key),
-        json!({ "item_id": item, "dest": &dest, "file": second }),
+        json!({ "item_id": item, "dest": &dest, "file": "chapter-2.mp3" }),
     )
     .await
     .unwrap();
@@ -642,19 +628,19 @@ async fn downloading_again_takes_only_what_is_missing() {
 
 /// `file` takes one of an item's files and leaves the rest alone.
 ///
-/// Also the reason it is a content hash rather than §7.1's `file_index`: the
-/// hash is what the item's own record is keyed by, and what `library.item`
-/// prints. See `Api::download`.
+/// Also the reason it is a name rather than §7.1's `file_index`: the name is
+/// what the item's own record is keyed by, and what `library.item` prints
+/// (C63). See `Api::download`.
 #[tokio::test]
 async fn downloading_one_file_of_an_item_takes_only_that_file() {
     init_logging();
     let (dir, runtime, key) = a_solo_node().await;
-    let (item, wanted) = two_chapters(&runtime, &key, dir.path()).await;
+    let item = two_chapters(&runtime, &key, dir.path()).await;
 
     let dest = dest(dir.path(), "me");
     let downloaded = download(
         &api(&runtime, &key),
-        json!({ "item_id": item, "dest": &dest, "file": wanted }),
+        json!({ "item_id": item, "dest": &dest, "file": "chapter-2.mp3" }),
     )
     .await
     .unwrap();
@@ -669,19 +655,58 @@ async fn downloading_one_file_of_an_item_takes_only_that_file() {
         "the file that was not asked for is not here"
     );
 
-    // A hash the item does not have is the caller's mistake, said as one.
+    // A name the item does not have is the caller's mistake, said as one.
     let error = api(&runtime, &key)
         .call(
             "library.download",
             Some(json!({
                 "item_id": item,
                 "dest": &dest,
-                "file": ContentHash::from_bytes([0xee; 32]),
+                "file": "chapter-9.mp3",
             })),
         )
         .await
         .unwrap_err();
     assert!(error.to_string().contains("has no file"), "{error}");
+
+    runtime.shutdown().await;
+}
+
+/// **Two identical audiobook tracks download as two files** (C63): added
+/// under two names, the item lists both, and a download writes both.
+#[tokio::test]
+async fn two_tracks_with_the_same_bytes_download_as_two_files() {
+    init_logging();
+    let (dir, runtime, key) = a_solo_node().await;
+    let tracks = ["02 silence.mp3", "05 silence.mp3"].map(|name| dir.path().join(name));
+    for track in &tracks {
+        std::fs::write(track, b"two seconds of silence").unwrap();
+    }
+    let added = api(&runtime, &key)
+        .call(
+            "library.add",
+            Some(json!({ "kind": "audiobook", "files": tracks, "title": "Quiet" })),
+        )
+        .await
+        .unwrap();
+    let item: ItemId = serde_json::from_value(added["item_id"].clone()).unwrap();
+    until_projected(&runtime, item, 2, "the solo node").await;
+
+    let dest = dest(dir.path(), "me");
+    let downloaded = download(
+        &api(&runtime, &key),
+        json!({ "item_id": item, "dest": &dest }),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(downloaded["files"].as_array().unwrap().len(), 2);
+    for name in ["02 silence.mp3", "05 silence.mp3"] {
+        assert_eq!(
+            std::fs::read(dest.join(name)).unwrap(),
+            b"two seconds of silence"
+        );
+    }
 
     runtime.shutdown().await;
 }
@@ -732,11 +757,11 @@ async fn a_download_nobody_can_serve_fails_and_says_so() {
             kind: Some(ItemKind::Ebook),
             title: Some("Lost".to_owned()),
             files: BTreeMap::from([(
-                hash,
+                "lost.epub".to_owned(),
                 FileRecord {
+                    blob: hash,
                     format: "epub".to_owned(),
                     size: 1_000,
-                    filename: "lost.epub".to_owned(),
                     seq: None,
                     disc: None,
                     title: None,
@@ -805,8 +830,10 @@ async fn a_solo_node() -> (TempDir, Runtime, SecretKey) {
 /// document for the whole group, and an item's files can be written by a
 /// member running an older build. That is what this seeds, by hand.
 ///
-/// Without the check both exports resolve to one path, the second overwrites
-/// the first, and the answer reports two files at one location.
+/// Files are keyed by name, so the two names differ only in a directory,
+/// and a download writes the last component alone. Without the check both
+/// exports resolve to one path, the second overwrites the first, and the
+/// answer reports two files at one location.
 #[tokio::test]
 async fn downloading_an_item_whose_files_share_a_name_is_refused() {
     init_logging();
@@ -824,10 +851,10 @@ async fn downloading_an_item_whose_files_share_a_name_is_refused() {
     let second = runtime.catalogue().add_file(&second).await.unwrap();
     let (second_hash, second_size) = (second.hash, second.size);
     let item = ItemId::from_content_hashes(&[*first_hash.as_bytes(), *second_hash.as_bytes()]);
-    let track = |size| FileRecord {
+    let track = |blob, size| FileRecord {
+        blob,
         format: "mp3".to_owned(),
         size,
-        filename: "track01.mp3".to_owned(),
         seq: None,
         disc: None,
         title: None,
@@ -839,8 +866,14 @@ async fn downloading_an_item_whose_files_share_a_name_is_refused() {
             kind: Some(ItemKind::Audiobook),
             title: Some("Dune".to_owned()),
             files: BTreeMap::from([
-                (first_hash, track(first_size)),
-                (second_hash, track(second_size)),
+                (
+                    "disc1/track01.mp3".to_owned(),
+                    track(first_hash, first_size),
+                ),
+                (
+                    "disc2/track01.mp3".to_owned(),
+                    track(second_hash, second_size),
+                ),
             ]),
             ..Item::new(item)
         })
@@ -863,20 +896,10 @@ async fn downloading_an_item_whose_files_share_a_name_is_refused() {
     );
 
     // And the way through: one at a time, which is what the refusal points
-    // at. Named by hash, so which of the two is unambiguous even though
-    // their filenames are not.
-    let files = runtime
-        .store()
-        .item(item)
-        .await
-        .unwrap()
-        .unwrap()
-        .item
-        .files;
-    let one = *files.keys().next().unwrap();
+    // at, by the name the item lists it under.
     download(
         &api(&runtime, &key),
-        json!({ "item_id": item, "dest": &dest, "file": one }),
+        json!({ "item_id": item, "dest": &dest, "file": "disc2/track01.mp3" }),
     )
     .await
     .unwrap();

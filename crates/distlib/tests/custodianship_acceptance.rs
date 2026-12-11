@@ -141,7 +141,7 @@ async fn add_a_book(nodes: &[Node], dir: &Path) -> (ItemId, ContentHash) {
         until_projected(&node.runtime, book, 1, &node.id.fmt_short().to_string()).await;
     }
     let stored = founder.runtime.store().item(book).await.unwrap().unwrap();
-    (book, *stored.item.files.keys().next().unwrap())
+    (book, stored.item.files.values().next().unwrap().blob)
 }
 
 /// The custody group of `members`, all pledging [`PLEDGE`].

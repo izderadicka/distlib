@@ -443,7 +443,7 @@ async fn random_target(
         .into_iter()
         .filter(|obliged| may_probe(*obliged, *me, &announcers, only))
         .collect();
-    let files: Vec<ContentHash> = stored.item.files.keys().copied().collect();
+    let files: Vec<ContentHash> = stored.item.blobs().into_iter().collect();
     let (Some(custodian), Some(blob)) = (pick(&obliged)?, pick(&files)?) else {
         return Ok(None);
     };

@@ -271,15 +271,15 @@ fn content_of(n: u16) -> ContentHash {
 /// fingerprint, as held requires.
 fn item(n: u16, content: ContentHash) -> Item {
     let mut item = Item::new(ItemId::from_content_hashes(&[*content.as_bytes()]));
-    item.files.insert(content, file(&n.to_string()));
+    item.files.insert(format!("{n}.epub"), file(content));
     item
 }
 
-fn file(name: &str) -> FileRecord {
+fn file(blob: ContentHash) -> FileRecord {
     FileRecord {
+        blob,
         format: "epub".to_owned(),
         size: 2,
-        filename: format!("{name}.epub"),
         seq: None,
         disc: None,
         title: None,

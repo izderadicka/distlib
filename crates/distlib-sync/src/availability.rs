@@ -92,9 +92,9 @@ impl Holdings {
     pub async fn recheck(&self, item: &Item) -> Result<bool> {
         // Collected first: an iterator of closures held across the await
         // below would make this future not `Send`.
-        let files: Vec<Hash> = item
-            .files
-            .keys()
+        let blobs = item.blobs();
+        let files: Vec<Hash> = blobs
+            .iter()
             .map(|hash| Hash::from_bytes(*hash.as_bytes()))
             .collect();
         let kept = self.kept_for(item.id).await?;
@@ -118,7 +118,7 @@ impl Holdings {
             // A file found damaged before stays so, whatever happened to the
             // item since.
             for (blob, items) in &mut state.damaged {
-                if item.files.contains_key(blob) {
+                if blobs.contains(blob) {
                     items.insert(item.id);
                 }
             }
@@ -234,14 +234,14 @@ mod tests {
         let content = store.add_bytes(b"dune".to_vec()).await.unwrap().hash;
         let hash = ContentHash::from_bytes(*content.as_bytes());
         let mut item = Item::new(ItemId::from_content_hashes(&[*hash.as_bytes()]));
-        item.files.insert(hash, file_record("dune.epub"));
+        item.files.insert("dune.epub".to_owned(), file_record(hash));
 
         assert!(
             !holdings.recheck(&item).await.unwrap(),
             "complete, but kept by nothing"
         );
         assert!(!changes.has_changed().unwrap(), "not held, as before: none");
-        let tag = KeepReason::Cache.tag(item.id, *item.files.keys().next().unwrap());
+        let tag = KeepReason::Cache.tag(item.id, item.files.values().next().unwrap().blob);
         store.tags().set(tag, content).await.unwrap();
 
         assert!(holdings.recheck(&item).await.unwrap());
@@ -269,10 +269,13 @@ mod tests {
         let holdings = Holdings::new((*store).clone());
         let mut item = Item::new(ItemId::from_bytes([1; 32]));
         let mut files = Vec::new();
-        for content in [b"dune".as_slice(), b"dune, read aloud"] {
+        for (name, content) in [
+            ("dune.epub", b"dune".as_slice()),
+            ("dune.mp3", b"dune, read aloud"),
+        ] {
             let added = store.add_bytes(content.to_vec()).await.unwrap().hash;
             let hash = ContentHash::from_bytes(*added.as_bytes());
-            item.files.insert(hash, file_record("dune.epub"));
+            item.files.insert(name.to_owned(), file_record(hash));
             store
                 .tags()
                 .set(KeepReason::Cache.tag(item.id, hash), added)
@@ -319,7 +322,7 @@ mod tests {
         let added = store.add_bytes(b"dune".to_vec()).await.unwrap().hash;
         let hash = ContentHash::from_bytes(*added.as_bytes());
         let mut item = Item::new(ItemId::from_bytes([1; 32]));
-        item.files.insert(hash, file_record("dune.epub"));
+        item.files.insert("dune.epub".to_owned(), file_record(hash));
         holdings.damaged(hash, &[]);
         store
             .tags()
@@ -332,11 +335,11 @@ mod tests {
         assert!(holdings.announced().is_empty());
     }
 
-    fn file_record(filename: &str) -> FileRecord {
+    fn file_record(blob: ContentHash) -> FileRecord {
         FileRecord {
+            blob,
             format: "epub".to_owned(),
             size: 4,
-            filename: filename.to_owned(),
             seq: None,
             disc: None,
             title: None,

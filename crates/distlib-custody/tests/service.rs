@@ -49,11 +49,11 @@ fn an_item(creator: MemberId) -> StoredItem {
     StoredItem {
         item: Item {
             files: BTreeMap::from([(
-                hash,
+                "1.epub".to_owned(),
                 FileRecord {
+                    blob: hash,
                     format: "epub".to_owned(),
                     size: GB,
-                    filename: "1.epub".to_owned(),
                     seq: None,
                     disc: None,
                     title: None,

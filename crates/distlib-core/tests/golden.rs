@@ -104,11 +104,11 @@ fn every_item_field_and_its_file_list_have_a_fixed_key_and_json_value() {
     item.lang = Some("en".into());
     item.description = Some("Spice.".into());
     item.files.insert(
-        BLOB,
+        "01.mp3".into(),
         FileRecord {
+            blob: BLOB,
             format: "mp3".into(),
             size: 1000,
-            filename: "01.mp3".into(),
             seq: Some(1),
             disc: Some(2),
             title: Some("One".into()),
@@ -127,7 +127,7 @@ fn every_item_field_and_its_file_list_have_a_fixed_key_and_json_value() {
         (
             "files",
             &format!(
-                r#"{{"{BLOB_HEX}":{{"format":"mp3","size":1000,"filename":"01.mp3","seq":1,"disc":2,"title":"One","duration":60}}}}"#
+                r#"{{"01.mp3":{{"blob":"{BLOB_HEX}","format":"mp3","size":1000,"seq":1,"disc":2,"title":"One","duration":60}}}}"#
             ),
         ),
     ]
