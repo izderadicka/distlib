@@ -215,9 +215,10 @@ export type Hit = ItemSummary & Availability;
 
 /** One file of an item. What nobody said is left out, rather than `null`. */
 export interface FileRecord {
+  /** The file's bytes, which another file of the item may share. */
+  blob: string;
   format: string;
   size: number;
-  filename: string;
   seq?: number;
   disc?: number;
   title?: string;
@@ -264,7 +265,7 @@ export interface ListedBookmark extends BookmarkRecord {
 export interface ItemRecord extends ItemSummary {
   lang: string | null;
   description: string | null;
-  /** By each file's content hash. */
+  /** By filename. */
   files: Record<string, FileRecord>;
   /** Microseconds since the epoch. */
   last_modified: number;

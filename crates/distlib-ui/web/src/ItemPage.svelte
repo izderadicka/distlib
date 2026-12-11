@@ -70,10 +70,8 @@
   /** The files in the order they are played or read: by disc, then place, then name. */
   function inOrder(files: Record<string, FileRecord>): Array<[string, FileRecord]> {
     return Object.entries(files).sort(
-      ([, a], [, b]) =>
-        (a.disc ?? 0) - (b.disc ?? 0) ||
-        (a.seq ?? 0) - (b.seq ?? 0) ||
-        a.filename.localeCompare(b.filename),
+      ([aName, a], [bName, b]) =>
+        (a.disc ?? 0) - (b.disc ?? 0) || (a.seq ?? 0) - (b.seq ?? 0) || aName.localeCompare(bName),
     );
   }
 
@@ -134,9 +132,9 @@
         <tr><th>Name</th><th>Format</th><th class="number">Size</th></tr>
       </thead>
       <tbody>
-        {#each inOrder(item.files) as [hash, file] (hash)}
+        {#each inOrder(item.files) as [filename, file] (filename)}
           <tr>
-            <td>{file.filename}</td>
+            <td>{filename}</td>
             <td>{file.format}</td>
             <td class="number">{bytes(file.size)}</td>
           </tr>

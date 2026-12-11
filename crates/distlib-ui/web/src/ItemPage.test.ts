@@ -15,13 +15,13 @@ const MLOCI: ItemRecord = {
   authors: ["Karel Čapek"],
   description: null,
   files: {
-    "23ac86d6d127d50c6456fa94bc9018951c425fed59de40993db6b11f0519df2c": {
-      filename: "c1.mp3",
+    "c1.mp3": {
+      blob: "23ac86d6d127d50c6456fa94bc9018951c425fed59de40993db6b11f0519df2c",
       format: "mp3",
       size: 11,
     },
-    "3e85fa08f61f8347fdbb10d2a420c263250c7f5b1e3a7dd4d8d3aae48e8e9c85": {
-      filename: "c2.mp3",
+    "c2.mp3": {
+      blob: "3e85fa08f61f8347fdbb10d2a420c263250c7f5b1e3a7dd4d8d3aae48e8e9c85",
       format: "mp3",
       size: 12,
     },
@@ -214,11 +214,11 @@ describe("the item page", () => {
     answer = {
       ...MLOCI,
       files: {
-        a: { ...file, filename: "z-first.mp3", disc: 1, seq: 1 },
-        b: { ...file, filename: "a-last.mp3", disc: 2, seq: 1 },
-        c: { ...file, filename: "m-second.mp3", disc: 1, seq: 2 },
-        d: { ...file, filename: "cover.jpg" },
-        e: { ...file, filename: "blurb.txt" },
+        "z-first.mp3": { ...file, blob: "a", disc: 1, seq: 1 },
+        "a-last.mp3": { ...file, blob: "b", disc: 2, seq: 1 },
+        "m-second.mp3": { ...file, blob: "c", disc: 1, seq: 2 },
+        "cover.jpg": { ...file, blob: "d" },
+        "blurb.txt": { ...file, blob: "e" },
       },
     };
     open();
@@ -231,6 +231,15 @@ describe("the item page", () => {
       "m-second.mp3",
       "a-last.mp3",
     ]);
+  });
+
+  it("lists two files with the same bytes as two files", async () => {
+    const silence = { blob: "a".repeat(64), format: "mp3", size: 1 } as const;
+    answer = { ...MLOCI, files: { "02 silence.mp3": silence, "05 silence.mp3": silence } };
+    open();
+
+    await screen.findByText("02 silence.mp3");
+    expect(files().map(([name]) => name)).toEqual(["02 silence.mp3", "05 silence.mp3"]);
   });
 
   it("loads again on news of this item or its bookmarks, or a resync", async () => {

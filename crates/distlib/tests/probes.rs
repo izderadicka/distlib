@@ -225,7 +225,7 @@ async fn add_a_book_called(
     until_projected(&adder.runtime, book, 1, "the adder").await;
     until_projected(&other.runtime, book, 1, "the other member").await;
     let stored = adder.runtime.store().item(book).await.unwrap().unwrap();
-    (book, *stored.item.files.keys().next().unwrap())
+    (book, stored.item.files.values().next().unwrap().blob)
 }
 
 /// [`three_nodes`], and a book added and kept by its custodian.

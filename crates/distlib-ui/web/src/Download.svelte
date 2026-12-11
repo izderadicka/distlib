@@ -124,7 +124,7 @@
   {#if ended?.state === "finished"}
     <p>Downloaded:</p>
     <ul>
-      {#each ended.files as file (file.file)}
+      {#each ended.files as file (file.filename)}
         <li><code>{file.path}</code> <span class="count">{SOURCES[file.from]}</span></li>
       {/each}
     </ul>

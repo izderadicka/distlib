@@ -289,15 +289,10 @@ async fn adding_with_no_files_is_refused() {
 /// content must not let the id `library.add` computes drift from the item's
 /// own [`Item::fingerprint`] — `distlib-sync/tests/converge.rs`'s
 /// `it is what it contains` invariant, pinned here from the write side too.
-///
-/// **Mutation check:** reintroducing a separate `Vec<[u8; 32]>` built one
-/// entry per *path* rather than reading it back off the deduplicated `files`
-/// map turns this red — `ItemId::from_content_hashes(&[H, H])` differs from
-/// `ItemId::from_content_hashes(&[H])`, the fingerprint of the one file
-/// entry the map actually ends up holding.
+/// Since C63 the two names are two files of one blob, and both count in the
+/// fingerprint; the same path given twice is still one file.
 #[tokio::test]
-async fn adding_two_paths_with_identical_bytes_keeps_the_id_and_the_items_own_fingerprint_in_step()
-{
+async fn adding_two_paths_with_identical_bytes_keeps_both_and_the_id_in_step() {
     init_logging();
     let dir = TempDir::new().unwrap();
     let key = SecretKey::generate();
@@ -323,7 +318,7 @@ async fn adding_two_paths_with_identical_bytes_keeps_the_id_and_the_items_own_fi
             "library.add",
             Some(json!({
                 "kind": "ebook",
-                "files": [&first, &second],
+                "files": [&first, &second, &first],
                 "title": "Dune",
             })),
         )
@@ -333,10 +328,11 @@ async fn adding_two_paths_with_identical_bytes_keeps_the_id_and_the_items_own_fi
 
     let item = runtime.catalogue().item(item_id).await.unwrap().unwrap();
     assert_eq!(
-        item.files.len(),
-        1,
-        "one blob, hashed twice under two names, is one file entry"
+        item.files.keys().collect::<Vec<_>>(),
+        ["copy-one.epub", "copy-two.epub"],
+        "one blob under two names is two files, and one path twice is one"
     );
+    assert_eq!(item.blobs().len(), 1);
     assert_eq!(
         item.fingerprint(),
         Some(item_id),
@@ -357,9 +353,8 @@ async fn adding_two_paths_with_identical_bytes_keeps_the_id_and_the_items_own_fi
 /// catalogue is a shared document and another member's build can write what
 /// this one refuses.
 ///
-/// **Keyed on the blob, not the name.** The same file named twice is one
-/// entry and stays legal — that is
-/// [`adding_two_paths_with_identical_bytes_keeps_the_id_and_the_items_own_fingerprint_in_step`]
+/// **The same file named twice is one file** and stays legal — that is
+/// [`adding_two_paths_with_identical_bytes_keeps_both_and_the_id_in_step`]
 /// above, which this must not break.
 ///
 /// **Mutation check:** deleting the guard makes this pass with `created`

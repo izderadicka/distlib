@@ -29,11 +29,11 @@ fn an_item(seed: u8, size_bytes: u64) -> Item {
     Item {
         title: Some(format!("item {seed}")),
         files: BTreeMap::from([(
-            ContentHash::from_bytes([seed; 32]),
+            format!("{seed}.epub"),
             FileRecord {
+                blob: ContentHash::from_bytes([seed; 32]),
                 format: "epub".to_owned(),
                 size: size_bytes,
-                filename: format!("{seed}.epub"),
                 seq: None,
                 disc: None,
                 title: None,

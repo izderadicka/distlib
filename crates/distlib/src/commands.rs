@@ -17,8 +17,8 @@ use distlib_consensus::{
     MemberProfile, MemberRecord, MembershipNode, MembershipState, StateMachineStore,
 };
 use distlib_core::{
-    BookmarkId, Config, ContentHash, CoreMember, DataDir, ItemId, MemberId, NodeAddr, RelayMode,
-    TaskId, Ticket, WishId,
+    BookmarkId, Config, CoreMember, DataDir, ItemId, MemberId, NodeAddr, RelayMode, TaskId, Ticket,
+    WishId,
     identity::{create_secret_key, load_or_create_secret_key, load_secret_key, member_id},
     token,
 };
@@ -888,10 +888,10 @@ fn print_item_availability(found: &Value, names: &MemberNames) {
 fn print_item_files(files: &Value) {
     let files = files.as_object();
     println!("files       {}", files.map_or(0, serde_json::Map::len));
-    for (blob, file) in files.into_iter().flatten() {
+    for (filename, file) in files.into_iter().flatten() {
         println!(
-            "  {blob}  {} ({} bytes)",
-            file["filename"].as_str().unwrap_or("?"),
+            "  {}  {filename} ({} bytes)",
+            file["blob"].as_str().unwrap_or("?"),
             file["size"].as_u64().unwrap_or(0)
         );
     }
@@ -1184,7 +1184,7 @@ pub async fn download(
     paths: &Paths,
     item_id: ItemId,
     dest: &std::path::Path,
-    file: Option<ContentHash>,
+    file: Option<String>,
 ) -> Result<()> {
     // Canonicalised for the same reason `add` canonicalises its files: the
     // API is loopback, so this is the node's machine too, but it is not the

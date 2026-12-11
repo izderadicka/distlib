@@ -302,15 +302,15 @@ async fn a_destination_is_checked_for_the_size_the_store_holds() {
     std::fs::write(&path, vec![7; 600]).unwrap();
     let hash = runtime.catalogue().add_file(&path).await.unwrap().hash;
     let declared = FileRecord {
+        blob: hash,
         format: "epub".into(),
         size: 0,
-        filename: "book.epub".into(),
         seq: None,
         disc: None,
         title: None,
         duration: None,
     };
-    let mut item = Item::of_files([(hash, declared)].into()).unwrap();
+    let mut item = Item::of_files([("book.epub".to_owned(), declared)].into()).unwrap();
     item.title = Some("Declared empty".into());
     runtime
         .blobs()

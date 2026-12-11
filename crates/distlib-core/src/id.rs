@@ -259,9 +259,8 @@ impl ItemId {
     /// prevents cross-version collisions — the length prefix never was.
     /// Recorded as P0-7 in `docs/plan-deltas.md`.
     ///
-    /// Callers pass a set: the catalogue keys files by blob hash, so duplicates
-    /// cannot occur. Duplicates are hashed as given rather than silently
-    /// collapsed, since a caller with duplicates has a bug worth surfacing.
+    /// A hash given twice is hashed twice: an item's two files may share
+    /// their bytes (C63), and are still two files.
     pub fn from_content_hashes(hashes: &[[u8; 32]]) -> Self {
         let mut sorted: Vec<&[u8; 32]> = hashes.iter().collect();
         sorted.sort_unstable();

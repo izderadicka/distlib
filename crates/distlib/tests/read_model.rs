@@ -52,11 +52,11 @@ fn an_item(seed: u8, title: &str) -> Item {
         lang: Some("en".to_owned()),
         description: Some("A desert planet, and the spice.".to_owned()),
         files: BTreeMap::from([(
-            ContentHash::from_bytes([seed; 32]),
+            format!("{title}.mp3"),
             FileRecord {
+                blob: ContentHash::from_bytes([seed; 32]),
                 format: "mp3".to_owned(),
                 size: 1_234_567,
-                filename: format!("{title}.mp3"),
                 seq: Some(1),
                 disc: None,
                 title: Some(format!("{title}, chapter one")),

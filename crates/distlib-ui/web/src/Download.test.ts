@@ -120,6 +120,24 @@ describe("downloading an item", () => {
     expect(button().disabled).toBe(false);
   });
 
+  it("lists two files written from the same bytes as two files", async () => {
+    const silence = "a".repeat(64);
+    tasks[7] = {
+      ...finished(7),
+      files: [
+        { file: silence, filename: "02.mp3", path: "/data/downloads/02.mp3", from: "network" },
+        { file: silence, filename: "05.mp3", path: "/data/downloads/05.mp3", from: "store" },
+      ],
+    } as TaskState;
+    const { events } = open();
+    await fireEvent.click(button());
+
+    events.tell(ending("download.finished", 7));
+
+    await screen.findByText("/data/downloads/02.mp3");
+    expect(screen.getByText("/data/downloads/05.mp3")).toBeTruthy();
+  });
+
   it("says why it failed, and can be asked again", async () => {
     tasks[7] = { ...finished(7), state: "failed", error: "nobody could provide c2.mp3" } as TaskState;
     const { events } = open();

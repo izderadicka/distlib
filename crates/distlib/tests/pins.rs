@@ -336,7 +336,7 @@ async fn add_a_book(node: &Node, dir: &Path, title: &str, size: usize) -> (ItemI
         .await;
     let item: ItemId = serde_json::from_value(added["item_id"].clone()).unwrap();
     let stored = node.runtime.catalogue().item(item).await.unwrap().unwrap();
-    (item, *stored.files.keys().next().unwrap())
+    (item, stored.files.values().next().unwrap().blob)
 }
 
 /// **A custodian fetches unasked, and lets go only once the item has its
@@ -437,7 +437,7 @@ async fn a_stray_file_list_changes_nothing_a_custodian_keeps() {
     write_a_stray_list(&other, item, &[&custodian, &founder]).await;
     for node in [&custodian, &founder] {
         let stored = node.runtime.store().item(item).await.unwrap().unwrap();
-        assert_eq!(stored.item.files.keys().collect::<Vec<_>>(), [&file]);
+        assert_eq!(stored.item.blobs(), [file].into());
         assert_eq!(
             stored.creator, founder.id,
             "the stray's writer added nothing"
@@ -512,11 +512,11 @@ async fn write_a_stray_list(writer: &Node, item: ItemId, readers: &[&Node]) {
         .item
         .files;
     files.insert(
-        ContentHash::from_bytes([9; 32]),
+        "stray.epub".to_owned(),
         FileRecord {
+            blob: ContentHash::from_bytes([9; 32]),
             format: "epub".to_owned(),
             size: 1,
-            filename: "stray.epub".to_owned(),
             seq: None,
             disc: None,
             title: None,

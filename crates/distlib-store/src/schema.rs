@@ -30,7 +30,7 @@
 /// Kept in SQLite's `PRAGMA user_version` and in the index directory's
 /// `VERSION` file, because each half can be opened, and so has to be judged,
 /// on its own.
-pub const READ_MODEL_VERSION: u32 = 10;
+pub const READ_MODEL_VERSION: u32 = 11;
 
 /// Run on every connection, before anything else.
 ///
@@ -67,17 +67,18 @@ CREATE TABLE IF NOT EXISTS items (
     creator       TEXT    NOT NULL
 ) STRICT;
 
+-- By name: two files of an item may share a blob (C63).
 CREATE TABLE IF NOT EXISTS item_files (
     item     TEXT    NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    filename TEXT    NOT NULL,
     blob     TEXT    NOT NULL,
     format   TEXT    NOT NULL,
     size     INTEGER NOT NULL,
-    filename TEXT    NOT NULL,
     seq      INTEGER,
     disc     INTEGER,
     title    TEXT,
     duration INTEGER,
-    PRIMARY KEY (item, blob)
+    PRIMARY KEY (item, filename)
 ) STRICT;
 
 -- Which items a blob is part of, which the primary key cannot answer: it

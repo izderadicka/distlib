@@ -57,10 +57,6 @@ fn item_id() -> impl Strategy<Value = ItemId> {
     any::<[u8; 32]>().prop_map(ItemId::from_bytes)
 }
 
-fn content_hash() -> impl Strategy<Value = ContentHash> {
-    any::<[u8; 32]>().prop_map(ContentHash::from_bytes)
-}
-
 fn kind() -> impl Strategy<Value = ItemKind> {
     prop_oneof![
         Just(ItemKind::Ebook),
@@ -70,25 +66,27 @@ fn kind() -> impl Strategy<Value = ItemKind> {
     ]
 }
 
+/// A file record whose blob is one of three, so two files of an item often
+/// share one (C63).
 fn file_record() -> impl Strategy<Value = FileRecord> {
     (
+        (0u8..3).prop_map(|seed| ContentHash::from_bytes([seed; 32])),
         text(),
         any::<u64>(),
-        text(),
         any::<Option<u32>>(),
         any::<Option<u32>>(),
         proptest::option::of(text()),
         any::<Option<u64>>(),
     )
         .prop_map(
-            |(format, size, filename, seq, disc, title, duration)| FileRecord {
+            |(blob, format, size, seq, disc, title, duration)| FileRecord {
+                blob,
                 format,
                 // SQLite's only integer is signed, so a size past `i64::MAX` is
                 // refused rather than wrapped. Nothing that size exists; the
                 // generator stays inside what can be stored so the property is
                 // about the encoding rather than about the refusal.
                 size: size >> 1,
-                filename,
                 seq,
                 disc,
                 title,
@@ -113,7 +111,7 @@ fn item() -> impl Strategy<Value = Item> {
         any::<Option<i32>>(),
         proptest::option::of(text()),
         proptest::option::of(text()),
-        proptest::collection::btree_map(content_hash(), file_record(), 0..4),
+        proptest::collection::btree_map(text(), file_record(), 0..4),
     )
         .prop_map(
             |(id, kind, title, authors, genres, series, year, lang, description, files)| Item {
@@ -286,8 +284,8 @@ proptest! {
         })?;
     }
 
-    /// What each member added is the size of the files of each item it
-    /// created.
+    /// What each member added is the size of the blobs of each item it
+    /// created, a blob two of its files share counted once (C63).
     #[test]
     fn added_bytes_are_the_files_of_each_item_a_member_created(
         items in distinct_items(0..5),
@@ -299,7 +297,7 @@ proptest! {
                 for file in stored.item.files.values_mut() {
                     file.size >>= 20;
                 }
-                let size: u64 = stored.item.files.values().map(|file| file.size).sum();
+                let size: u64 = stored.item.blob_sizes().values().sum();
                 // An item with no files adds nothing, not a zero.
                 if !stored.item.files.is_empty() {
                     *expected.entry(stored.creator).or_default() += size;
@@ -443,11 +441,11 @@ async fn an_item_whose_content_went_away_loses_the_field() {
             title: Some("Dune".to_owned()),
             kind: Some(ItemKind::Ebook),
             files: BTreeMap::from([(
-                blob,
+                "dune.epub".to_owned(),
                 FileRecord {
+                    blob,
                     format: "epub".to_owned(),
                     size: 1024,
-                    filename: "dune.epub".to_owned(),
                     seq: None,
                     disc: None,
                     title: None,
@@ -777,9 +775,9 @@ async fn a_store_of_another_version_is_started_afresh() {
 /// An item with one file, `blob`, as the projection would write it.
 fn with_file(id: ItemId, blob: ContentHash) -> StoredItem {
     let file = FileRecord {
+        blob,
         format: "epub".to_owned(),
         size: 10,
-        filename: "book.epub".to_owned(),
         seq: None,
         disc: None,
         title: None,
@@ -787,7 +785,7 @@ fn with_file(id: ItemId, blob: ContentHash) -> StoredItem {
     };
     StoredItem {
         item: Item {
-            files: BTreeMap::from([(blob, file)]),
+            files: BTreeMap::from([("book.epub".to_owned(), file)]),
             ..Item::new(id)
         },
         ratings: BTreeMap::new(),
@@ -942,11 +940,11 @@ async fn an_items_file_is_told_apart_from_a_stranger_and_names_its_item() {
         .upsert_item(StoredItem {
             item: Item {
                 files: BTreeMap::from([(
-                    file,
+                    "dune.epub".to_owned(),
                     FileRecord {
+                        blob: file,
                         format: "epub".to_owned(),
                         size: 1024,
-                        filename: "dune.epub".to_owned(),
                         seq: None,
                         disc: None,
                         title: None,

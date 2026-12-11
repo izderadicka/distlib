@@ -40,15 +40,15 @@ pub fn listed_item(n: u32) -> Item {
     let mut hash = [0; 32];
     hash[..4].copy_from_slice(&n.to_le_bytes());
     let file = FileRecord {
+        blob: ContentHash::from_bytes(hash),
         format: "epub".to_owned(),
         size: 1,
-        filename: format!("{n}.epub"),
         seq: None,
         disc: None,
         title: None,
         duration: None,
     };
-    Item::of_files(BTreeMap::from([(ContentHash::from_bytes(hash), file)])).expect("one file")
+    Item::of_files(BTreeMap::from([(format!("{n}.epub"), file)])).expect("one file")
 }
 
 /// Waits until a stopped runtime has let go of every database in `data_dir`.

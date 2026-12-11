@@ -777,12 +777,7 @@ impl Keeper {
             tracing::debug!(item = %item_id, ?reason, "not in the read model; nothing kept");
             return Ok(());
         };
-        let files: Vec<(ContentHash, u64)> = stored
-            .item
-            .files
-            .iter()
-            .map(|(hash, file)| (*hash, file.size))
-            .collect();
+        let files: Vec<(ContentHash, u64)> = stored.item.blob_sizes().into_iter().collect();
         for (hash, _) in &files {
             self.blobs.keep(reason, item_id, *hash).await?;
         }

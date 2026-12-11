@@ -65,16 +65,17 @@ pub struct StoredItem {
 }
 
 impl StoredItem {
-    /// The item as custody sees it: its creator, and all of its files' size.
+    /// The item as custody sees it: its creator, and the size of its blobs,
+    /// a blob two files share counted once.
     pub fn custody_item(&self) -> CustodyItem {
         CustodyItem {
             item: self.item.id,
             creator: self.creator,
             size_bytes: self
                 .item
-                .files
+                .blob_sizes()
                 .values()
-                .fold(0, |total, file| total.saturating_add(file.size)),
+                .fold(0, |total, size| total.saturating_add(*size)),
         }
     }
 }
@@ -484,11 +485,11 @@ impl Store {
         self.read(|conn| {
             // `TOTAL` rather than `SUM`, which fails on an overflow: one absurd
             // size written by one member must not stop every node's custody.
-            let mut statement = conn.prepare(
-                "SELECT items.id, items.creator, TOTAL(item_files.size) FROM items \
-                 LEFT JOIN item_files ON item_files.item = items.id \
-                 GROUP BY items.id ORDER BY items.id",
-            )?;
+            let mut statement = conn.prepare(&format!(
+                "SELECT items.id, items.creator, TOTAL(blobs.size) FROM items \
+                 LEFT JOIN ({ITEM_BLOBS}) blobs ON blobs.item = items.id \
+                 GROUP BY items.id ORDER BY items.id"
+            ))?;
             let items = statement
                 .query_map([], |row| {
                     Ok(CustodyItem {
@@ -504,17 +505,18 @@ impl Store {
         .await
     }
 
-    /// The content each member added (phase 5's D8): the sizes of the files
-    /// of each item it created, so a file in two items counts twice. Members
-    /// that added nothing are left out.
+    /// The content each member added (phase 5's D8): the sizes of the blobs
+    /// of each item it created, so a blob in two items counts twice, and two
+    /// files of one item sharing it once. Members that added nothing are left
+    /// out.
     pub async fn added_bytes(&self) -> Result<BTreeMap<MemberId, u64>> {
         self.read(|conn| {
             // `TOTAL`, as in `custody_items`: one absurd size must not fail it.
-            let mut statement = conn.prepare(
-                "SELECT items.creator, TOTAL(item_files.size) FROM items \
-                 JOIN item_files ON item_files.item = items.id \
-                 GROUP BY items.creator",
-            )?;
+            let mut statement = conn.prepare(&format!(
+                "SELECT items.creator, TOTAL(blobs.size) FROM items \
+                 JOIN ({ITEM_BLOBS}) blobs ON blobs.item = items.id \
+                 GROUP BY items.creator"
+            ))?;
             let added = statement
                 .query_map([], |row| {
                     Ok((identifier(row, 0, "member")?, row.get::<_, f64>(1)? as u64))
@@ -694,8 +696,12 @@ const ITEM_COLUMNS: &str = "id, kind, title, authors, genres, series, series_ind
 
 /// The `item_files` columns, in the order [`files_of`] reads them.
 const FILE_COLUMNS: &[&str] = &[
-    "item", "blob", "format", "size", "filename", "seq", "disc", "title", "duration",
+    "item", "filename", "blob", "format", "size", "seq", "disc", "title", "duration",
 ];
+
+/// Each item's blobs, each once with its size, as [`Item::blob_sizes`] gives
+/// them: two files of an item may share a blob (C63).
+const ITEM_BLOBS: &str = "SELECT item, blob, MAX(size) AS size FROM item_files GROUP BY item, blob";
 
 /// A table whose rows belong to one key, in its first column: an item's
 /// files, ratings, reviews and bookmarks, a wish's entries and comments.
@@ -833,13 +839,13 @@ fn upsert_item(tx: &Transaction<'_>, stored: &StoredItem) -> rusqlite::Result<Up
         ],
     )?;
 
-    FILES.replace(tx, &id, &item.files, |insert, (blob, file)| {
+    FILES.replace(tx, &id, &item.files, |insert, (filename, file)| {
         insert.execute(params![
             id,
-            blob.to_string(),
+            filename,
+            file.blob.to_string(),
             file.format,
             file.size,
-            file.filename,
             file.seq,
             file.disc,
             file.title,
@@ -864,7 +870,7 @@ fn upsert_item(tx: &Transaction<'_>, stored: &StoredItem) -> rusqlite::Result<Up
 fn files_of(
     conn: &Connection,
     only: Option<ItemId>,
-) -> rusqlite::Result<BTreeMap<ItemId, BTreeMap<ContentHash, FileRecord>>> {
+) -> rusqlite::Result<BTreeMap<ItemId, BTreeMap<String, FileRecord>>> {
     let (sql, params) = select_item_rows(
         &format!("{} FROM item_files", FILE_COLUMNS.join(", ")),
         only,
@@ -872,12 +878,12 @@ fn files_of(
     let mut statement = conn.prepare(&sql)?;
     let mut rows = statement.query(rusqlite::params_from_iter(params))?;
 
-    let mut grouped: BTreeMap<ItemId, BTreeMap<ContentHash, FileRecord>> = BTreeMap::new();
+    let mut grouped: BTreeMap<ItemId, BTreeMap<String, FileRecord>> = BTreeMap::new();
     while let Some(row) = rows.next()? {
         let record = FileRecord {
-            format: row.get(2)?,
-            size: row.get(3)?,
-            filename: row.get(4)?,
+            blob: identifier(row, 2, "blob")?,
+            format: row.get(3)?,
+            size: row.get(4)?,
             seq: row.get(5)?,
             disc: row.get(6)?,
             title: row.get(7)?,
@@ -886,7 +892,7 @@ fn files_of(
         grouped
             .entry(identifier(row, 0, "item")?)
             .or_default()
-            .insert(identifier(row, 1, "blob")?, record);
+            .insert(row.get(1)?, record);
     }
     Ok(grouped)
 }
@@ -895,7 +901,7 @@ fn files_of(
 /// ratings and reviews. Read for every item, or for just one, in one query
 /// per table, and handed to each item as it is read.
 struct ItemDetails {
-    files: BTreeMap<ItemId, BTreeMap<ContentHash, FileRecord>>,
+    files: BTreeMap<ItemId, BTreeMap<String, FileRecord>>,
     ratings: BTreeMap<ItemId, BTreeMap<MemberId, Rating>>,
     reviews: BTreeMap<ItemId, BTreeMap<MemberId, Review>>,
 }

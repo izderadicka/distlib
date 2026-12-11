@@ -167,7 +167,7 @@ async fn a_member_below_the_minimum_pledge_browses_but_takes_no_content() {
     let item = serde_json::from_value(added["item_id"].clone()).unwrap();
     until_projected(&runtimes[0], item, 1, "the founder").await;
     let stored = runtimes[0].store().item(item).await.unwrap().unwrap();
-    let file = *stored.item.files.keys().next().unwrap();
+    let file = stored.item.files.values().next().unwrap().blob;
 
     until_projected(&runtimes[1], item, 1, "the member at pledge 0").await;
     let refused = member

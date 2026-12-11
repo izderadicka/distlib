@@ -104,16 +104,17 @@ async fn a_collection_pass_keeps_what_was_added_downloaded_and_synced() {
         .await
         .unwrap();
     let item: ItemId = serde_json::from_value(added["item_id"].clone()).unwrap();
-    let file = *alice
+    let file = alice
         .catalogue()
         .item(item)
         .await
         .unwrap()
         .unwrap()
         .files
-        .keys()
+        .values()
         .next()
-        .unwrap();
+        .unwrap()
+        .blob;
     until_projected(&bob, item, 1, "bob").await;
     let dest = dir.path().join("bob-downloads");
     std::fs::create_dir_all(&dest).unwrap();
