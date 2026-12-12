@@ -8,6 +8,7 @@ use distlib::{
     cli::{AdminCommand, Cli, Command, CoreCommand, WishCommand},
     commands::{self, AddArgs, Paths},
 };
+use distlib_consensus::RaftStopped;
 use distlib_core::DataDir;
 use tracing_subscriber::EnvFilter;
 
@@ -28,7 +29,16 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Command::Init { force } => commands::init(&paths, force),
-        Command::Run { found_group } => commands::run(&paths, found_group).await,
+        Command::Run { found_group } => {
+            let ran = commands::run(&paths, found_group).await;
+            if let Err(error) = &ran
+                && error.is::<RaftStopped>()
+            {
+                eprintln!("Error: {error:?}");
+                std::process::exit(commands::EXIT_RESTART_ME);
+            }
+            ran
+        }
         Command::Whoami => commands::whoami(&paths).await,
         Command::Admit { member, name } => commands::admit(&paths, member, name).await,
         Command::Expel {

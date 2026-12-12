@@ -14,7 +14,7 @@ use distlib_api::{
     tasks::{Downloaded, Outcome, Source},
 };
 use distlib_consensus::{
-    MemberProfile, MemberRecord, MembershipNode, MembershipState, StateMachineStore,
+    MemberProfile, MemberRecord, MembershipNode, MembershipState, RaftStopped, StateMachineStore,
 };
 use distlib_core::{
     BookmarkId, Config, CoreMember, DataDir, ItemId, MemberId, NodeAddr, RelayMode, TaskId, Ticket,
@@ -143,6 +143,8 @@ pub async fn run(paths: &Paths, found_group: bool) -> Result<()> {
             "the node stopped: restart it once what made the store fail, a full disk say, is \
              put right",
         )),
+        Stopped::RaftGone(stopped) => Err(anyhow::Error::new(*stopped)
+            .context("the node stopped: restart it, and its raft is built again from its log")),
     }
 }
 
@@ -232,6 +234,12 @@ fn spawn_reporters(runtime: &Runtime) -> [tokio::task::JoinHandle<()>; 2] {
     ]
 }
 
+/// The exit status of a node that stopped so that it can be restarted:
+/// `EX_TEMPFAIL`. Distinct from the plain failure of an expelled node or a
+/// failed store, which a restart does not help, so that a supervisor can
+/// restart this one alone (`RestartForceExitStatus=75` under systemd).
+pub const EXIT_RESTART_ME: i32 = 75;
+
 /// Why a running node stops.
 enum Stopped {
     /// The operator asked it to.
@@ -242,10 +250,13 @@ enum Stopped {
     /// A node whose store no longer writes would run on announcing what it
     /// cannot serve; one that is down is seen as down (6e-0).
     StoreFailed(Arc<StoreFailed>),
+    /// A voter whose consensus is gone would run on never answering; a
+    /// restart builds it again (C70).
+    RaftGone(Box<RaftStopped>),
 }
 
-/// Waits for the operator to stop the node, the group to expel it, or one
-/// of its stores to fail for good.
+/// Waits for the operator to stop the node, the group to expel it, one of its
+/// stores to fail for good, or its Raft to stop.
 async fn wait_for_a_reason_to_stop(stop: &mut StopSignals, runtime: &Runtime) -> Stopped {
     tokio::select! {
         signal = stop.requested() => {
@@ -255,6 +266,7 @@ async fn wait_for_a_reason_to_stop(stop: &mut StopSignals, runtime: &Runtime) ->
         }
         () = runtime.node().expelled() => Stopped::Expelled,
         failure = runtime.store_failed() => Stopped::StoreFailed(failure),
+        stopped = runtime.node().raft_stopped() => Stopped::RaftGone(Box::new(stopped)),
     }
 }
 

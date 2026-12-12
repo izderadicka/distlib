@@ -21,8 +21,8 @@ use distlib_net::{
 use iroh::{Endpoint, SecretKey};
 use iroh_gossip::{net::GOSSIP_ALPN, net::Gossip};
 use openraft::{
-    Config, Raft, RaftNetworkFactory, ServerState,
-    error::{ClientWriteError, RaftError},
+    Config, Raft, RaftMetrics, RaftNetworkFactory, ServerState,
+    error::{ClientWriteError, Fatal, RaftError},
 };
 use redb::Database;
 use tokio::{sync::watch, task::JoinHandle};
@@ -217,6 +217,13 @@ fn raft_config() -> Config {
 /// Generous: it covers a real election among founders who have to reach each
 /// other over the network, and it only ever runs once per group.
 const LEADERSHIP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// This node's Raft stopped for good while it ran: a panic in openraft's core,
+/// say (C70). A restart builds a new Raft from the same log, so the node
+/// reports it and whoever started the node restarts it.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("this node's raft stopped")]
+pub struct RaftStopped(#[source] Fatal<RawMemberId>);
 
 /// Why a node could not start, or could not commit what it was asked to.
 ///
@@ -641,6 +648,9 @@ pub struct MembershipNode {
     /// has (5d-8). A fact about the node, like `expelled`, so it lives here.
     upgrade_required: watch::Sender<Option<UpgradeRequired>>,
 
+    /// Why this node's Raft stopped for good, once it has.
+    raft_stopped: watch::Sender<Option<RaftStopped>>,
+
     /// The follow loop's wake-up, shared with the gossip listener.
     ///
     /// Held so a follower's own proposal can wake it: the core node that
@@ -731,6 +741,7 @@ impl MembershipNode {
         // here for the life of the node so that `expelled` never observes a
         // closed channel and mistakes it for an answer.
         let (expelled, _) = watch::channel(false);
+        let (raft_stopped, _) = watch::channel(None);
 
         // Configuration, until the log can say better. A follower being
         // promoted replaces this with what the log said, in the moment before
@@ -762,6 +773,7 @@ impl MembershipNode {
             sources: Arc::clone(&sources),
             expelled: expelled.clone(),
             upgrade_required: upgrade_required.clone(),
+            raft_stopped: raft_stopped.clone(),
             listens,
             seat: Seat::empty(),
             trusted,
@@ -808,6 +820,7 @@ impl MembershipNode {
             role: tokio::spawn(serve_role(role).in_current_span()),
             expelled,
             upgrade_required,
+            raft_stopped,
             hints,
         })
     }
@@ -946,6 +959,21 @@ impl MembershipNode {
     /// Watches [`Self::upgrade_required`], for whoever has to act on it.
     pub fn subscribe_upgrade_required(&self) -> watch::Receiver<Option<UpgradeRequired>> {
         self.upgrade_required.subscribe()
+    }
+
+    /// Resolves if this node's Raft stops for good while it votes.
+    ///
+    /// Callers are expected to shut down, as for [`Self::expelled`]: a node
+    /// whose consensus is gone would otherwise run on as a voter that never
+    /// answers.
+    pub async fn raft_stopped(&self) -> RaftStopped {
+        let mut watcher = self.raft_stopped.subscribe();
+        let stopped = watcher
+            .wait_for(Option::is_some)
+            .await
+            .expect("the node holds the sender for as long as it runs")
+            .clone();
+        stopped.expect("waited for until it was set")
     }
 
     /// Resolves if this node discovers it has been expelled from its group.
@@ -1348,6 +1376,7 @@ struct Role {
     sources: SharedSources,
     expelled: watch::Sender<bool>,
     upgrade_required: watch::Sender<Option<UpgradeRequired>>,
+    raft_stopped: watch::Sender<Option<RaftStopped>>,
     listens: gossip::Hints,
     seat: Seat,
     trusted: TrustedCore,
@@ -1358,8 +1387,9 @@ struct Role {
 
 impl Role {
     /// What a seated node runs for as long as it holds `raft`: putting the
-    /// log's core group into effect, and reading the log itself whenever it
-    /// hears from no leader. One task, so that standing down stops both.
+    /// log's core group into effect, reading the log itself whenever it hears
+    /// from no leader, and reporting the Raft stopping for good. One task, so
+    /// that standing down stops all three.
     fn voting(&self, raft: Raft<TypeConfig>) -> impl Future<Output = ()> + use<> {
         let catching = catch_up::catch_up_when_unheard(catch_up::Catching {
             me: self.me,
@@ -1369,9 +1399,10 @@ impl Role {
             sources: Arc::clone(&self.sources),
             catch_up: self.catch_up.clone(),
         });
+        let reporting = report_when_raft_stops(raft.metrics(), self.raft_stopped.clone());
         let enacting = core_group::enact(raft, self.state_machine.clone(), self.network.clone());
         async move {
-            tokio::join!(enacting, catching);
+            tokio::join!(enacting, catching, reporting);
         }
     }
 
@@ -1388,6 +1419,30 @@ impl Role {
             upgrade_required: self.upgrade_required.clone(),
         }
     }
+}
+
+/// Sets `stopped` once the Raft these are the metrics of stops for good, and
+/// ends; ends quietly when it is shut down, by standing down or by the node
+/// stopping.
+///
+/// openraft publishes why its core quit, `Fatal::Stopped` for a shutdown,
+/// before it closes the metrics; a panic closes them with nothing published.
+async fn report_when_raft_stops(
+    mut metrics: watch::Receiver<RaftMetrics<RawMemberId, NodeAddr>>,
+    stopped: watch::Sender<Option<RaftStopped>>,
+) {
+    while metrics.changed().await.is_ok() {
+        if metrics.borrow().running_state.is_err() {
+            break;
+        }
+    }
+    let fatal = match &metrics.borrow().running_state {
+        Err(Fatal::Stopped) => return,
+        Err(fatal) => fatal.clone(),
+        Ok(()) => Fatal::Panicked,
+    };
+    tracing::error!(%fatal, "this node's raft stopped; the node stops so that it can be restarted");
+    stopped.send_replace(Some(RaftStopped(fatal)));
 }
 
 /// Follows the log's answer to "does this node vote", for the life of the node.
@@ -1974,6 +2029,44 @@ mod stale_tests {
 }
 
 #[cfg(test)]
+mod raft_stop_tests {
+    use super::*;
+
+    /// Runs the reporter over `published`, then closes the metrics as
+    /// openraft does when its core quits; answers what was reported.
+    async fn reported_after(published: Option<Fatal<RawMemberId>>) -> Option<RaftStopped> {
+        let (metrics, watched) = watch::channel(RaftMetrics::new_initial(RawMemberId::from(1)));
+        let (stopped, _) = watch::channel(None);
+        let reporting = tokio::spawn(report_when_raft_stops(watched, stopped.clone()));
+        if let Some(fatal) = published {
+            metrics.send_modify(|current| current.running_state = Err(fatal));
+        }
+        drop(metrics);
+        reporting.await.expect("the reporter does not panic");
+        stopped.borrow().clone()
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_is_not_reported() {
+        assert!(reported_after(Some(Fatal::Stopped)).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn metrics_closed_with_nothing_published_are_reported_as_a_panic() {
+        let reported = reported_after(None).await.expect("reported");
+        assert_eq!(reported.0, Fatal::Panicked);
+    }
+
+    #[tokio::test]
+    async fn any_other_fatal_error_is_reported() {
+        let reported = reported_after(Some(Fatal::Panicked))
+            .await
+            .expect("reported");
+        assert_eq!(reported.0, Fatal::Panicked);
+    }
+}
+
+#[cfg(test)]
 mod retirement_tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
@@ -2139,6 +2232,7 @@ mod retirement_tests {
             })),
             expelled: watch::channel(false).0,
             upgrade_required: watch::channel(None).0,
+            raft_stopped: watch::channel(None).0,
             listens: watch::channel(gossip::Hint::MayHaveMissed).1,
             seat: Seat::default(),
             trusted: TrustedCore::default(),

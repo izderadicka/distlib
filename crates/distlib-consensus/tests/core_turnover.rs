@@ -703,10 +703,9 @@ async fn a_node_demoted_before_raft_reached_its_new_seat_stands_down_once_back()
 /// C70: a voter's `raft.redb` put back from an older copy, behind what the
 /// leader knows it acknowledged. The runbook forbids it.
 ///
-/// Today the leader's Raft panics ("follower log reversion is not allowed");
-/// the other two elect a new leader and commit, and the old one needs a restart.
+/// Without openraft's `loosen-follower-log-revert` the leader's Raft panics
+/// ("follower log reversion is not allowed"), and a write through it fails.
 #[tokio::test]
-#[ignore = "C70: openraft 0.9 panics the leader on a follower log reversion"]
 async fn a_voter_restored_from_an_older_raft_db_rejoins_without_breaking_the_group() {
     let mut peers = a_founded_trio().await;
     let leader_id = peers[0]

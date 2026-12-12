@@ -85,7 +85,8 @@ with `distlib add` makes them a new item.
 
 A core node's `raft.redb` holds its Raft log and its vote, and the others rely on both: an older
 copy, or none, can make it vote twice in one term, or hold less of the log than the leader knows
-it acknowledged. **Do not restore a core node from a backup, or start one whose `raft.redb` is
+it acknowledged. The leader survives the second, sending the log again; nothing guards against
+the first. **Do not restore a core node from a backup, or start one whose `raft.redb` is
 gone.** Replace the member instead, while a majority of the core is up:
 
 1. **Admit a replacement**: a new identity, `distlib init` in a new, empty data directory (on
