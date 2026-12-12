@@ -699,3 +699,81 @@ async fn a_node_demoted_before_raft_reached_its_new_seat_stands_down_once_back()
         peer.shutdown().await;
     }
 }
+
+/// C70: a voter's `raft.redb` put back from an older copy, behind what the
+/// leader knows it acknowledged. The runbook forbids it.
+///
+/// Today the leader's Raft panics ("follower log reversion is not allowed");
+/// the other two elect a new leader and commit, and the old one needs a restart.
+#[tokio::test]
+#[ignore = "C70: openraft 0.9 panics the leader on a follower log reversion"]
+async fn a_voter_restored_from_an_older_raft_db_rejoins_without_breaking_the_group() {
+    let mut peers = a_founded_trio().await;
+    let leader_id = peers[0]
+        .node
+        .raft()
+        .and_then(|raft| raft.metrics().borrow().current_leader)
+        .map(|id| MemberId::try_from(id).unwrap())
+        .expect("a founded group has a leader");
+    let leader = peers.remove(peers.iter().position(|peer| peer.id == leader_id).unwrap());
+    // The restored node is a follower: the leader is the one whose memory of
+    // what it acknowledged the restore contradicts.
+    let voter = peers.pop().unwrap();
+    let follower = peers.pop().unwrap();
+
+    let backup = TempDir::new().unwrap();
+    let backup_db = backup.path().join(distlib_consensus::RAFT_DB);
+    let voter_bootstrap = vec![leader.id, follower.id];
+    let voter = voter
+        .restart_in_place_after(voter_bootstrap.clone(), |dir| {
+            std::fs::copy(dir.join(distlib_consensus::RAFT_DB), &backup_db).unwrap();
+        })
+        .await;
+
+    let pledge = |bytes: u64| MembershipEvent::PledgeChanged {
+        member: leader.id,
+        pledge_bytes: bytes,
+    };
+    for round in 1..=5 {
+        let bytes = 100_000_000_000 + round;
+        leader
+            .node
+            .propose(pledge(bytes), &leader.secret)
+            .await
+            .unwrap();
+        wait_for_upto(&voter, PATIENTLY, "the voter to apply the pledge", |m| {
+            m.member(&leader.id)
+                .is_some_and(|record| record.pledge_bytes == bytes)
+        })
+        .await;
+    }
+
+    let voter = voter
+        .restart_in_place_after(voter_bootstrap, |dir| {
+            std::fs::copy(&backup_db, dir.join(distlib_consensus::RAFT_DB)).unwrap();
+        })
+        .await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+
+    let bytes = 200_000_000_000;
+    leader
+        .node
+        .propose(pledge(bytes), &leader.secret)
+        .await
+        .unwrap();
+    for peer in [&leader, &follower, &voter] {
+        wait_for_upto(
+            peer,
+            PATIENTLY,
+            "the group to commit after the restore",
+            |m| {
+                m.member(&leader.id)
+                    .is_some_and(|record| record.pledge_bytes == bytes)
+            },
+        )
+        .await;
+    }
+    for peer in [leader, follower, voter] {
+        peer.shutdown().await;
+    }
+}
