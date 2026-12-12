@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed (#263), 6f-1b (#264), 6f-2 (#265), 6f-3 (#267), 6g-1 (#268), 6g-2 (#269), 6g-3 (#270), 6g-4 (#271), 6g-5 (#272).** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed (#263), 6f-1b (#264), 6f-2 (#265), 6f-3 (#267), 6g-1 (#268), 6g-2 (#269), 6g-3 (#270), 6g-4 (#271), 6g-5 (#272), 6g-6a (#275), 6g-6b.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -25,7 +25,7 @@ catalogue convergence verified by hash.*
 | Multi-node test harness, in-process | **Exists** (`distlib/tests/common`), used since phase 1. |
 | Compose-based chaos | **Not started** — 6h, last. |
 | Cold-start replay and `admin.reindex` | **Exist**; reindex reports done even when items failed to project — 6g. |
-| Backup and restore of the data dir, documented | **Not started** — 6g's runbook, with C65. |
+| Backup and restore of the data dir, documented | **Documented** (6g-6b), with C65; drilled in 6h-2. |
 | Rate limits: blob serving, challenges | **Exist**: node-wide download and upload limits (5b-2b, 5b-2c); `probe_every_secs`. |
 | Rate limits: gossip | **Not started** — 6e (Ivan). |
 | Disk-full handling | **In part**: the storage limit refuses and evicts (5b-3); in-flight bytes and a disk that fills below the limit are not covered — 6e. |
@@ -503,8 +503,13 @@ The PR counts are estimates.
   *Two PRs (P6-22).* **6g-6a**, *done:* [`docs/founding.md`](../founding.md), what to decide
   before founding (the core, the group's settings, fixed for good, the relay mode, one member per
   machine and disk) and founding across machines; [`docs/relays.md`](../relays.md), the three
-  relay modes, what each lets n0 see, and running `iroh-relay` for the group. **6g-6b:** the
-  deployment policy and the restore and upgrade runbook.
+  relay modes, what each lets n0 see, and running `iroh-relay` for the group. **6g-6b**, *done:*
+  [`docs/deployment.md`](../deployment.md), one member per host and disk (D1), the key and token
+  (Windows not enforced: `icacls`), the API behind TLS, the service account (it can import any file
+  it reads), a systemd unit, and a node behind the group's protocol;
+  [`docs/runbook.md`](../runbook.md), backup with `docs/` and `blobs/` together (C65), restore of a
+  follower, catalogue loss with and without peers, finding media by hash, replacing a core node
+  rather than restoring it (C70), upgrade and rollback from backup (D3), quorum lost for good (D4).
 
 ### 6h — §9's acceptance, drills and soak (2 PRs)
 
@@ -525,6 +530,7 @@ The PR counts are estimates.
 | **C67** | **Idle catalogue sync loops once a group outgrows a gossip active view.** C31's sync again asks iroh-docs for a round with `start_sync`, which also joins gossip with the peer and up to five remembered ones; past five neighbours HyParView evicts one to take another, the new neighbour comes up while a round with it runs, and that asks for another sync again. At 9 members a node sees about one such request a second and ten rounds, and its memory grows (6f-1a). | **Fixed** (P6-12): asked for only after a write of this node's; idle network at 9 members fell from 4.4 MB/s to 152 kB/s. |
 | **C68** | **A healed partition can wait for the ten-minute backstop.** Each side's gossip neighbours are its own members, so nothing starts a round across the cut until the catalogue offers every peer again; 490 s at 9 members, 43 s at 24 (6f-1b). | **A later version** (Ivan): ten minutes stands for v1, a sync started when a member comes back online is the candidate. |
 | **C69** | **A write sometimes reaches the whole group only at the ten-minute backstop.** At 24 members, two harness runs of four took 574 s for a 200-book import on one member to reach every node, where the others took 13–15 s; the heal after it took 504 s. Both match the backstop, which points at entries rather than content; it did not reproduce in repeated smaller imports (6f-3). | **Open** — needs a run that catches it with debug logs, before 6h's soak. |
+| **C70** | **A core node restored from a backup may break Raft.** Its `raft.redb` holds its log and vote; an older copy can let it vote twice in one term, and a log shorter than the leader knows it acknowledged trips openraft's log-reversion assertion, which P5-33 found can panic the leader. Reasoned from the code, not observed (6g-6b). | **6h-2's lost-voter drill** tries it; the runbook says to replace a core node, never restore it. A refusal at start (a voter whose store is behind what it recorded elsewhere) is the candidate fix. |
 
 ## Verification
 
