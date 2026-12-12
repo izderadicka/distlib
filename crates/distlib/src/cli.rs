@@ -521,11 +521,8 @@ pub enum CoreCommand {
     /// rather than adding to them: a node that moved is not at both, and an old
     /// address left behind is a path every peer goes on trying.
     ///
-    /// **Adding somebody who does not vote yet does not work yet.** It will be
-    /// proposed, and refused when the last approval lands: a node only serves
-    /// consensus from startup, so promoting one would add a voter that counts
-    /// toward quorum and can never answer. Moving a node that already votes is
-    /// what this command does today.
+    /// A member added to the core starts voting without a restart, once it has
+    /// read the change from the log.
     Set {
         /// The member whose address this is.
         member: MemberId,

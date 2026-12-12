@@ -30,7 +30,7 @@ catalogue convergence verified by hash.*
 | Rate limits: gossip | **Not started** — 6e (Ivan). |
 | Disk-full handling | **In part**: the storage limit refuses and evicts (5b-3); in-flight bytes and a disk that fills below the limit are not covered — 6e. |
 | Graceful shutdown | **Exists**, its order load-bearing (P4-2). |
-| Docs: README, founding guide, relay and DNS guide | **README current** (#240); the guides are 6g. |
+| Docs: README, founding guide, relay and DNS guide | **README current** (#240); founding and relay guides (6g-6a). |
 
 ### Decided in discussion
 
@@ -500,6 +500,11 @@ The PR counts are estimates.
   access, protocol-lagging nodes); and the restore and upgrade runbook — stopped-directory backup,
   `docs/` and blobs together (C65), locating orphaned media and rebuilding names, old-format start,
   rollback from backup (D3).
+  *Two PRs (P6-22).* **6g-6a**, *done:* [`docs/founding.md`](../founding.md), what to decide
+  before founding (the core, the group's settings, fixed for good, the relay mode, one member per
+  machine and disk) and founding across machines; [`docs/relays.md`](../relays.md), the three
+  relay modes, what each lets n0 see, and running `iroh-relay` for the group. **6g-6b:** the
+  deployment policy and the restore and upgrade runbook.
 
 ### 6h — §9's acceptance, drills and soak (2 PRs)
 
