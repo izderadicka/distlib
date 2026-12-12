@@ -454,6 +454,13 @@ The PR counts are estimates.
   entries not reaching some node rather than content; not yet confirmed. Twenty-book imports from five members on a kept group
   never reproduced it.
 
+  *Explained (C69), with debug logs:* caught again in one of two 24-member runs on the release
+  build, 574 s. At the expulsion before the import, every node offered all its peers at once;
+  in that churn node19 took the newcomer as a gossip neighbour and dropped it in the same
+  millisecond, while the newcomer kept node19 as its only neighbour. One-sided, so the newcomer
+  heard no broadcast and logged nothing for 9 min 50 s, until two peers' backstop offers joined
+  it again and it caught up at once. Ivan: ten minutes stands for v1, as for C68 (P6-24).
+
 ### 6g — gate 6: recovery, upgrades and release controls (6 PRs)
 
 - **6g-1 — the alone time survives a restart (C60).** Stored locally and read back at start.
@@ -533,7 +540,7 @@ The PR counts are estimates.
 | **C66** | **Near the floor, admitted downloads can all fail at export.** A download reserves its fetch's bytes, while its export on the same volume is only checked; fetches admitted together fill what is left above `min_free_percent`, and then every export is refused (6e-4). The floor holds | **A later version** (Ivan). A download whose destination is on the blob store's volume reserves its export bytes at admission too. |
 | **C67** | **Idle catalogue sync loops once a group outgrows a gossip active view.** C31's sync again asks iroh-docs for a round with `start_sync`, which also joins gossip with the peer and up to five remembered ones; past five neighbours HyParView evicts one to take another, the new neighbour comes up while a round with it runs, and that asks for another sync again. At 9 members a node sees about one such request a second and ten rounds, and its memory grows (6f-1a). | **Fixed** (P6-12): asked for only after a write of this node's; idle network at 9 members fell from 4.4 MB/s to 152 kB/s. |
 | **C68** | **A healed partition can wait for the ten-minute backstop.** Each side's gossip neighbours are its own members, so nothing starts a round across the cut until the catalogue offers every peer again; 490 s at 9 members, 43 s at 24 (6f-1b). | **A later version** (Ivan): ten minutes stands for v1, a sync started when a member comes back online is the candidate. |
-| **C69** | **A write sometimes reaches the whole group only at the ten-minute backstop.** At 24 members, two harness runs of four took 574 s for a 200-book import on one member to reach every node, where the others took 13–15 s; the heal after it took 504 s. Both match the backstop, which points at entries rather than content; it did not reproduce in repeated smaller imports (6f-3). | **Open** — needs a run that catches it with debug logs, before 6h's soak. |
+| **C69** | **A member can miss every broadcast until the ten-minute backstop.** When a membership change makes every node offer all its peers at once, a gossip neighbour can end up one-sided: the member keeps a neighbour that has dropped it, hears nothing, and catches up only when a backstop offer joins it again. At 24 members a 200-book import reached every node after 574 s in three runs of nine, 13–15 s in the rest (6f-3; explained with debug logs after 6g-6). | **A later version** (Ivan, P6-24): ten minutes stands for v1. The candidate: each node syncs with one random member about once a minute, which also joins it to that member's gossip. |
 | **C70** | **A core node restored from a backup may break Raft.** Its `raft.redb` holds its log and vote; an older copy can let it vote twice in one term, and a log shorter than the leader knows it acknowledged trips openraft's log-reversion assertion, which P5-33 found can panic the leader. Reasoned from the code, not observed (6g-6b). | **6h-2's lost-voter drill** tries it; the runbook says to replace a core node, never restore it. A refusal at start (a voter whose store is behind what it recorded elsewhere) is the candidate fix. |
 
 ## Verification
