@@ -124,6 +124,10 @@ is the config file, with `DISTLIB_*` variables (`docker run -e`) overriding it.
 
 ## Quickstart: found a group
 
+Two nodes on one machine, on loopback. Founding a real group across machines, and the choices
+that cannot be changed afterwards, are in [`docs/founding.md`](docs/founding.md); relays, and
+running your own, in [`docs/relays.md`](docs/relays.md).
+
 Each node keeps everything under a single data directory, so a second node on the same
 machine is just a second `--data-dir`.
 
