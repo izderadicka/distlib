@@ -35,5 +35,26 @@ leaves the group running for a look (`docker compose -p distlib-bench ls`); othe
 containers and their volumes are removed at the end. Relays are off: nodes reach each other
 by the addresses on the compose network.
 
+## Churn (6h-1)
+
+`--churn SECONDS` replaces the measured phases. Every node is admitted, the catalogue is seeded
+and its copies placed, and then, for that long:
+
+- one member at a time, founders included, is stopped for 5–30 s, with a book added on another
+  member meanwhile, and started again;
+- once, halfway, a third of the members, none of the founders, is cut off for `--split`
+  seconds, with a book added on each side.
+
+`--seed` picks the members. Once every node has every book and every item its `replicas`
+copies, the harness compares every node's catalogue, a SHA-256 of all items' summaries, and
+counts each item's holders by member. It prints the result as JSON (`--out` writes it too), and
+exits with 1 unless every catalogue agrees and no item has fewer than `replicas` holders.
+
+```sh
+python3 bench/harness.py --members 10 --churn 3600 --split 60 --out churn.json
+```
+
+Every node runs on one machine, so the holders are independent members, not independent disks.
+
 Numbers from a run are machine-dependent; the recorded ones, and the machine they came from,
 are in `docs/plan-phases/phase-6-hardening-release.md` under 6f-1.
