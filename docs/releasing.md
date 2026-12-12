@@ -38,8 +38,7 @@ Nothing is published unless all of these pass, in the tag's own run, on the tagg
    that is not a prerelease, `latest`.
 2. The GitHub Release: the archives, `SHA256SUMS`, the dependency lists and the audit.
 
-**After the first release**, the GHCR package is private: make it public once, by hand, in
-the package's settings (C23).
+The package is linked to this repository and public like it: nothing to do by hand.
 
 ## When publishing fails
 
@@ -50,6 +49,9 @@ release missing some of its files. Finishing is the same in each case:
    `gh release delete v0.1.0 --yes`.
 2. Re-run the failed job: `gh run rerun <run-id> --failed`, or *Re-run failed jobs* on the
    run's page. Pushing the image again is harmless: the same image, under the same tags.
+
+   The first release's push was refused (`denied`) with nothing wrong in the setup, and went
+   through on the re-run unchanged; try the re-run before looking for a cause.
 
 The image and the built UI are kept for a day. Past that, re-run the whole run
 (`gh run rerun <run-id>`), which builds and checks everything again from the same commit.
