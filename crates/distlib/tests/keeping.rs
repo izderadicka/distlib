@@ -19,7 +19,8 @@ use tempfile::TempDir;
 mod common;
 use common::{
     PLEDGE, api, bound, collecting, config, download, following, found, group_settings,
-    init_logging, pledge, profile, until_a_pass_collects, until_projected, until_released,
+    init_logging, pledge, profile, remove_once_closed, until_a_pass_collects, until_projected,
+    until_released,
 };
 
 /// Long enough for in-process nodes to elect, replicate, reconcile, project
@@ -249,7 +250,7 @@ async fn a_lost_catalogue_does_not_cost_the_only_copy_of_an_items_files() {
     drop(alice);
     until_released(&alices_dir).await;
 
-    std::fs::remove_dir_all(alices_dir.docs_dir()).unwrap();
+    remove_once_closed(&alices_dir.docs_dir()).await;
     for start_count in ["first", "second"] {
         let alice = start().await.unwrap();
         let server = distlib_api::serve(
@@ -297,7 +298,7 @@ async fn a_lost_catalogue_comes_back_from_a_peer_and_the_kept_files_serve_it() {
     bob.shutdown().await;
     drop(bob);
     until_released(&bobs_dir).await;
-    std::fs::remove_dir_all(bobs_dir.docs_dir()).unwrap();
+    remove_once_closed(&bobs_dir.docs_dir()).await;
 
     let bob = Runtime::start(&bob_key, &bobs_config, &bobs_dir)
         .await
