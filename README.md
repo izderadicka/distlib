@@ -126,7 +126,9 @@ is the config file, with `DISTLIB_*` variables (`docker run -e`) overriding it.
 
 Two nodes on one machine, on loopback. Founding a real group across machines, and the choices
 that cannot be changed afterwards, are in [`docs/founding.md`](docs/founding.md); relays, and
-running your own, in [`docs/relays.md`](docs/relays.md).
+running your own, in [`docs/relays.md`](docs/relays.md). Running a node well is
+[`docs/deployment.md`](docs/deployment.md); backing it up, restoring and upgrading it,
+[`docs/runbook.md`](docs/runbook.md).
 
 Each node keeps everything under a single data directory, so a second node on the same
 machine is just a second `--data-dir`.
