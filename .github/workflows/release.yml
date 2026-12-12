@@ -1,14 +1,17 @@
 name: Release
 
-# A tag `v*` makes a release: the web UI built once, a binary for each of the
-# three platforms CI tests with the UI embedded, each started on its own and
-# checked to serve that UI, the Docker image built and checked the same way,
-# the dependencies listed and audited — and only once all of that has passed,
-# the binaries, that list and the audit attached to a GitHub Release and the
-# image pushed to GHCR.
+# A tag `v*` makes a release: the full CI on the tagged commit, the web UI
+# built once, a binary for each of the three platforms CI tests with the UI
+# embedded, each started on its own and checked to serve that UI, the Docker
+# image built and checked the same way, the dependencies listed and audited
+# with no advisory exception past its expiry — and only once all of that has
+# passed, the image pushed to GHCR and then the binaries, that list and the
+# audit attached to a GitHub Release. docs/releasing.md says how to cut one
+# and how to finish one whose publishing failed.
 #
 # A pull request that changes how releases are made runs all of it except the
-# publishing, and so can a run started by hand.
+# full CI, which it runs anyway, and the publishing; so can a run started by
+# hand.
 on:
   push:
     tags: ["v*"]
@@ -19,6 +22,7 @@ on:
       - .dockerignore
       - scripts/check-ui.sh
       - scripts/smoke-test.sh
+      - scripts/check-audit-expiry.sh
       - .cargo/audit.toml
   workflow_dispatch:
 
@@ -32,6 +36,15 @@ env:
   VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'dev' }}
 
 jobs:
+  ci:
+    # The exact commit being released, every platform and every test.
+    name: ci
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+      pull-requests: read
+
   ui:
     name: ui (build)
     runs-on: ubuntu-latest
@@ -164,6 +177,7 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version-file: crates/distlib-ui/web/.nvmrc
+      - run: scripts/check-audit-expiry.sh
       - name: Inventory and audit
         run: |
           mkdir out
@@ -182,15 +196,39 @@ jobs:
           retention-days: 7
 
   publish:
+    # The image first: a GitHub Release is what people see, so it is made
+    # last, once everything it announces is out.
     name: publish
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [binaries, docker, audit]
+    needs: [ci, binaries, docker, audit]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
       packages: write
+    env:
+      # A version with a suffix (`v0.1.0-rc.1`) is a prerelease: marked so,
+      # and `latest` is left where it was.
+      PRERELEASE: ${{ contains(github.ref_name, '-') }}
     steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: docker-image
+      - name: Push the image to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker load < distlib-image.tar.gz
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          tags=("${GITHUB_REF_NAME#v}")
+          if [[ "$PRERELEASE" != true ]]; then
+            tags+=(latest)
+          fi
+          for tag in "${tags[@]}"; do
+            docker tag distlib:release "$image:$tag"
+            docker push "$image:$tag"
+          done
       - uses: actions/download-artifact@v4
         with:
           pattern: binary-*
@@ -211,18 +249,5 @@ jobs:
             --title "distlib $GITHUB_REF_NAME" \
             --generate-notes \
             --verify-tag \
+            --prerelease="$PRERELEASE" \
             ./*
-      - uses: actions/download-artifact@v4
-        with:
-          name: docker-image
-      - name: Push the image to GHCR
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          docker load < distlib-image.tar.gz
-          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          for tag in "${GITHUB_REF_NAME#v}" latest; do
-            docker tag distlib:release "$image:$tag"
-            docker push "$image:$tag"
-          done

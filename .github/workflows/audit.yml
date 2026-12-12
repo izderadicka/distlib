@@ -3,7 +3,8 @@ name: Audit
 # Dependency advisories (6c, #242's gate 2). On every pull request, on master
 # and once a week, so an advisory published against an unchanged lockfile is
 # seen too:
-# - the Rust tree, warnings included, less `.cargo/audit.toml`'s exceptions;
+# - the Rust tree, warnings included, less `.cargo/audit.toml`'s exceptions,
+#   none of them past its expiry;
 # - what ships in the browser bundle (`dependencies` in the UI's package.json).
 # The UI's build and test tools never ship and run only in CI on our own code;
 # the weekly run audits them as well, so an advisory there is triaged without
@@ -35,6 +36,7 @@ jobs:
         with:
           tool: cargo-audit
       - run: cargo audit --deny warnings
+      - run: scripts/check-audit-expiry.sh
 
   npm:
     name: npm audit
