@@ -28,8 +28,8 @@ use tempfile::TempDir;
 
 mod common;
 use common::{
-    api, bound, config, group_settings, init_logging, listed_item, profile, until, until_heard,
-    until_released, until_within,
+    api, bound, config, group_settings, init_logging, listed_item, profile, remove_once_closed,
+    until, until_heard, until_released, until_within,
 };
 
 /// One item, with enough of §5.2 filled in that a dropped column shows up.
@@ -244,7 +244,7 @@ async fn a_read_model_that_was_lost_is_rebuilt_from_the_document() {
 
     let bobs_dir = DataDir::new(dir.path().join("bob"));
     assert!(bobs_dir.db_dir().exists(), "bob had a read model to delete");
-    std::fs::remove_dir_all(bobs_dir.db_dir()).unwrap();
+    remove_once_closed(&bobs_dir.db_dir()).await;
 
     let bob = Runtime::start(&bob_key, &config, &bobs_dir).await.unwrap();
     agree_on(&bob, &alice, 2, "after the read model is deleted").await;
@@ -284,8 +284,8 @@ async fn an_item_whose_content_the_sweep_fetched_is_projected_whole() {
     drop(bob);
     until_released(&DataDir::new(dir.path().join("bob"))).await;
     let bobs_dir = DataDir::new(dir.path().join("bob"));
-    std::fs::remove_dir_all(bobs_dir.db_dir()).unwrap();
-    std::fs::remove_dir_all(bobs_dir.blobs_dir()).unwrap();
+    remove_once_closed(&bobs_dir.db_dir()).await;
+    remove_once_closed(&bobs_dir.blobs_dir()).await;
 
     let bob = Runtime::start(&bob_key, &config, &bobs_dir).await.unwrap();
     bob.catalogue().ready().await;
@@ -345,7 +345,7 @@ async fn a_search_index_that_was_lost_is_rebuilt_from_the_document() {
         bobs_dir.index_dir().exists(),
         "bob had a search index to delete"
     );
-    std::fs::remove_dir_all(bobs_dir.index_dir()).unwrap();
+    remove_once_closed(&bobs_dir.index_dir()).await;
 
     let bob = Runtime::start(&bob_key, &config, &bobs_dir).await.unwrap();
     agree_on_search(

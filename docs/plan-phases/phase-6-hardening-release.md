@@ -492,7 +492,9 @@ The PR counts are estimates.
   `.cargo/audit.toml` past its expiry, as the weekly audit does. The image is pushed before the
   GitHub Release is made, and [`docs/releasing.md`](../releasing.md) says how to cut a release
   and how to finish one whose publishing failed. A suffixed version is a prerelease and leaves
-  `latest` alone. The first tag is `v0.1.0-rc.1` (Ivan): 6h's drills run on it, `v0.1.0` after.
+  `latest` alone. The first tag is `v0.1.0-rc.1` (Ivan): 6h's drills run on it, `v0.1.0` after. Its first run published nothing:
+  the tag's CI failed on Windows, a test deleting a stopped node's read model while SQLite still
+  held it open; the tests now retry the delete until the files are closed.
 - **6g-6 — the documents.** Founding guide; relay and DNS guide; deployment policy (D1's one member
   per host, Windows key and token ACLs, TLS in front of remote admin, the service account's file
   access, protocol-lagging nodes); and the restore and upgrade runbook — stopped-directory backup,

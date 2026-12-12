@@ -19,7 +19,9 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 mod common;
-use common::{api, config, found_and_settled, init_logging, until, until_released};
+use common::{
+    api, config, found_and_settled, init_logging, remove_once_closed, until, until_released,
+};
 
 const GB: u64 = 1_000_000_000;
 const SETTLE: Duration = Duration::from_secs(5);
@@ -254,7 +256,7 @@ async fn custody_follows_a_read_model_rebuilt_at_a_start() {
     bob.shutdown().await;
     drop(bob);
     until_released(&bobs_dir).await;
-    std::fs::remove_dir_all(bobs_dir.db_dir()).unwrap();
+    remove_once_closed(&bobs_dir.db_dir()).await;
     let bob = Runtime::start(&keys[1], &group_config, &bobs_dir)
         .await
         .unwrap();

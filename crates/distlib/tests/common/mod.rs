@@ -82,6 +82,23 @@ pub async fn until_released(data_dir: &DataDir) {
     .await;
 }
 
+/// Deletes `dir`, a store of a runtime stopped and released, once nothing
+/// holds a file in it open.
+///
+/// [`until_released`] waits for the redb databases only; the read model's
+/// SQLite connections and the search index close a moment later, and Windows
+/// refuses to delete an open file — found on the first release's CI.
+pub async fn remove_once_closed(dir: &Path) {
+    until_within(
+        Duration::from_secs(30),
+        "the stopped runtime's files can be deleted",
+        || async { std::fs::remove_dir_all(dir).map_err(|error| error.to_string()) },
+        Result::is_ok,
+    )
+    .await
+    .expect("answered only once deleted");
+}
+
 /// Logs to this test's output, filtered by `RUST_LOG`.
 ///
 /// CI sets `RUST_LOG`, and nextest shows a test's output only when it fails,
