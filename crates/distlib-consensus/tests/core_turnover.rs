@@ -6,10 +6,13 @@
 
 use std::{collections::BTreeSet, time::Duration};
 
-use distlib_consensus::{Fetched, MemberProfile, MemberlogClient, MembershipEvent};
-use distlib_core::{MemberId, RawMemberId};
+use distlib_consensus::{
+    Fetched, MemberProfile, MemberlogClient, MembershipEvent, StateMachineStore,
+};
+use distlib_core::{MemberId, NodeAddr, RawMemberId};
 use distlib_net::{AddressBook, Directory};
 use iroh::SecretKey;
+use tempfile::TempDir;
 
 mod common;
 use common::{PATIENTLY, Peer, pending_on, until_upto, wait_for, wait_for_upto};
@@ -578,6 +581,121 @@ async fn a_voter_removed_while_shutting_down_stands_down_after_a_restart() {
 
     c.shutdown().await;
     for peer in peers {
+        peer.shutdown().await;
+    }
+}
+
+/// C46, the case that recovers: d reads its promotion and takes a seat, and
+/// the core drops it again before any replication reached it. Staged by
+/// writing d's store up to its promotion and no further, as a crash between
+/// taking the seat and the first replication leaves it. The leader keeps d as
+/// a learner until d says it has retired, so once d is back the demotion is
+/// replicated to it and it follows again. C46 stays open for a leader that
+/// never added d at all.
+#[tokio::test]
+async fn a_node_demoted_before_raft_reached_its_new_seat_stands_down_once_back() {
+    let peers = a_founded_trio().await;
+    let (a, b, c) = (&peers[0], &peers[1], &peers[2]);
+    let key = SecretKey::generate();
+    let id = MemberId::from(key.public());
+    a.node
+        .propose(
+            MembershipEvent::MemberAdded {
+                member: MemberProfile {
+                    member_id: id,
+                    display_name: "d".into(),
+                },
+            },
+            &a.secret,
+        )
+        .await
+        .unwrap();
+    for peer in &peers {
+        wait_for(peer, "d admitted", |m| m.is_member(&id)).await;
+    }
+
+    let proposal = a
+        .node
+        .propose(
+            MembershipEvent::CoreGroupChanged {
+                core: vec![
+                    (a.id, a.addr.clone()),
+                    (b.id, b.addr.clone()),
+                    (c.id, c.addr.clone()),
+                    // d has not started, so it has no address yet.
+                    (id, NodeAddr::default()),
+                ],
+            },
+            &a.secret,
+        )
+        .await
+        .unwrap();
+    b.node
+        .propose(MembershipEvent::Approved { proposal }, &b.secret)
+        .await
+        .unwrap();
+    for peer in &peers {
+        wait_for(peer, "d promoted", |m| m.is_core(&id)).await;
+    }
+    let promoted_at = a.node.membership().changed_at();
+    // Three of the four now, d being core.
+    change_core(a, &[b, c], &[a, b, c]).await;
+    wait_for(a, "d demoted", |m| !m.is_core(&id)).await;
+    // The leader asks a learner it no longer wants every 2 s whether it has
+    // retired; three times over, d has not answered and is still kept.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(
+        nodes_known(a),
+        4,
+        "the leader forgot d before it heard back"
+    );
+
+    let client = MemberlogClient::new(
+        a.node.endpoint().clone(),
+        a.node.connections().clone(),
+        AddressBook::default(),
+        Directory::default(),
+    );
+    let mut events = Vec::new();
+    while events.last().is_none_or(|(index, _)| *index < promoted_at) {
+        let from = events.last().map_or(0, |(index, _)| *index);
+        let Fetched::Entries { events: page, .. } =
+            client.fetch(b.id, &b.addr, from).await.unwrap()
+        else {
+            panic!("b serves the log");
+        };
+        events.extend(page);
+    }
+    events.retain(|(index, _)| *index <= promoted_at);
+    let dir = TempDir::new().unwrap();
+    StateMachineStore::open(dir.path().join(distlib_consensus::RAFT_DB))
+        .unwrap()
+        .apply_followed(promoted_at, &events)
+        .await
+        .unwrap();
+
+    let core = peers.iter().map(|p| (p.id, p.addr.clone())).collect();
+    let d = Peer::start_in_dir(dir, key, peers.iter().map(|p| p.id).collect(), core).await;
+    until_upto(PATIENTLY, "d takes a seat", || d.node.raft().is_some()).await;
+    until_upto(PATIENTLY, "d stands down", || d.node.raft().is_none()).await;
+    a.node
+        .propose(
+            MembershipEvent::PledgeChanged {
+                member: a.id,
+                pledge_bytes: 100_000_000_000,
+            },
+            &a.secret,
+        )
+        .await
+        .unwrap();
+    wait_for_upto(&d, PATIENTLY, "d follows again", |m| {
+        m.member(&a.id)
+            .is_some_and(|record| record.pledge_bytes == 100_000_000_000)
+    })
+    .await;
+
+    d.shutdown().await;
+    for peer in &peers {
         peer.shutdown().await;
     }
 }
