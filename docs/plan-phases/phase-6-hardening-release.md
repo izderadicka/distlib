@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed (#263), 6f-1b (#264), 6f-2 (#265), 6f-3 (#267), 6g-1 (#268), 6g-2 (#269), 6g-3.** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed (#263), 6f-1b (#264), 6f-2 (#265), 6f-3 (#267), 6g-1 (#268), 6g-2 (#269), 6g-3 (#270), 6g-4.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -478,6 +478,12 @@ The PR counts are estimates.
   `a_reindex_names_an_item_that_did_not_project_and_status_counts_it`.
 - **6g-4 — a promotion cancelled before Raft adds the node (C46).** The reproducing test first, then
   the fix if small (see [Decided](#decided-in-discussion)).
+  *Done (P6-20):* the reproducing test passes on the current code. A node demoted after taking its
+  seat and before any replication reached it stands down once back, because the leader keeps it as a
+  learner until it says it has retired. Only a leader that never added it stays stuck, which needs its
+  reconcile pass to fail or lag between the promotion and the demotion; that fix is larger than the
+  bound above, so C46 stays open past v1 (Ivan).
+  `a_node_demoted_before_raft_reached_its_new_seat_stands_down_once_back`.
 - **6g-5 — release controls.** The tag workflow publishes only for a SHA with green full CI and an
   advisory disposition; the image is pushed before the GitHub Release is created, or a failed push
   is reconciled by a documented re-run. First `v*` tag (C23).

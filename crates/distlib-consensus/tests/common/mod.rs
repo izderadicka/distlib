@@ -123,6 +123,16 @@ impl Peer {
         Self::start_in(TempDir::new().unwrap(), secret, bootstrap, core, any_port()).await
     }
 
+    /// Starts a node on a data directory the test has already written to.
+    pub async fn start_in_dir(
+        dir: TempDir,
+        secret: SecretKey,
+        bootstrap: Vec<MemberId>,
+        core: Vec<(MemberId, NodeAddr)>,
+    ) -> Self {
+        Self::start_in(dir, secret, bootstrap, core, any_port()).await
+    }
+
     async fn start_in(
         dir: TempDir,
         secret: SecretKey,
