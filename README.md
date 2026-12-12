@@ -96,6 +96,7 @@ release binary built *before* the UI was keeps the placeholder until
 
 Prebuilt binaries, UI included, for Linux (x86_64), macOS (Apple silicon) and
 Windows (x86_64) are attached to each [GitHub release](https://github.com/izderadicka/distlib/releases).
+How one is made, and finished when publishing fails: [`docs/releasing.md`](docs/releasing.md).
 
 ## Docker
 

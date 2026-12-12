@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed (#263), 6f-1b (#264), 6f-2 (#265), 6f-3 (#267), 6g-1 (#268), 6g-2 (#269), 6g-3 (#270), 6g-4.** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed (#263), 6f-1b (#264), 6f-2 (#265), 6f-3 (#267), 6g-1 (#268), 6g-2 (#269), 6g-3 (#270), 6g-4 (#271), 6g-5.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -487,6 +487,12 @@ The PR counts are estimates.
 - **6g-5 — release controls.** The tag workflow publishes only for a SHA with green full CI and an
   advisory disposition; the image is pushed before the GitHub Release is created, or a failed push
   is reconciled by a documented re-run. First `v*` tag (C23).
+  *Done (P6-21):* the release run calls `ci.yml` on the tagged commit, and `publish` needs it
+  with the binaries, the image and the audit; the audit also fails on an exception in
+  `.cargo/audit.toml` past its expiry, as the weekly audit does. The image is pushed before the
+  GitHub Release is made, and [`docs/releasing.md`](../releasing.md) says how to cut a release
+  and how to finish one whose publishing failed. A suffixed version is a prerelease and leaves
+  `latest` alone. The first tag follows the merge.
 - **6g-6 — the documents.** Founding guide; relay and DNS guide; deployment policy (D1's one member
   per host, Windows key and token ACLs, TLS in front of remote admin, the service account's file
   access, protocol-lagging nodes); and the restore and upgrade runbook — stopped-directory backup,

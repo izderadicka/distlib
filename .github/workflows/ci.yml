@@ -10,9 +10,13 @@ on:
     branches: [master]
     paths-ignore: ["docs/**", "**.md"]
   pull_request:
+  # The release workflow runs all of it on the tagged commit before publishing.
+  workflow_call:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # Named here, not by `github.workflow`: called from the release workflow,
+  # that is the caller's name, and the two would share one group.
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 env:
