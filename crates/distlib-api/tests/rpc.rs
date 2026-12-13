@@ -624,7 +624,8 @@ impl Harness {
 
     /// `POST /upload` with `query`, sending `body` in one piece with its length
     /// declared, or — `chunked` — in pieces with none, the way a stream of
-    /// unknown length is sent. The answer must be JSON, whatever the status.
+    /// unknown length is sent, which is refused. The answer must be JSON,
+    /// whatever the status.
     async fn upload(&self, query: &str, body: Vec<u8>, chunked: bool) -> (StatusCode, Value) {
         self.try_upload(query, body, chunked).await.unwrap()
     }
@@ -2477,43 +2478,54 @@ async fn an_uploaded_file_becomes_an_item_and_is_not_kept() {
     harness.shutdown().await;
 }
 
-/// `[api] max_upload_bytes` bounds an upload whether its length is declared —
-/// refused before a byte is read — or not, and nothing of a refused upload is
-/// left behind.
+/// `[api] max_upload_bytes` bounds an upload by its declared length, refused
+/// before a byte is read, and nothing of a refused upload is left behind.
 #[tokio::test]
-async fn an_upload_is_capped_whether_or_not_it_says_how_long_it_is() {
+async fn an_upload_is_capped_by_its_declared_length() {
     let harness = Harness::start().await;
     let at_the_cap = vec![1_u8; usize::try_from(MAX_UPLOAD).unwrap()];
     let over_it = vec![1_u8; usize::try_from(MAX_UPLOAD).unwrap() + 1];
 
-    for chunked in [false, true] {
-        let (status, answer) = harness
-            .upload("filename=big.mkv", at_the_cap.clone(), chunked)
-            .await;
-        assert_eq!(status, StatusCode::OK, "chunked: {chunked}: {answer}");
-        assert_eq!(answer["size"], MAX_UPLOAD);
+    let (status, answer) = harness.upload("filename=big.mkv", at_the_cap, false).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["size"], MAX_UPLOAD);
 
-        let before = harness.held();
-        match harness
-            .try_upload("filename=big.mkv", over_it.clone(), chunked)
-            .await
-        {
-            Ok((status, answer)) => {
-                assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "chunked: {chunked}");
-                assert_eq!(raw_code(&answer), -32602, "{answer}");
-            }
-            // Refused before the whole body has arrived, the node closes a
-            // connection the client is still writing to. Linux lets the
-            // client read the 413 first; Windows resets the connection, and
-            // the answer goes with it. Either way the upload was refused.
-            Err(error) => assert!(cut_off(&error), "chunked: {chunked}: {error:?}"),
+    let before = harness.held();
+    match harness.try_upload("filename=big.mkv", over_it, false).await {
+        Ok((status, answer)) => {
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(raw_code(&answer), -32602, "{answer}");
         }
-        assert_eq!(
-            harness.held(),
-            before,
-            "chunked: {chunked}: nothing left of it"
-        );
+        // Refused before the whole body has arrived, the node closes a
+        // connection the client is still writing to. Linux lets the client
+        // read the 413 first; Windows resets the connection, and the answer
+        // goes with it. Either way the upload was refused.
+        Err(error) => assert!(cut_off(&error), "{error:?}"),
     }
+    assert_eq!(harness.held(), before, "nothing left of it");
+
+    harness.shutdown().await;
+}
+
+/// An upload sent in chunks declares no length, and the free space is reserved
+/// for the declared one (#280), so it is refused with 411, nothing kept.
+#[tokio::test]
+async fn an_upload_that_does_not_declare_its_length_is_refused() {
+    let harness = Harness::start().await;
+    let before = harness.held();
+
+    match harness
+        .try_upload("filename=small.epub", vec![1_u8; 600], true)
+        .await
+    {
+        Ok((status, answer)) => {
+            assert_eq!(status, StatusCode::LENGTH_REQUIRED, "{answer}");
+            assert_eq!(raw_code(&answer), -32602, "{answer}");
+        }
+        // As above: refused while the client still writes.
+        Err(error) => assert!(cut_off(&error), "{error:?}"),
+    }
+    assert_eq!(harness.held(), before, "nothing kept");
 
     harness.shutdown().await;
 }
