@@ -6,7 +6,8 @@ the first three, admits the rest by ticket, seeds a catalogue through the API,
 waits for its copies to be placed, and measures each phase: idle, a member
 joining, restarting and expelled, the copies placed again, a bulk import,
 concurrent downloads, and a partition and its heal. Prints a markdown table and
-writes the numbers as JSON.
+writes the numbers as JSON. `--churn SECONDS` runs restarts and one partition
+instead, then compares every catalogue and counts every item's holders (6h-1).
 
     python3 bench/harness.py --members 10 --build
 
@@ -16,8 +17,10 @@ Standard library only. Needs Docker with Compose v2. See bench/README.md.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import random
 import subprocess
 import sys
 import tempfile
@@ -538,19 +541,23 @@ def firewall(group: Group, nodes: list[Node], rules: str) -> None:
         group.compose("exec", "-T", "-u", "root", node.service, "sh", "-c", rules)
 
 
+def cut_from(majority: list[Node]) -> str:
+    """The iptables rules that cut a node off from `majority`."""
+    return "; ".join(
+        f"iptables -A INPUT -s {node.ip} -j DROP; iptables -A OUTPUT -d {node.ip} -j DROP"
+        for node in majority
+    )
+
+
 def partition(
     group: Group, running: list[Node], minority: list[Node], items: int, seconds: float
 ) -> list[Phase]:
     """`minority` cut off from the rest for `seconds`, a book added on each
     side; then healed, and done once every node has both books."""
     majority = [node for node in running if node not in minority]
-    cut = "; ".join(
-        f"iptables -A INPUT -s {node.ip} -j DROP; iptables -A OUTPUT -d {node.ip} -j DROP"
-        for node in majority
-    )
     members = f"{len(majority)} + {len(minority)}"
     measuring = Measuring(group, "split", members, running)
-    firewall(group, minority, cut)
+    firewall(group, minority, cut_from(majority))
     add(group, majority[0], "Written on the majority", b"majority\n" * 1_000)
     add(group, minority[0], "Written on the minority", b"minority\n" * 1_000)
     time.sleep(seconds)
@@ -561,6 +568,85 @@ def partition(
     firewall(group, minority, "iptables -F")
     every_node_has(group, running, items + 2, "every node has both sides' books")
     return [split, measuring.end(time.monotonic() - healed)]
+
+
+# --- churn (6h-1) ---------------------------------------------------------------
+
+
+def book(group: Group, node: Node, number: int) -> None:
+    add(group, node, f"Book {number}", f"book {number}\n".encode() * 1_000)
+
+
+def churn(group: Group, nodes: list[Node], items: int, seconds: float, split: float, rng: random.Random) -> int:
+    """For `seconds`, one member at a time stopped for 5–30 s with a book added
+    elsewhere meanwhile, and once, halfway, a third of the members, none of the
+    founders, cut off for `split` seconds with a book added on each side.
+    Answers how many books were added."""
+    started = time.monotonic()
+    deadline, halfway = started + seconds, started + seconds / 2
+    added, partitioned = 0, False
+    # Until the partition has run too: one restart can outlast a short run.
+    while not partitioned or time.monotonic() < deadline:
+        if not partitioned and time.monotonic() >= halfway:
+            minority = rng.sample(nodes[FOUNDERS:], len(nodes) // 3)
+            majority = [node for node in nodes if node not in minority]
+            print(f"churn: cutting off {[node.service for node in minority]} for {split:.0f} s", flush=True)
+            firewall(group, minority, cut_from(majority))
+            book(group, rng.choice(majority), items + added)
+            book(group, rng.choice(minority), items + added + 1)
+            added += 2
+            time.sleep(split)
+            firewall(group, minority, "iptables -F")
+            partitioned = True
+            continue
+        member = rng.choice(nodes)
+        print(f"churn: restarting {member.service}", flush=True)
+        group.compose("stop", "-t", "60", member.service)
+        book(group, rng.choice([node for node in nodes if node is not member]), items + added)
+        added += 1
+        time.sleep(rng.uniform(5, 30))
+        start(group, member)
+        time.sleep(rng.uniform(5, 30))
+    return added
+
+
+def catalogue(group: Group, node: Node) -> tuple[str, set[str]]:
+    """`node`'s catalogue as a digest of every item's summary, and the items it
+    holds."""
+    summaries, held, offset = [], set(), 0
+    while True:
+        page = group.call(node, "library.list", {"offset": offset, "limit": MAX_PAGE})
+        for hit in page["results"]:
+            if hit.pop("held"):
+                held.add(hit["item_id"])
+            hit.pop("providers")
+            summaries.append(hit)
+        offset += len(page["results"])
+        if offset >= page["total"] or not page["results"]:
+            break
+    summaries.sort(key=lambda hit: hit["item_id"])
+    digest = hashlib.sha256(json.dumps(summaries, sort_keys=True).encode()).hexdigest()
+    return digest, held
+
+
+def check_after_churn(group: Group, nodes: list[Node], items: int, replicas: int) -> dict:
+    """Every node's catalogue digest, and every item's holders counted by member."""
+    catalogues = {node.service: catalogue(group, node) for node in nodes}
+    digests = {service: digest for service, (digest, _) in catalogues.items()}
+    holders: dict[str, int] = {}
+    for _, held in catalogues.values():
+        for item in held:
+            holders[item] = holders.get(item, 0) + 1
+    # Items nobody holds are in no `held`, so they are counted as the rest.
+    counts = list(holders.values()) + [0] * (items - len(holders))
+    return {
+        "items": items,
+        "digests": digests,
+        "catalogues_agree": len(set(digests.values())) == 1,
+        "fewest_holders": min(counts),
+        "most_holders": max(counts),
+        "items_short_of_replicas": sum(count < replicas for count in counts),
+    }
 
 
 def main() -> int:
@@ -578,6 +664,8 @@ def main() -> int:
     parser.add_argument("--subnet", default="10.231.0.0/24", help="the compose network's subnet")
     parser.add_argument("--out", type=Path, help="where to write the numbers as JSON")
     parser.add_argument("--keep", action="store_true", help="leave the group running")
+    parser.add_argument("--churn", type=float, help="seconds of churn instead of the measured phases (6h-1)")
+    parser.add_argument("--seed", type=int, default=1, help="the churn's random seed")
     args = parser.parse_args()
     if args.members < 5:
         parser.error("--members needs at least 5: three founders, one to join, one to expel")
@@ -603,16 +691,27 @@ def main() -> int:
         prepare(group, args.settle)
         found(group, args.subnet)
         founder, newcomer = nodes[0], nodes[-1]
-        for node in nodes[FOUNDERS:-1]:
+        # The measured phases keep the last node back, to join.
+        running = nodes if args.churn else nodes[:-1]
+        for node in running[FOUNDERS:]:
             admit(group, node)
             start(group, node)
             pledge(group, node)
-        running = nodes[:-1]
         items = args.items
         seed(group, range(items))
         every_node_has(group, running, items, "every node has the catalogue")
         replicas = group.call(founder, "node.status")["settings"]["replicas"]
         every_copy_placed(group, founder, replicas)
+
+        if args.churn:
+            items += churn(group, running, items, args.churn, args.split, random.Random(args.seed))
+            every_node_has(group, running, items, "every node has every book")
+            every_copy_placed(group, founder, replicas)
+            report = check_after_churn(group, running, items, replicas)
+            print(json.dumps(report, indent=2))
+            if args.out:
+                args.out.write_text(json.dumps(report, indent=2))
+            return 0 if report["catalogues_agree"] and not report["items_short_of_replicas"] else 1
 
         phases.append(idle(group, running, args.idle))
         phases.append(join(group, running, newcomer, items))
@@ -638,10 +737,11 @@ def main() -> int:
         minority = running[-max(1, len(running) // 3) :]
         phases.extend(partition(group, running, minority, items, args.split))
     finally:
-        print(HEADER)
-        for phase in phases:
-            print(row(phase))
-        if args.out:
+        if not args.churn:
+            print(HEADER)
+            for phase in phases:
+                print(row(phase))
+        if args.out and not args.churn:
             args.out.write_text(
                 json.dumps(
                     {"members": args.members, "items": args.items, "phases": [vars(p) for p in phases]},
