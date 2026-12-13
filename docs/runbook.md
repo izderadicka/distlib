@@ -140,6 +140,14 @@ old release, while a majority of the core is up.
 After a protocol raise there is no rolling back: the group speaks the new protocol, and an older
 release stops at it.
 
+## Known log lines
+
+`ERROR ... task failed: task ... panicked with message "poisoned storage should not be used"`,
+with a panic message printed just before it, comes from iroh-blobs. It appears when a copy's file
+is gone, or while the node shuts down. One task inside the blob store stops, and the download
+that reached it fails and is tried again later. The node keeps running, and nothing on disk is
+lost. A copy whose file is gone is found by the checks and repaired.
+
 ## Not drilled yet
 
 Phase 6's last step (6h-2) runs this runbook on a new host, along with a lost voter, catalogue
