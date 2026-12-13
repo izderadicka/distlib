@@ -247,10 +247,17 @@ impl Storage {
         Ok(self.reserve(Vec::new(), bytes))
     }
 
-    /// Refuses writing `bytes` to `dir`, a download's destination, when that
-    /// would leave its volume less free than the blob store's is kept.
-    pub fn ensure_free_space_at(&self, dir: &Path, bytes: u64) -> Result<(), StorageError> {
-        ensure_free_space(dir, self.inner.free_space.min_free, bytes, 0)
+    /// Holds `bytes` of the free space of `dir`'s volume, a download's
+    /// destination, kept as free as the blob store's; refused when there is
+    /// not that much to spare beside every write in flight (#280). Every write
+    /// counts, wherever it goes: a destination on the blob store's volume
+    /// shares it with them, and one elsewhere is held to more than it need be,
+    /// never less.
+    pub async fn reserve_at(&self, dir: &Path, bytes: u64) -> Result<Reservation, StorageError> {
+        let _making_room = self.inner.making_room.lock().await;
+        let in_flight = self.inner.in_flight().bytes_to_write();
+        ensure_free_space(dir, self.inner.free_space.min_free, bytes, in_flight)?;
+        Ok(self.reserve(Vec::new(), bytes))
     }
 
     async fn evict_for(

@@ -25,7 +25,10 @@ use tokio::{
 };
 use tracing::Instrument as _;
 
-use crate::retry::Failures;
+use crate::{
+    retry::Failures,
+    storage::{Storage, StorageError},
+};
 
 /// What repairs are made from.
 pub struct RepairSources {
@@ -39,6 +42,8 @@ pub struct RepairSources {
     pub availability: Availability,
     /// What this node announces: a damaged copy is withheld from it.
     pub holdings: Holdings,
+    /// The free space a repair writes into.
+    pub storage: Storage,
 }
 
 /// Damaged copies, for `node.status`.
@@ -168,6 +173,8 @@ enum RepairError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Blobs(#[from] NetError),
+    #[error(transparent)]
+    Storage(#[from] StorageError),
 }
 
 /// Repairs each copy handed over, one at a time, and each that failed when
@@ -226,6 +233,10 @@ async fn try_once(sources: &RepairSources, hash: ContentHash) -> Result<Tried, R
         return Ok(Tried::Gone);
     }
     let items = sources.store.items_of_file(hash).await?;
+    // Held until the repair is done or failed, so the free space it writes
+    // into is not taken from under it.
+    let room = sources.blobs.room_to_repair(hash).await?;
+    let _writing = sources.storage.reserve_for_file(room).await?;
     sources
         .blobs
         .repair(hash, &providers(sources, &items))

@@ -757,6 +757,23 @@ async fn a_repair_nobody_can_serve_fails_and_keeps_the_damaged_copy() {
     other_router.shutdown().await.unwrap();
 }
 
+/// A repair writes the copy it fetches beside the store's file, and the file
+/// again when it is gone (#280): that is the room it needs. A blob not here
+/// needs none.
+#[tokio::test]
+async fn a_repair_needs_room_for_its_copy_and_for_a_file_that_is_gone() {
+    let bytes = book();
+    let size = bytes.len() as u64;
+    let dir = tempfile::TempDir::new().unwrap();
+    let (blobs, hash, data) = damaged_copy(dir.path(), &bytes, &[]).await;
+
+    assert_eq!(blobs.room_to_repair(hash).await.unwrap(), size);
+    std::fs::remove_file(&data).unwrap();
+    assert_eq!(blobs.room_to_repair(hash).await.unwrap(), 2 * size);
+    let absent = ContentHash::from_bytes([0xcd; 32]);
+    assert_eq!(blobs.room_to_repair(absent).await.unwrap(), 0);
+}
+
 #[tokio::test]
 async fn a_blob_that_is_not_here_is_neither_held_nor_exportable() {
     let store = MemStore::new();

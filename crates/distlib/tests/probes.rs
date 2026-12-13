@@ -29,8 +29,8 @@ use std::{
 
 use distlib::Runtime;
 use distlib_core::{
-    ContentHash, CustodyGroup, CustodyItem, DataDir, GroupSettings, ItemId, KeepReason, MemberId,
-    ProbeFailure,
+    Config, ContentHash, CustodyGroup, CustodyItem, DataDir, GroupSettings, ItemId, KeepReason,
+    MemberId, ProbeFailure,
 };
 use distlib_custody::ProbeCounts;
 use distlib_sync::RecordedFailure;
@@ -81,9 +81,23 @@ impl Node {
         dir: DataDir,
         check_percent_per_week: u32,
     ) -> Self {
+        Self::start_configured(key, core, dir, |config| {
+            config.storage.check_percent_per_week = check_percent_per_week;
+        })
+        .await
+    }
+
+    /// Starts it with the test config, beating every second, as `configure`
+    /// changes it.
+    async fn start_configured(
+        key: SecretKey,
+        core: &[MemberId],
+        dir: DataDir,
+        configure: impl FnOnce(&mut Config),
+    ) -> Self {
         let mut config = config(core);
         config.availability.beat_interval_secs = NonZeroU32::MIN;
-        config.storage.check_percent_per_week = check_percent_per_week;
+        configure(&mut config);
         let runtime = Runtime::start(&key, &config, &dir).await.unwrap();
         Self {
             runtime,
@@ -540,6 +554,55 @@ async fn a_copy_deleted_while_its_node_was_stopped_is_repaired_once_it_starts() 
     let second = Node::start_checking(key, &core, seconds_dir, CHECKING).await;
     until(
         "the custodian's copy is put right",
+        || async { second.runtime.repairs().counts() },
+        |counts| counts.repaired == 1,
+    )
+    .await;
+    assert_eq!(std::fs::read(&bytes).unwrap(), book_bytes);
+
+    for node in [founder, second, third] {
+        node.runtime.shutdown().await;
+    }
+}
+
+/// **A repair waits for room on the volume** (#280): it writes the copy it
+/// fetches beside the store's file, and here the file again, so a copy
+/// deleted while its node was stopped, started again with all of its volume
+/// kept free, is found and kept withheld but not put right; started with
+/// room, it is.
+///
+/// **Mutation check:** a repair that reserves nothing puts it right at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repair_with_no_room_on_the_volume_waits_for_room() {
+    init_logging();
+    let dir = TempDir::new().unwrap();
+    let ([founder, second, third], _book, blob) = a_book_kept_and_checked(dir.path()).await;
+    let core = [founder.id, second.id, third.id];
+    let bytes = second.bytes_of(blob);
+    let book_bytes = std::fs::read(&bytes).unwrap();
+    let (key, seconds_dir) = second.stop().await;
+    std::fs::remove_file(&bytes).unwrap();
+
+    let second = Node::start_configured(key, &core, seconds_dir, |config| {
+        config.storage.check_percent_per_week = CHECKING;
+        config.storage.min_free_percent = 100.try_into().unwrap();
+    })
+    .await;
+    until(
+        "the custodian finds its copy gone",
+        || async { second.runtime.repairs().counts() },
+        |counts| counts.damaged == 1,
+    )
+    .await;
+    // A repair is tried as soon as the copy is found; give it time to fail.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(second.runtime.repairs().counts().repaired, 0);
+    assert!(!bytes.exists(), "nothing written with no room to spare");
+
+    let (key, seconds_dir) = second.stop().await;
+    let second = Node::start_checking(key, &core, seconds_dir, CHECKING).await;
+    until(
+        "the custodian's copy is put right, with room",
         || async { second.runtime.repairs().counts() },
         |counts| counts.repaired == 1,
     )

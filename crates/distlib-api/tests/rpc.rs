@@ -127,6 +127,7 @@ fn coverage_probes_and_repairs(
     blobs: &distlib_net::Blobs,
     availability: &Availability,
     catalogue: &Catalogue,
+    storage: &Storage,
 ) -> (Coverage, Probes, Repairs, Checks) {
     let coverage = Coverage::start(
         CoverageSources {
@@ -156,6 +157,7 @@ fn coverage_probes_and_repairs(
         blobs: blobs.clone(),
         availability: availability.clone(),
         holdings: catalogue.holdings().clone(),
+        storage: storage.clone(),
     });
     let checks = Checks::start(CheckSources {
         blobs: blobs.clone(),
@@ -323,9 +325,16 @@ impl Harness {
         let tasks = Tasks::new(distlib_api::events::bus());
         let availability = availability(&transport, &secret, &node, &catalogue, &tasks);
         let custody = custody(&node, &store, &tasks);
-        let (coverage, probes, repairs, checks) =
-            coverage_probes_and_repairs(&custody, &node, &store, &blobs, &availability, &catalogue);
         let storage = unlimited_storage(&node, &blobs, &store, &catalogue, &availability);
+        let (coverage, probes, repairs, checks) = coverage_probes_and_repairs(
+            &custody,
+            &node,
+            &store,
+            &blobs,
+            &availability,
+            &catalogue,
+            &storage,
+        );
         let server = serve(
             SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             Api {
@@ -513,6 +522,7 @@ impl Harness {
         let blobs = blobs.expect("node 0 built one above");
         let availability = heartbeat.expect("node 0 built one above");
         let custody = custody(&nodes[0], &store, &tasks);
+        let storage = unlimited_storage(&nodes[0], &blobs, &store, &catalogue, &availability);
         let (coverage, probes, repairs, checks) = coverage_probes_and_repairs(
             &custody,
             &nodes[0],
@@ -520,8 +530,8 @@ impl Harness {
             &blobs,
             &availability,
             &catalogue,
+            &storage,
         );
-        let storage = unlimited_storage(&nodes[0], &blobs, &store, &catalogue, &availability);
         let server = serve(
             SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             Api {
