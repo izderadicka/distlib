@@ -585,7 +585,8 @@ def churn(group: Group, nodes: list[Node], items: int, seconds: float, split: fl
     started = time.monotonic()
     deadline, halfway = started + seconds, started + seconds / 2
     added, partitioned = 0, False
-    while time.monotonic() < deadline:
+    # Until the partition has run too: one restart can outlast a short run.
+    while not partitioned or time.monotonic() < deadline:
         if not partitioned and time.monotonic() >= halfway:
             minority = rng.sample(nodes[FOUNDERS:], len(nodes) // 3)
             majority = [node for node in nodes if node not in minority]
