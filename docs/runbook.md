@@ -127,10 +127,17 @@ the data directory /var/lib/distlib is in format 2, written by a newer distlib; 
 format 1 at most, and downgrades are not supported: run the newer build
 ```
 
-To roll back: stop the node, put back the backup taken before the upgrade, and start the old
-release. What the node learned since then it fetches again from the group. After a protocol
-raise there is no rolling back: the group speaks the new protocol, and an older release stops at
-it.
+To roll back **a member that does not vote**: stop the node, put back the backup taken before
+the upgrade, and start the old release. What the node learned since then it fetches again from
+the group.
+
+**A core node is never rolled back from a backup**: its `raft.redb` would go back with it (see
+[above](#a-core-node-lost-or-damaged)). Start the old release on the data directory as it is; if
+that release refuses it, [replace the member](#a-core-node-lost-or-damaged) with one running the
+old release, while a majority of the core is up.
+
+After a protocol raise there is no rolling back: the group speaks the new protocol, and an older
+release stops at it.
 
 ## Not drilled yet
 
