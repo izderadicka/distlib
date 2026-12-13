@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed (#263), 6f-1b (#264), 6f-2 (#265), 6f-3 (#267), 6g-1 (#268), 6g-2 (#269), 6g-3 (#270), 6g-4 (#271), 6g-5 (#272), 6g-6a (#275), 6g-6b (#276), 6h-1 and 6g-7a (#281), 6g-7b (#285), 6g-7c (#286).** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed (#263), 6f-1b (#264), 6f-2 (#265), 6f-3 (#267), 6g-1 (#268), 6g-2 (#269), 6g-3 (#270), 6g-4 (#271), 6g-5 (#272), 6g-6a (#275), 6g-6b (#276), 6h-1 and 6g-7a (#281), 6g-7b (#285), 6g-7c (#286, #287).** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -537,8 +537,9 @@ Ivan's review of `v0.1.0-rc.1` (#280), before 6h-2's drills (P6-26):
 
   *Done:* an export holds its file's size at the destination until the file is written, checked
   against every write in flight (a destination on another volume is held to more than it need
-  be, never less). A repair holds its peak on the blob store's volume, the fetched copy and,
-  when the store's file is gone, the file again; with no room it fails and is retried later.
+  be, never less). A repair holds its peak on the blob store's volume, the fetched copy and
+  what the store's file is short of its size (all of it when the file is gone); with no room it
+  fails and is retried later.
 - **6g-7d** — a copy found damaged stays withheld across a restart: the damage is kept in
   `checks.json`, written with the scan's progress, and loaded before the first heartbeat.
 
