@@ -7,7 +7,8 @@ waits for its copies to be placed, and measures each phase: idle, a member
 joining, restarting and expelled, the copies placed again, a bulk import,
 concurrent downloads, and a partition and its heal. Prints a markdown table and
 writes the numbers as JSON. `--churn SECONDS` runs restarts and one partition
-instead, then compares every catalogue and counts every item's holders (6h-1).
+instead, then compares every catalogue and counts every item's holders (6h-1);
+`--drill NAME` runs one of 6h-2's drills.
 
     python3 bench/harness.py --members 10 --build
 
@@ -66,6 +67,14 @@ class Group:
     nodes: list[Node]
     compose_file: Path
     image: str
+    subnet: str
+    # Environment variables by service, on top of the image's.
+    env: dict[str, dict[str, str]] = field(default_factory=dict)
+
+    def write_compose(self, founding: bool = False) -> None:
+        self.compose_file.write_text(
+            compose_file(self.nodes, self.image, self.subnet, founding, self.env)
+        )
 
     def compose(self, *args: str, check: bool = True) -> str:
         done = subprocess.run(
@@ -107,11 +116,14 @@ class Group:
             return json.load(response)["upload"]
 
 
-def compose_file(nodes: list[Node], image: str, subnet: str, founding: bool) -> str:
+def compose_file(
+    nodes: list[Node], image: str, subnet: str, founding: bool, env: dict[str, dict[str, str]]
+) -> str:
     """The compose file: one service per node, the first founding if asked."""
     services = []
     for node in nodes:
         command = '["run", "--found-group"]' if founding and node.index == 0 else '["run"]'
+        extra = "".join(f"      {key}: \"{value}\"\n" for key, value in env.get(node.service, {}).items())
         services.append(
             f"""  {node.service}:
     image: {image}
@@ -119,7 +131,7 @@ def compose_file(nodes: list[Node], image: str, subnet: str, founding: bool) -> 
     cap_add: [NET_ADMIN]
     environment:
       DISTLIB_NET__RELAY_MODE: disabled
-    volumes:
+{extra}    volumes:
       - {node.service}:/data
     ports:
       - "127.0.0.1:{node.api_port}:{API_PORT}"
@@ -187,16 +199,14 @@ def prepare(group: Group, settle_secs: int) -> None:
         )
 
 
-def found(group: Group, subnet: str) -> None:
+def found(group: Group) -> None:
     founders = group.nodes[:FOUNDERS]
     group.compose("up", "-d", *(node.service for node in founders))
     founder = founders[0]
     read_token(group, founder)
     until("the group", lambda: group.call(founder, "node.status")["group"])
     # From now on the founder starts as any node does: founding twice fails.
-    group.compose_file.write_text(
-        compose_file(group.nodes, group.image, subnet, founding=False)
-    )
+    group.write_compose()
     group.compose("up", "-d", founder.service)
     for node in founders:
         read_token(group, node)
@@ -649,6 +659,323 @@ def check_after_churn(group: Group, nodes: list[Node], items: int, replicas: int
     }
 
 
+# --- drills (6h-2) --------------------------------------------------------------
+
+MEDIA = 5
+MEDIA_BYTES = 256 << 10
+
+
+def shell(group: Group, node: Node, script: str, running: bool = True) -> str:
+    """`script` run on `node`'s data volume: in its container, or with the
+    container stopped, in a one-off one."""
+    if running:
+        return group.compose("exec", "-T", node.service, "sh", "-c", script)
+    return group.compose("run", "--rm", "--no-deps", "--entrypoint", "sh", node.service, "-c", script)
+
+
+def stop(group: Group, node: Node) -> None:
+    group.compose("stop", "-t", "60", node.service)
+
+
+def container_state(node: Node) -> str:
+    """`running`, or `exited <code>`."""
+    state, code = subprocess.run(
+        ["docker", "inspect", "-f", "{{.State.Status}} {{.State.ExitCode}}", f"{PROJECT}-{node.service}-1"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.split()
+    return state if state == "running" else f"{state} {code}"
+
+
+def status(group: Group, node: Node) -> dict:
+    return group.call(node, "node.status")
+
+
+def media_files(group: Group, node: Node) -> int:
+    """The media files `node` keeps on disk; smaller ones are inside `blobs.db`."""
+    return int(shell(group, node, "ls /data/blobs/data 2>/dev/null | grep -c '[.]data$' || true").strip() or 0)
+
+
+def decided(group: Group, proposer: Node, approvers: list[Node], method: str, params: dict) -> None:
+    """Proposed on `proposer` and approved on `approvers`, one at a time, until
+    it takes effect."""
+    answer = group.call(proposer, method, params)
+    for approver in approvers:
+        if answer["applied"]:
+            return
+        answer = group.call(approver, "group.approve", {"proposal": answer["proposal"]})
+    if not answer["applied"]:
+        raise RuntimeError(f"{method} still waits: {answer['waiting']}")
+
+
+class Steps:
+    """Each step's seconds, from the drill's start or the last mark."""
+
+    def __init__(self) -> None:
+        self.seconds: dict[str, float] = {}
+        self.last = time.monotonic()
+
+    def mark(self, name: str) -> float:
+        now = time.monotonic()
+        self.seconds[name] = round(now - self.last, 1)
+        self.last = now
+        print(f"drill: {name} after {self.seconds[name]} s", flush=True)
+        return now
+
+
+def caught_up(group: Group, node: Node, reference: Node) -> bool:
+    return status(group, node)["changed_at"] == status(group, reference)["changed_at"]
+
+
+def lost_voter(
+    group: Group, running: list[Node], spare: Node, items: int, replicas: int
+) -> tuple[dict, list[Node], int]:
+    """A core node restored from an older `raft.redb` (C70: the leader must
+    survive it), then lost for good and replaced as the runbook says: a new
+    member admitted and made core, the lost one removed from the core and
+    expelled, and its copies placed again."""
+    founder, second, lost = running[:FOUNDERS]
+    steps = Steps()
+    stop(group, lost)
+    shell(group, lost, "cp -p /data/raft.redb /data/raft.redb.older", running=False)
+    start(group, lost)
+    for number, node in enumerate(running):
+        group.call(node, "group.pledge_set", {"bytes": PLEDGE + number + 1})
+    until("the voter has the newer log", lambda: caught_up(group, lost, founder))
+    stop(group, lost)
+    shell(group, lost, "cp -p /data/raft.redb.older /data/raft.redb", running=False)
+    group.compose("up", "-d", lost.service)
+    time.sleep(30)
+    try:
+        # A change still commits, and both other voters see a leader.
+        group.call(founder, "group.pledge_set", {"bytes": PLEDGE})
+        leader_survives = all(status(group, node)["raft"] and status(group, node)["leader"] for node in (founder, second))
+    except (OSError, RuntimeError) as error:
+        leader_survives = f"no: {error}"
+    # openraft's warning when the leader takes the shorter log (C70's fix).
+    reverted = "follower log is reverted" in group.compose("logs", "--no-color", founder.service, second.service)
+    restored = container_state(lost)
+    if restored == "running":
+        try:
+            until("the restored voter catches up", lambda: caught_up(group, lost, founder), within=60)
+            restored = "rejoined"
+        except TimeoutError:
+            restored = "running, behind"
+    steps.mark("older raft.redb tried")
+
+    stop(group, lost)
+    steps.mark("voter lost")
+    admit(group, spare)
+    start(group, spare)
+    pledge(group, spare)
+    until("the replacement follows", lambda: caught_up(group, spare, founder))
+    steps.mark("replacement admitted")
+    addr = {"relay": None, "direct": [f"{spare.ip}:{NODE_PORT}"]}
+    decided(group, founder, [second, spare], "group.propose_core", {"change": "set", "member": spare.member, "addr": addr})
+    until("the replacement votes", lambda: status(group, spare)["raft"], within=120)
+    steps.mark("replacement core")
+    decided(group, founder, [second, spare], "group.propose_core", {"change": "remove", "member": lost.member})
+    steps.mark("lost voter removed from the core")
+    decided(group, founder, [second, spare], "group.propose_expel", {"member": lost.member, "reason": "drill: lost"})
+    after = [node for node in running if node is not lost] + [spare]
+    until("every node counts the expulsion", lambda: all(members_seen(group, node) == len(after) for node in after), within=300)
+    steps.mark("lost voter expelled")
+    every_copy_placed(group, founder, replicas)
+    steps.mark("copies placed again")
+    recovery = sum(value for key, value in steps.seconds.items() if key != "older raft.redb tried")
+    return {
+        "older_raft_redb": {"log_reversion_seen": reverted, "leader_survives": leader_survives, "restored_node": restored},
+        "steps": steps.seconds,
+        "recovery_seconds": round(recovery, 1),
+    }, after, items
+
+
+def catalogue_loss(group: Group, running: list[Node], items: int, replicas: int) -> tuple[dict, list[Node], int]:
+    """A member's `docs/`, `db/` and `index/` deleted as the runbook says, once
+    with its peers reachable and once with none until a garbage collection has
+    run."""
+    founder = running[0]
+    with_peers, alone = running[FOUNDERS], running[FOUNDERS + 1]
+    wipe = "rm -rf /data/docs /data/db /data/index"
+    report = {}
+
+    digest, held = catalogue(group, with_peers)
+    files = media_files(group, with_peers)
+    stop(group, with_peers)
+    shell(group, with_peers, wipe, running=False)
+    started = start(group, with_peers)
+    until("the catalogue comes back", lambda: catalogue(group, with_peers)[0] == digest, within=900)
+    report["with_peers"] = {
+        "recovery_seconds": round(time.monotonic() - started, 1),
+        "items_no_longer_held": len(held - catalogue(group, with_peers)[1]),
+        "media_files": [files, media_files(group, with_peers)],
+    }
+
+    others = [node for node in running if node is not alone]
+    digest, held = catalogue(group, alone)
+    files = media_files(group, alone)
+    stop(group, alone)
+    firewall(group, others, cut_from([alone]))
+    shell(group, alone, wipe, running=False)
+    start(group, alone)
+    started_at = time.time() * 1e6
+    until(
+        "a garbage collection while alone",
+        lambda: (status(group, alone)["storage"]["last_collection_at"] or 0) > started_at,
+        within=1800,
+        every=5,
+    )
+    alone_files, alone_items = media_files(group, alone), library_total(group, alone)
+    firewall(group, others, "iptables -F")
+    healed = time.monotonic()
+    until("the catalogue comes back after the heal", lambda: catalogue(group, alone)[0] == digest, within=900)
+    recovery = time.monotonic() - healed
+    every_copy_placed(group, founder, replicas)
+    report["alone"] = {
+        "items_while_alone": alone_items,
+        "media_files": [files, alone_files, media_files(group, alone)],
+        "recovery_seconds_after_heal": round(recovery, 1),
+        "items_no_longer_held": len(held - catalogue(group, alone)[1]),
+    }
+    return report, running, items
+
+
+def pressure_partition(
+    group: Group, running: list[Node], items: int, replicas: int, seconds: float
+) -> tuple[dict, list[Node], int]:
+    """A third of the members, none of the founders, kept short of disk (their
+    `min_free_percent` above what their volume has free) and cut off from the
+    rest for `seconds`, a book and a media file added on each side; healed, and
+    the pressure lifted `seconds` later."""
+    founder = running[0]
+    minority = running[-max(1, len(running) // 3) :]
+    majority = [node for node in running if node not in minority]
+    steps = Steps()
+
+    def recreate(free_percent: str | None) -> None:
+        for node in minority:
+            node_env = group.env[node.service]
+            if free_percent is None:
+                node_env.pop("DISTLIB_STORAGE__MIN_FREE_PERCENT", None)
+            else:
+                node_env["DISTLIB_STORAGE__MIN_FREE_PERCENT"] = free_percent
+        group.write_compose()
+        group.compose("up", "-d", *(node.service for node in minority))
+        for node in minority:
+            read_token(group, node)
+
+    recreate("99")
+    firewall(group, minority, cut_from(majority))
+    add(group, majority[0], "Written on the majority", os.urandom(MEDIA_BYTES))
+    refused = None
+    try:
+        add(group, minority[0], "Written on the minority", os.urandom(MEDIA_BYTES))
+    except (urllib.error.HTTPError, RuntimeError) as error:
+        refused = str(error)
+    added = 1 if refused else 2
+    time.sleep(seconds)
+    firewall(group, minority, "iptables -F")
+    healed = steps.mark("split")
+    time.sleep(seconds)
+    short_under_pressure = short_of_copies(group, founder, replicas)
+    recreate(None)
+    relieved = steps.mark("healed, still short of disk")
+    every_node_has(group, running, items + added, "every node has both sides' books")
+    every_copy_placed(group, founder, replicas)
+    steps.mark("caught up and copies placed")
+    return {
+        "minority": [node.service for node in minority],
+        "add_on_the_short_side": refused or "accepted",
+        "items_short_of_replicas_under_pressure": short_under_pressure,
+        "steps": steps.seconds,
+        "recovery_seconds_after_relief": round(time.monotonic() - relieved, 1),
+        "recovery_seconds_after_heal": round(time.monotonic() - healed, 1),
+    }, running, items + added
+
+
+def observer_restarts(
+    group: Group, running: list[Node], items: int, replicas: int, restarts: int, rng: random.Random
+) -> tuple[dict, list[Node], int]:
+    """A member that does not vote restarted `restarts` times, killed every
+    other time, a book added elsewhere while it is down."""
+    observer = running[FOUNDERS]
+    catch_up = []
+    for number in range(restarts):
+        if number % 2:
+            group.compose("kill", observer.service)
+        else:
+            stop(group, observer)
+        book(group, rng.choice([node for node in running if node is not observer]), items)
+        items += 1
+        if container_state(observer) == "running":
+            raise RuntimeError(f"{observer.service} did not stop")
+        time.sleep(rng.uniform(0, 5))
+        started = start(group, observer)
+        until(
+            "the observer catches up",
+            lambda: library_total(group, observer) == items and members_seen(group, observer) == len(running),
+            within=900,
+        )
+        catch_up.append(round(time.monotonic() - started, 1))
+        print(f"drill: restart {number + 1} caught up in {catch_up[-1]} s", flush=True)
+    every_copy_placed(group, running[0], replicas)
+    return {"observer": observer.service, "catch_up_seconds": catch_up, "worst": max(catch_up)}, running, items
+
+
+def soak(
+    group: Group, running: list[Node], items: int, replicas: int, seconds: float, every: float, rng: random.Random
+) -> tuple[dict, list[Node], int]:
+    """For `seconds`, every `every` seconds a book added and one kept media
+    file overwritten with zeros on a random member; then every damaged copy
+    must be put right. Counts each node's garbage collections."""
+    baseline = {node.service: status(group, node)["repairs"]["repaired"] for node in running}
+    collections: dict[str, set] = {node.service: set() for node in running}
+    damaged: dict[str, int] = {}
+    hit: set[str] = set()
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        book(group, rng.choice(running), items)
+        items += 1
+        node = rng.choice(running)
+        files = [
+            name
+            for name in shell(group, node, "ls /data/blobs/data | grep '[.]data$' || true").split()
+            if f"{node.service}/{name}" not in hit
+        ]
+        if files:
+            name = rng.choice(files)
+            hit.add(f"{node.service}/{name}")
+            path = f"/data/blobs/data/{name}"
+            shell(group, node, f'head -c "$(stat -c %s {path})" /dev/zero > {path}')
+            damaged[node.service] = damaged.get(node.service, 0) + 1
+            print(f"drill: damaged {path} on {node.service}", flush=True)
+        time.sleep(every)
+        for node in running:
+            collections[node.service].add(status(group, node)["storage"]["last_collection_at"])
+    ended = time.monotonic()
+
+    def repaired() -> bool:
+        return all(
+            status(group, node)["repairs"]["repaired"] - baseline[node.service] >= damaged.get(node.service, 0)
+            for node in running
+        )
+
+    until("every damaged copy put right", repaired, within=1800, every=5)
+    recovery = time.monotonic() - ended
+    every_node_has(group, running, items, "every node has every book")
+    every_copy_placed(group, running[0], replicas)
+    return {
+        "damaged": damaged,
+        "repaired": {node.service: status(group, node)["repairs"]["repaired"] - baseline[node.service] for node in running},
+        "collections_seen": {service: len(seen - {None}) for service, seen in collections.items()},
+        "repaired_within_seconds_of_the_end": round(recovery, 1),
+    }, running, items
+
+
+DRILLS = ("lost-voter", "catalogue-loss", "pressure-partition", "observer-restarts", "soak")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--members", type=int, default=10, help="nodes in the group, at least 5")
@@ -665,10 +992,17 @@ def main() -> int:
     parser.add_argument("--out", type=Path, help="where to write the numbers as JSON")
     parser.add_argument("--keep", action="store_true", help="leave the group running")
     parser.add_argument("--churn", type=float, help="seconds of churn instead of the measured phases (6h-1)")
-    parser.add_argument("--seed", type=int, default=1, help="the churn's random seed")
+    parser.add_argument("--seed", type=int, default=1, help="the churn's and drills' random seed")
+    parser.add_argument("--drill", choices=DRILLS, help="one of 6h-2's drills instead of the measured phases")
+    parser.add_argument("--restarts", type=int, default=10, help="observer-restarts: how many")
+    parser.add_argument("--soak", type=float, default=3600, help="soak: seconds of damage and additions")
+    parser.add_argument("--damage-every", type=float, default=60, help="soak: seconds between damaged copies")
+    parser.add_argument(
+        "--env", action="append", default=[], metavar="KEY=VALUE", help="an environment variable for every node"
+    )
     args = parser.parse_args()
-    if args.members < 5:
-        parser.error("--members needs at least 5: three founders, one to join, one to expel")
+    if args.members < (6 if args.drill else 5):
+        parser.error("--members needs at least 5: three founders, one to join, one to expel; a drill 6")
 
     if args.build:
         subprocess.run(["docker", "build", "-t", args.image, str(REPO)], check=True)
@@ -683,15 +1017,17 @@ def main() -> int:
     prefix = args.subnet.rsplit(".", 1)[0]
     nodes = [Node(index, f"{prefix}.{10 + index}", 12280 + index) for index in range(args.members)]
     workdir = Path(tempfile.mkdtemp(prefix="distlib-bench-"))
-    group = Group(nodes, workdir / "compose.yaml", image)
-    group.compose_file.write_text(compose_file(nodes, image, args.subnet, founding=True))
+    env = dict(pair.split("=", 1) for pair in args.env)
+    group = Group(nodes, workdir / "compose.yaml", image, args.subnet, {node.service: dict(env) for node in nodes})
+    group.write_compose(founding=True)
 
     phases: list[Phase] = []
     try:
         prepare(group, args.settle)
-        found(group, args.subnet)
+        found(group)
         founder, newcomer = nodes[0], nodes[-1]
-        # The measured phases keep the last node back, to join.
+        # The measured phases keep the last node back, to join; a drill, as a
+        # replacement.
         running = nodes if args.churn else nodes[:-1]
         for node in running[FOUNDERS:]:
             admit(group, node)
@@ -699,9 +1035,33 @@ def main() -> int:
             pledge(group, node)
         items = args.items
         seed(group, range(items))
+        if args.drill:
+            for number in range(MEDIA):
+                add(group, founder, f"Media {number}", os.urandom(MEDIA_BYTES))
+            items += MEDIA
         every_node_has(group, running, items, "every node has the catalogue")
         replicas = group.call(founder, "node.status")["settings"]["replicas"]
         every_copy_placed(group, founder, replicas)
+
+        if args.drill:
+            rng = random.Random(args.seed)
+            print(f"drill: {args.drill}", flush=True)
+            if args.drill == "lost-voter":
+                report, running, items = lost_voter(group, running, newcomer, items, replicas)
+            elif args.drill == "catalogue-loss":
+                report, running, items = catalogue_loss(group, running, items, replicas)
+            elif args.drill == "pressure-partition":
+                report, running, items = pressure_partition(group, running, items, replicas, args.split)
+            elif args.drill == "observer-restarts":
+                report, running, items = observer_restarts(group, running, items, replicas, args.restarts, rng)
+            else:
+                report, running, items = soak(group, running, items, replicas, args.soak, args.damage_every, rng)
+            report = {"drill": args.drill, **report, "after": check_after_churn(group, running, items, replicas)}
+            print(json.dumps(report, indent=2))
+            if args.out:
+                args.out.write_text(json.dumps(report, indent=2))
+            after = report["after"]
+            return 0 if after["catalogues_agree"] and not after["items_short_of_replicas"] else 1
 
         if args.churn:
             items += churn(group, running, items, args.churn, args.split, random.Random(args.seed))
@@ -737,11 +1097,11 @@ def main() -> int:
         minority = running[-max(1, len(running) // 3) :]
         phases.extend(partition(group, running, minority, items, args.split))
     finally:
-        if not args.churn:
+        if not (args.churn or args.drill):
             print(HEADER)
             for phase in phases:
                 print(row(phase))
-        if args.out and not args.churn:
+        if args.out and not (args.churn or args.drill):
             args.out.write_text(
                 json.dumps(
                     {"members": args.members, "items": args.items, "phases": [vars(p) for p in phases]},

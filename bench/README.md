@@ -70,5 +70,32 @@ cargo build --release -p distlib
 python3 bench/scale.py --binary target/release/distlib --dir ~/bench-scale --items 100000
 ```
 
+## Drills (6h-2)
+
+`--drill NAME` runs one of 6h-2's drills instead, on a group of `--members - 1` nodes (at least
+6) seeded with `--items` books and five 256 KiB media files, which are kept as files. The last node
+is held back as a replacement. Each drill prints its steps' seconds, its recovery time and what
+was lost, then the same check as churn: every catalogue compared, every item's holders counted.
+It exits with 1 unless the catalogues agree and every item has `replicas` holders.
+
+| Drill | What happens |
+|---|---|
+| `lost-voter` | A core node is started on a copy of its `raft.redb` from before every member changed its pledge (C70): does the leader survive, and does the node rejoin or exit with 75? Then it is lost for good and replaced as [the runbook](../docs/runbook.md#a-core-node-lost-or-damaged) says: the spare admitted, made core, the lost one removed from the core and expelled, its copies placed again. |
+| `catalogue-loss` | [Catalogue loss](../docs/runbook.md#catalogue-loss): one member's `docs/`, `db/` and `index/` deleted with its peers reachable; another's with every peer dropping its packets until a garbage collection has run, then healed. Counts its media files before, while alone, and after. |
+| `pressure-partition` | A third of the members, none of the founders, given `min_free_percent = 99`, so short of disk, and cut off for `--split` seconds, with a book added on each side. Healed, the pressure lifted `--split` seconds later. |
+| `observer-restarts` | A member that does not vote restarted `--restarts` times, killed every other time, with a book added while it is down. |
+| `soak` | For `--soak` seconds, every `--damage-every` seconds a book added and one kept media file overwritten with zeros, then every damaged copy must be put right. Counts each node's garbage collections. |
+
+```sh
+python3 bench/harness.py --members 10 --drill lost-voter --out lost-voter.json
+python3 bench/harness.py --members 10 --drill catalogue-loss --env DISTLIB_STORAGE__GC_INTERVAL_SECS=60
+python3 bench/harness.py --members 10 --drill soak --soak 3600 \
+  --env DISTLIB_STORAGE__GC_INTERVAL_SECS=300 --env DISTLIB_STORAGE__CHECK_PERCENT_PER_WEEK=1000000
+```
+
+`--env KEY=VALUE` sets a variable on every node. Without a shorter GC interval, `catalogue-loss`
+waits the ten-minute default for its collection; without faster checks, a pass over every kept
+copy takes most of a week, and the soak's damage is not found within it.
+
 Numbers from a run are machine-dependent; the recorded ones, and the machine they came from,
 are in `docs/plan-phases/phase-6-hardening-release.md` under 6f-1.
