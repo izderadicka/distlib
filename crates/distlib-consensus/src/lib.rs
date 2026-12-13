@@ -22,7 +22,7 @@ pub mod state;
 
 pub use error::{ConsensusError, Result};
 pub use event::{MAX_DISPLAY_NAME, MAX_REASON, MemberProfile, MembershipEvent, Timestamp};
-pub use node::{MembershipNode, RAFT_DB, alpns, announce_protocol_support};
+pub use node::{MembershipNode, RAFT_DB, RaftStopped, alpns, announce_protocol_support};
 pub use raft::follower::UpgradeRequired;
 pub use raft::{
     BYTES_PER_FETCH, EVENTS_PER_FETCH, Failure, FetchFailed, Fetched, LogPage, LogStore,

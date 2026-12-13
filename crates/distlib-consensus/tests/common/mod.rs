@@ -73,6 +73,16 @@ impl Peer {
     /// [`Peer::restart`] on the socket address it had, so peers that dial the
     /// address they knew reach it again.
     pub async fn restart_in_place(self, bootstrap: Vec<MemberId>) -> Self {
+        self.restart_in_place_after(bootstrap, |_| {}).await
+    }
+
+    /// [`Peer::restart_in_place`], running `while_stopped` on the data
+    /// directory between the stop and the start: a backup taken, or restored.
+    pub async fn restart_in_place_after(
+        self,
+        bootstrap: Vec<MemberId>,
+        while_stopped: impl FnOnce(&std::path::Path),
+    ) -> Self {
         let bind = self
             .addr
             .direct
@@ -81,6 +91,7 @@ impl Peer {
             .find(SocketAddr::is_ipv4)
             .expect("bound on IPv4 localhost");
         let (dir, secret) = self.stop_keeping_data().await;
+        while_stopped(dir.path());
         let core = founding_core(&secret, &bootstrap);
         Self::start_in(dir, secret, bootstrap, core, bind).await
     }

@@ -74,13 +74,16 @@ User=distlib
 ExecStart=/usr/local/bin/distlib --data-dir /var/lib/distlib run
 TimeoutStopSec=60
 Restart=on-abnormal
+RestartForceExitStatus=75
 
 [Install]
 WantedBy=multi-user.target
 ```
 
 `on-abnormal`, not `on-failure`: the node exits with an error when the group expels it or its
-store fails (a full disk, say), and restarting does not help either. Both are in the log.
+store fails (a full disk, say), and restarting does not help either. Both are in the log. A core
+node whose Raft stops for good exits with status 75 instead, and a restart is what it needs:
+`RestartForceExitStatus=75` does it. Docker's restart policies cannot tell the statuses apart.
 
 ## A node behind the group's protocol
 
