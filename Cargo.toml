@@ -206,8 +206,12 @@ opt-level = 3
 [profile.dev.package.sha2]
 opt-level = 3
 
+# iroh-docs 0.101.0 with one fix: the live actor's queue of replica events is
+# unbounded, where upstream's bounded one lets its two actors wait on each
+# other for ever (see vendor/iroh-docs/PATCHED.md).
 # iroh-gossip 0.101.0 with one fix: a connection neither side sends on any
 # more is closed, where upstream keeps it open for ever (see
 # vendor/iroh-gossip/PATCHED.md).
 [patch.crates-io]
+iroh-docs = { path = "vendor/iroh-docs" }
 iroh-gossip = { path = "vendor/iroh-gossip" }
