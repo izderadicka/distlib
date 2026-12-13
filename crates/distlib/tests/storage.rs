@@ -246,7 +246,7 @@ async fn adds_uploads_and_downloads_keep_the_volume_free() {
     assert!(refused.contains("min_free_percent"), "{refused}");
     assert_eq!(storage(&full).await["own_bytes"], 600, "nothing kept");
     let refused = full
-        .receive_upload("dune.epub", Some(600), Body::from(vec![7; 600]))
+        .receive_upload("dune.epub", 600, Body::from(vec![7; 600]))
         .await
         .unwrap_err();
     assert!(

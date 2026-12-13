@@ -110,6 +110,8 @@ pub enum UploadError {
     Filename(String),
     #[error("larger than the {max} bytes this node takes in one upload (`[api] max_upload_bytes`)")]
     TooLarge { max: u64 },
+    #[error("longer than the {declared} bytes its Content-Length declared")]
+    LongerThanDeclared { declared: u64 },
     #[error("the upload broke off: {0}")]
     Broken(String),
     #[error("no such upload: {0}")]
@@ -175,7 +177,12 @@ impl Uploads {
 
     /// Streams `body` to disk as `filename`, refusing it once it is larger
     /// than [`Self::max_bytes`].
-    pub async fn receive(&self, filename: &str, body: Body) -> Result<Uploaded, UploadError> {
+    pub async fn receive(
+        &self,
+        filename: &str,
+        declared: u64,
+        body: Body,
+    ) -> Result<Uploaded, UploadError> {
         if !is_plain(filename) {
             return Err(UploadError::Filename(filename.to_owned()));
         }
@@ -201,6 +208,10 @@ impl Uploads {
                 return Err(UploadError::TooLarge {
                     max: self.max_bytes,
                 });
+            }
+            // What was reserved for it is all the room it has.
+            if size > declared {
+                return Err(UploadError::LongerThanDeclared { declared });
             }
             file.write_all(&chunk).await.map_err(io)?;
         }
@@ -349,7 +360,7 @@ mod tests {
 
         // Dropped the way axum drops a handler whose client disconnected:
         // mid-stream, with no more of its own code to run.
-        let receiving = uploads.receive("mloky.epub", stalled());
+        let receiving = uploads.receive("mloky.epub", 1_000, stalled());
         assert!(
             tokio::time::timeout(Duration::from_millis(200), receiving)
                 .await
@@ -368,7 +379,10 @@ mod tests {
             Err(io::Error::other("connection reset")),
         ]));
 
-        let error = uploads.receive("mloky.epub", broken).await.unwrap_err();
+        let error = uploads
+            .receive("mloky.epub", 1_000, broken)
+            .await
+            .unwrap_err();
 
         assert!(matches!(error, UploadError::Broken(_)), "{error}");
         assert!(held(dir.path()).is_empty());
@@ -379,7 +393,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let uploads = Uploads::open(dir.path().to_owned(), 1_000).unwrap();
         let uploaded = uploads
-            .receive("mloky.epub", Body::from("a book"))
+            .receive("mloky.epub", 6, Body::from("a book"))
             .await
             .unwrap();
 
@@ -401,12 +415,12 @@ mod tests {
         let uploads = Uploads::open(dir.path().to_owned(), 1_000).unwrap();
         let expiring = tokio::spawn(uploads.clone().expire_unclaimed());
         let old = uploads
-            .receive("mloky.epub", Body::from("a book"))
+            .receive("mloky.epub", 6, Body::from("a book"))
             .await
             .unwrap();
         tokio::time::sleep(UNCLAIMED_UPLOADS_EXPIRE_AFTER / 2).await;
         let recent = uploads
-            .receive("rur.epub", Body::from("a play"))
+            .receive("rur.epub", 6, Body::from("a play"))
             .await
             .unwrap();
 
@@ -428,7 +442,7 @@ mod tests {
         let uploads = Uploads::open(dir.path().to_owned(), 1_000).unwrap();
         let expiring = tokio::spawn(uploads.clone().expire_unclaimed());
         let uploaded = uploads
-            .receive("mloky.epub", Body::from("a book"))
+            .receive("mloky.epub", 6, Body::from("a book"))
             .await
             .unwrap();
         let (path, _staged) = uploads.take(uploaded.upload).unwrap();
@@ -505,5 +519,24 @@ mod tests {
         ] {
             assert!(text.parse::<UploadId>().is_err(), "{text}");
         }
+    }
+
+    /// The free space was reserved for the declared length, so a body longer
+    /// than that is refused, and nothing of it is kept.
+    #[tokio::test]
+    async fn a_body_longer_than_declared_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let uploads = Uploads::open(dir.path().to_owned(), 1_000).unwrap();
+
+        let error = uploads
+            .receive("mloky.epub", 5, Body::from("a book"))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(error, UploadError::LongerThanDeclared { declared: 5 }),
+            "{error}"
+        );
+        assert!(held(dir.path()).is_empty());
     }
 }

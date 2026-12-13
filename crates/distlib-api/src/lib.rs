@@ -246,10 +246,10 @@ struct UploadQuery {
 ///
 /// Streamed to disk rather than read into memory, so axum's default body
 /// limit, which applies to the extractors that buffer, is not what bounds it:
-/// `[api] max_upload_bytes` is, checked against a declared length before
-/// anything is read and against the bytes themselves as they arrive — a body
-/// sent in chunks declares none. Refused, too, when it would leave the volume
-/// short of its free space (6e-1c). Answers with the upload's id, for
+/// `[api] max_upload_bytes` is, checked against the declared length before
+/// anything is read. The length is required, because it is what the free
+/// space is reserved for (6e-1c, #280): a body sent in chunks, declaring none,
+/// is refused with 411. Answers with the upload's id, for
 /// `library.add`; every refusal is JSON, like the rest of the API (D9).
 async fn upload(
     State(shared): State<Arc<Shared>>,
@@ -263,9 +263,15 @@ async fn upload(
             Error::invalid_params("POST /upload needs the file's name, as ?filename="),
         );
     };
-    let declared = headers
+    let Some(declared) = headers
         .get(CONTENT_LENGTH)
-        .and_then(|length| length.to_str().ok()?.parse::<u64>().ok());
+        .and_then(|length| length.to_str().ok()?.parse::<u64>().ok())
+    else {
+        return refused(
+            StatusCode::LENGTH_REQUIRED,
+            Error::invalid_params("POST /upload needs the file's length, as Content-Length"),
+        );
+    };
     match shared.api.receive_upload(&filename, declared, body).await {
         Ok(uploaded) => Json(uploaded).into_response(),
         Err(error) => {
@@ -274,7 +280,10 @@ async fn upload(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     Error::invalid_params(error.to_string()),
                 ),
-                UploadError::Filename(_) | UploadError::Broken(_) | UploadError::Unknown(_) => (
+                UploadError::Filename(_)
+                | UploadError::LongerThanDeclared { .. }
+                | UploadError::Broken(_)
+                | UploadError::Unknown(_) => (
                     StatusCode::BAD_REQUEST,
                     Error::invalid_params(error.to_string()),
                 ),

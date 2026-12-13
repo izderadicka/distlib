@@ -1154,23 +1154,23 @@ impl Api {
         }
     }
 
-    /// Receives one upload for `library.add`, of `declared` bytes when its
-    /// sender says: refused when larger than an upload may be, or when it
-    /// would leave the volume short of its free space.
+    /// Receives one upload for `library.add`, of the `declared` bytes its
+    /// sender said: refused when larger than an upload may be, or when it
+    /// would leave the volume short of its free space (#280).
     pub async fn receive_upload(
         &self,
         filename: &str,
-        declared: Option<u64>,
+        declared: u64,
         body: Body,
     ) -> Result<Uploaded, UploadError> {
         let max = self.uploads.max_bytes();
-        if declared.is_some_and(|length| length > max) {
+        if declared > max {
             return Err(UploadError::TooLarge { max });
         }
         // Held while it is written; once it is, the volume's free space shows
         // it.
-        let _writing = self.storage.reserve_for_file(declared.unwrap_or(0)).await?;
-        self.uploads.receive(filename, body).await
+        let _writing = self.storage.reserve_for_file(declared).await?;
+        self.uploads.receive(filename, declared, body).await
     }
 
     /// Takes the uploads named: their paths, and the guards that delete them
