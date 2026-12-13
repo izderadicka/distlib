@@ -672,7 +672,7 @@ fn start_keeping(me: MemberId, inputs: &CustodyInputs<'_>) -> Keeping {
         holdings: inputs.catalogue.holdings().clone(),
         catalogue: inputs.catalogue.clone(),
     });
-    let (repairs, checks) = start_repairs(me, inputs);
+    let (repairs, checks) = start_repairs(me, inputs, &storage);
     Keeping {
         custody,
         coverage,
@@ -686,7 +686,7 @@ fn start_keeping(me: MemberId, inputs: &CustodyInputs<'_>) -> Keeping {
 
 /// What puts this node's damaged copies right, and what reads its kept
 /// copies back to find them.
-fn start_repairs(me: MemberId, inputs: &CustodyInputs<'_>) -> (Repairs, Checks) {
+fn start_repairs(me: MemberId, inputs: &CustodyInputs<'_>, storage: &Storage) -> (Repairs, Checks) {
     let repairs = Repairs::start(RepairSources {
         me,
         membership: inputs.node.subscribe(),
@@ -694,6 +694,7 @@ fn start_repairs(me: MemberId, inputs: &CustodyInputs<'_>) -> (Repairs, Checks) 
         blobs: inputs.blobs.clone(),
         availability: inputs.availability.clone(),
         holdings: inputs.catalogue.holdings().clone(),
+        storage: storage.clone(),
     });
     let checks = Checks::start(CheckSources {
         blobs: inputs.blobs.clone(),

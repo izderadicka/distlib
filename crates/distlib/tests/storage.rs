@@ -228,6 +228,36 @@ async fn what_would_leave_the_volume_short_is_refused() {
     runtime.shutdown().await;
 }
 
+/// **Room held at a download's destination counts against the next write**
+/// (#280): two that fit one at a time do not both get through, whether the
+/// second is another export or a write to the blob store, and the room comes
+/// back once the first lets it go, done or failed.
+#[tokio::test]
+async fn room_held_at_a_destination_counts_until_it_is_let_go() {
+    init_logging();
+    let dir = TempDir::new().unwrap();
+    let (runtime, _api) = founded_alone(dir.path(), 0).await;
+    let storage = storage_of(&runtime, dir.path(), 0, 0);
+    let two_thirds = fs4::available_space(dir.path()).unwrap() / 3 * 2;
+
+    let first = storage.reserve_at(dir.path(), two_thirds).await.unwrap();
+    let second = storage.reserve_at(dir.path(), two_thirds).await;
+    assert!(
+        matches!(second, Err(StorageError::NoSpace { .. })),
+        "{second:?}"
+    );
+    let upload = storage.reserve_for_file(two_thirds).await;
+    assert!(
+        matches!(upload, Err(StorageError::NoSpace { .. })),
+        "{upload:?}"
+    );
+
+    drop(first);
+    let _second = storage.reserve_at(dir.path(), two_thirds).await.unwrap();
+
+    runtime.shutdown().await;
+}
+
 /// With all of the volume kept free, an add is refused before its file is
 /// copied in, and a download of a file already here is refused at its
 /// destination, which is held to the same, without writing there.

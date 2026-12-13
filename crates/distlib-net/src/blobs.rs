@@ -625,6 +625,27 @@ impl Blobs {
         copy_over(staged.path(), &data).await.map_err(failed)
     }
 
+    /// The most putting `hash` right writes to this store's volume (#280): the
+    /// copy fetched beside the store's file, and the file again if it is gone.
+    /// Nothing when it is not here in full, or kept inline.
+    pub async fn room_to_repair(&self, hash: ContentHash) -> Result<u64> {
+        let (Some(root), Some(size)) = (self.files.as_ref(), self.size(hash).await?) else {
+            return Ok(0);
+        };
+        let data = PathOptions::new(root).data_path(&to_blobs(hash));
+        let present = tokio::fs::try_exists(&data)
+            .await
+            .map_err(|error| NetError::Blob {
+                hash,
+                source: Box::new(error),
+            })?;
+        Ok(if present {
+            size
+        } else {
+            size.saturating_mul(2)
+        })
+    }
+
     /// Whether this store's copy of `hash` is sound (6b-3): its file hashes
     /// to it. A blob not here in full has nothing to check, and one small
     /// enough to be kept inline has no file; a larger one whose file is gone

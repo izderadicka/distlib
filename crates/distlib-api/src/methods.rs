@@ -1518,13 +1518,17 @@ impl Api {
                     .map_err(net_error)?;
             }
             done += record.size;
-            if let Some(dir) = path.parent() {
-                // All of it is here by now; an absent one fails in `export`.
-                let size = self.blobs.size(hash).await.map_err(net_error)?;
-                self.storage
-                    .ensure_free_space_at(dir, size.unwrap_or(record.size))
-                    .map_err(storage_error)?;
-            }
+            // Held until the file is written, so exports at once cannot each
+            // take the same room.
+            let _writing = match path.parent() {
+                Some(dir) => {
+                    // All of it is here by now; an absent one fails in `export`.
+                    let size = self.blobs.size(hash).await.map_err(net_error)?;
+                    let room = self.storage.reserve_at(dir, size.unwrap_or(record.size));
+                    Some(room.await.map_err(storage_error)?)
+                }
+                None => None,
+            };
             if let Err(error) = self.blobs.export(hash, &path).await {
                 if matches!(error, NetError::DamagedCopy { .. }) {
                     self.repairs.damaged(hash).await;
