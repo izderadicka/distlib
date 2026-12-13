@@ -626,24 +626,25 @@ impl Blobs {
     }
 
     /// The most putting `hash` right writes to this store's volume (#280): the
-    /// copy fetched beside the store's file, and the file again if it is gone.
-    /// Nothing when it is not here in full, or kept inline.
+    /// copy fetched beside the store's file, and whatever the file is short of
+    /// its size, all of it when the file is gone. Nothing when it is not here
+    /// in full, or kept inline.
     pub async fn room_to_repair(&self, hash: ContentHash) -> Result<u64> {
         let (Some(root), Some(size)) = (self.files.as_ref(), self.size(hash).await?) else {
             return Ok(0);
         };
         let data = PathOptions::new(root).data_path(&to_blobs(hash));
-        let present = tokio::fs::try_exists(&data)
-            .await
-            .map_err(|error| NetError::Blob {
-                hash,
-                source: Box::new(error),
-            })?;
-        Ok(if present {
-            size
-        } else {
-            size.saturating_mul(2)
-        })
+        let on_disk = match tokio::fs::metadata(&data).await {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => {
+                return Err(NetError::Blob {
+                    hash,
+                    source: Box::new(error),
+                });
+            }
+        };
+        Ok(size.saturating_add(size.saturating_sub(on_disk)))
     }
 
     /// Whether this store's copy of `hash` is sound (6b-3): its file hashes
