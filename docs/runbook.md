@@ -14,6 +14,7 @@ node. The machine it should run on is in [deployment.md](deployment.md).
 | `blobs/` | content: media files, and the catalogue's values | fetched again from the group, where others hold it |
 | `db/`, `index/` | the read model and search index | rebuilt from `docs/` at the next start |
 | `checks.json` | how far the checks of kept copies got | they start over |
+| `damaged.json` | the copies found damaged and not put right yet | the checks find them again; until then the node announces them |
 | `format` | the data directory's format | written again |
 
 `docs/` and `blobs/` belong together: the catalogue's entries are in one and their values in the
