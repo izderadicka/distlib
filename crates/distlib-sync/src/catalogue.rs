@@ -46,7 +46,7 @@ use iroh_docs::{
     api::Doc,
     engine::{DefaultAuthorStorage, Engine},
     protocol::Docs,
-    store::{Query, Store as DocumentStore},
+    store::{FlatQuery, Query, QueryBuilder, SortBy, SortDirection, Store as DocumentStore},
 };
 use tokio::{
     sync::{mpsc, watch},
@@ -701,7 +701,7 @@ impl Catalogue {
         let doc = self.document()?;
         let key = Key::Files { item: item.id }.encode();
         let entries = doc
-            .get_many(Query::all().key_exact(&key))
+            .get_many(every_author_by_key().key_exact(&key))
             .await
             .map_err(SyncError::docs("read from"))?;
         tokio::pin!(entries);
@@ -1041,7 +1041,7 @@ impl Catalogue {
     ) -> Result<CommunityEntries<T>> {
         let doc = self.document()?;
         let entries = doc
-            .get_many(Query::all().key_prefix(prefix))
+            .get_many(every_author_by_key().key_prefix(prefix))
             .await
             .map_err(SyncError::docs("read from"))?;
         tokio::pin!(entries);
@@ -1811,6 +1811,17 @@ async fn content_not_here(doc: &Doc, blobs: &BlobStore) -> Result<HashSet<Hash>>
     Ok(wanted)
 }
 
+/// Every author's entries under a key or a key prefix, in key order.
+///
+/// A flat query sorts by author unless told otherwise, and iroh-docs answers
+/// one that names no author by scanning the whole document (iroh-docs 0.101
+/// `store/fs/query.rs:53`): reading one item cost as much as reading the
+/// catalogue, and a replay grew with its square. In key order the same query
+/// is a range of the key index. No reader depends on the order.
+fn every_author_by_key() -> QueryBuilder<FlatQuery> {
+    Query::all().sort_by(SortBy::KeyAuthor, SortDirection::Asc)
+}
+
 /// The members to start syncing with: everyone this node can actually reach.
 ///
 /// The whole membership rather than the core group, because the core group is
@@ -1870,5 +1881,16 @@ mod tests {
 
         unanswered.forget_all();
         assert!(unanswered.due(&hash, now));
+    }
+
+    /// The queries that read every author's entries under a key ask for key
+    /// order: in author order iroh-docs scans the whole document for each.
+    #[test]
+    fn every_author_by_key_asks_for_key_order() {
+        let query: Query = every_author_by_key().key_exact(b"some key").build();
+        assert!(
+            format!("{query:?}").contains("KeyAuthor"),
+            "a whole-document scan per read: {query:?}"
+        );
     }
 }
