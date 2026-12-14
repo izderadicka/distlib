@@ -56,5 +56,19 @@ python3 bench/harness.py --members 10 --churn 3600 --split 60 --out churn.json
 
 Every node runs on one machine, so the holders are independent members, not independent disks.
 
+## A large catalogue (6g-8)
+
+`scale.py` runs `distlib run` processes on loopback, no containers, for a catalogue too large to
+seed through the upload API: it founds a group of `--members` (5; three of them core), adds
+`--items` (100,000) small books on the founder with `library.add`, and then measures convergence,
+API latency, one member's restart, a newcomer's join, and `--idle` seconds of idle. Every 5 s it
+samples each process's CPU and memory from `/proc` into `samples.jsonl`; the results go to
+`results.json`, both under `--dir`, which it empties first.
+
+```sh
+cargo build --release -p distlib
+python3 bench/scale.py --binary target/release/distlib --dir ~/bench-scale --items 100000
+```
+
 Numbers from a run are machine-dependent; the recorded ones, and the machine they came from,
 are in `docs/plan-phases/phase-6-hardening-release.md` under 6f-1.

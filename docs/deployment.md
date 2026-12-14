@@ -71,6 +71,7 @@ Wants=network-online.target
 
 [Service]
 User=distlib
+Environment=MALLOC_ARENA_MAX=2
 ExecStart=/usr/local/bin/distlib --data-dir /var/lib/distlib run
 TimeoutStopSec=60
 Restart=on-abnormal
@@ -84,6 +85,10 @@ WantedBy=multi-user.target
 store fails (a full disk, say), and restarting does not help either. Both are in the log. A core
 node whose Raft stops for good exits with status 75 instead, and a restart is what it needs:
 `RestartForceExitStatus=75` does it. Docker's restart policies cannot tell the statuses apart.
+
+`MALLOC_ARENA_MAX=2` keeps glibc to two heaps, where its default allows eight per core; with a
+100k-item catalogue a node then uses 15–34 % less memory. Set it however the node is started; the
+Docker image does.
 
 ## A node behind the group's protocol
 
