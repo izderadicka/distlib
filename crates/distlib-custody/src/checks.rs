@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{sync::watch, task::JoinHandle};
 use tracing::Instrument as _;
 
-use crate::Repairs;
+use crate::{Repairs, damage::write_whole};
 
 /// What the checks are made with.
 pub struct CheckSources {
@@ -129,9 +129,7 @@ impl Progress {
 
     /// Writes it to `file`, whole or not at all.
     fn save(&self, file: &Path) -> std::io::Result<()> {
-        let staged = file.with_extension("partial");
-        std::fs::write(&staged, serde_json::to_vec(self)?)?;
-        std::fs::rename(&staged, file)
+        write_whole(file, &serde_json::to_vec(self)?)
     }
 
     /// `hash` checked at `now`; `wrapped` if it began a new pass.

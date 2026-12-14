@@ -27,8 +27,8 @@ use distlib_core::{
     WishStatus,
 };
 use distlib_custody::{
-    CheckSources, Checks, Coverage, CoverageSources, Custody, CustodySources, FreeSpace, PinCounts,
-    ProbeSources, Probes, RepairSources, Repairs, Storage, StorageSources,
+    CheckSources, Checks, Coverage, CoverageSources, Custody, CustodySources, DamageRecord,
+    FreeSpace, PinCounts, ProbeSources, Probes, RepairSources, Repairs, Storage, StorageSources,
 };
 use distlib_net::{AllowlistHooks, Transport, allowlist, endpoint::configure};
 use distlib_store::{
@@ -120,6 +120,10 @@ fn availability(
 /// The coverage `Api` reports, from `custody`, the probes `group.check`
 /// makes, the repairs a download hands a damaged copy to, and checks of kept
 /// copies that check nothing.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a test's wiring: each is a part the node runs"
+)]
 fn coverage_probes_and_repairs(
     custody: &Custody,
     node: &MembershipNode,
@@ -128,6 +132,7 @@ fn coverage_probes_and_repairs(
     availability: &Availability,
     catalogue: &Catalogue,
     storage: &Storage,
+    damage: DamageRecord,
 ) -> (Coverage, Probes, Repairs, Checks) {
     let coverage = Coverage::start(
         CoverageSources {
@@ -158,6 +163,7 @@ fn coverage_probes_and_repairs(
         availability: availability.clone(),
         holdings: catalogue.holdings().clone(),
         storage: storage.clone(),
+        damage,
     });
     let checks = Checks::start(CheckSources {
         blobs: blobs.clone(),
@@ -334,6 +340,7 @@ impl Harness {
             &availability,
             &catalogue,
             &storage,
+            DamageRecord::load(dir.path().join("damaged.json")),
         );
         let server = serve(
             SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
@@ -531,6 +538,7 @@ impl Harness {
             &availability,
             &catalogue,
             &storage,
+            DamageRecord::load(dir.path().join("damaged.json")),
         );
         let server = serve(
             SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),

@@ -14,6 +14,7 @@ node. The machine it should run on is in [deployment.md](deployment.md).
 | `blobs/` | content: media files, and the catalogue's values | fetched again from the group, where others hold it |
 | `db/`, `index/` | the read model and search index | rebuilt from `docs/` at the next start |
 | `checks.json` | how far the checks of kept copies got | they start over |
+| `damaged.json` | the copies found damaged and not put right yet | the checks find them again; until then the node announces them |
 | `format` | the data directory's format | written again |
 
 `docs/` and `blobs/` belong together: the catalogue's entries are in one and their values in the
@@ -138,6 +139,14 @@ old release, while a majority of the core is up.
 
 After a protocol raise there is no rolling back: the group speaks the new protocol, and an older
 release stops at it.
+
+## Known log lines
+
+`ERROR ... task failed: task ... panicked with message "poisoned storage should not be used"`,
+with a panic message printed just before it, comes from iroh-blobs. It appears when a copy's file
+is gone, or while the node shuts down. One task inside the blob store stops, and the download
+that reached it fails and is tried again later. The node keeps running, and nothing on disk is
+lost. A copy whose file is gone is found by the checks and repaired.
 
 ## Not drilled yet
 

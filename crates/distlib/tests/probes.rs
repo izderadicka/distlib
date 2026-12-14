@@ -41,6 +41,7 @@ use tempfile::TempDir;
 mod common;
 use common::{
     api, config, found_and_settled, init_logging, until, until_projected, until_released,
+    until_within,
 };
 
 const GB: u64 = 1_000_000_000;
@@ -480,6 +481,80 @@ async fn a_damaged_copy_nobody_can_repair_is_withheld_and_kept() {
     assert_eq!(std::fs::read(&bytes).unwrap(), damaged, "the copy is kept");
 
     for node in [second, third] {
+        node.runtime.shutdown().await;
+    }
+}
+
+/// **A damaged copy stays withheld across a restart** (#280, finding 1): the
+/// custodian finds its copy damaged on a download, with no provider online to
+/// repair it from, and restarts with its checks off. The others do not count
+/// it again; once the founder is back, it is repaired and counted again.
+///
+/// **Mutation check:** a node that does not withhold its recorded damage
+/// before it beats announces the copy again at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_copy_stays_withheld_across_a_restart_until_it_is_repaired() {
+    init_logging();
+    let dir = TempDir::new().unwrap();
+    let probes_off = GroupSettings {
+        probes: false,
+        ..settings()
+    };
+    let ([founder, second, third], book, blob) =
+        a_book_kept(dir.path(), &probes_off, PLEDGES).await;
+    let core = [founder.id, second.id, third.id];
+    let counted = |node: &Node, holder: MemberId| {
+        node.runtime.availability().holders(&book).contains(&holder)
+    };
+    until(
+        "the third member counts the custodian a holder",
+        || async { counted(&third, second.id) },
+        |counted| *counted,
+    )
+    .await;
+    let (founder_key, founder_dir) = founder.stop().await;
+    let bytes = second.bytes_of(blob);
+    let book_bytes = std::fs::read(&bytes).unwrap();
+    let mut damaged = book_bytes.clone();
+    damaged[BOOK / 2] ^= 1;
+    std::fs::write(&bytes, &damaged).unwrap();
+    let failed = second.download(book, dir.path(), "first").await;
+    assert_eq!(failed["state"], "failed", "{failed}");
+    until(
+        "the third member no longer counts the custodian a holder",
+        || async { counted(&third, second.id) },
+        |counted| !*counted,
+    )
+    .await;
+
+    let (key, seconds_dir) = second.stop().await;
+    let second = Node::start_checking(key, &core, seconds_dir, 0).await;
+    assert_eq!(second.runtime.repairs().counts().damaged, 1, "recorded");
+    // Several beats of the restarted custodian, each of which would announce it.
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!counted(&third, second.id), "withheld across the restart");
+    }
+    assert_eq!(std::fs::read(&bytes).unwrap(), damaged, "kept as it is");
+
+    let founder = Node::start_checking(founder_key, &core, founder_dir, 0).await;
+    // The repair tried at the restart failed, and the next waits a minute.
+    until_within(
+        Duration::from_secs(150),
+        "the custodian's copy is put right from the founder",
+        || async { second.runtime.repairs().counts() },
+        |counts| (counts.damaged, counts.repaired) == (0, 1),
+    )
+    .await;
+    assert_eq!(std::fs::read(&bytes).unwrap(), book_bytes);
+    until(
+        "the third member counts the custodian again",
+        || async { counted(&third, second.id) },
+        |counted| *counted,
+    )
+    .await;
+
+    for node in [founder, second, third] {
         node.runtime.shutdown().await;
     }
 }

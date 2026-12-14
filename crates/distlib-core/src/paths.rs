@@ -127,6 +127,12 @@ impl DataDir {
         self.0.join("index")
     }
 
+    /// `<root>/damaged.json` — the copies found damaged and not put right yet
+    /// (#280).
+    pub fn damaged_file(&self) -> PathBuf {
+        self.0.join("damaged.json")
+    }
+
     /// `<root>/checks.json` — how far the checks of kept copies have got
     /// (6b-3).
     pub fn checks_file(&self) -> PathBuf {

@@ -6,6 +6,7 @@
 
 mod checks;
 mod coverage;
+mod damage;
 mod emergency;
 mod failed_copies;
 mod pins;
@@ -36,9 +37,10 @@ use tracing::Instrument as _;
 
 pub use checks::{CheckSources, CheckStatus, Checks};
 pub use coverage::{COVERAGE_EVERY, Coverage, CoverageSources, MemberCoverage};
+pub use damage::DamageRecord;
 pub use pins::{PinCounts, PinManager, PinSources};
 pub use probes::{PROBE_WITHIN, ProbeCounts, ProbeError, ProbeSources, Probes};
-pub use repairs::{RepairCounts, RepairSources, Repairs};
+pub use repairs::{RepairCounts, RepairSources, Repairs, withhold_recorded_damage};
 use service::Published;
 pub use serving::PledgedOnly;
 pub use storage::{FreeSpace, Reservation, Room, Storage, StorageError, StorageSources};

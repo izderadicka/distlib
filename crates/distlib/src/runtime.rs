@@ -28,8 +28,8 @@ use distlib_core::{
 };
 use distlib_custody::{
     COVERAGE_EVERY, CheckSources, Checks, Coverage, CoverageSources, Custody, CustodySources,
-    FreeSpace, PinManager, PinSources, PledgedOnly, ProbeSources, Probes, RepairSources, Repairs,
-    Storage, StorageSources,
+    DamageRecord, FreeSpace, PinManager, PinSources, PledgedOnly, ProbeSources, Probes,
+    RepairSources, Repairs, Storage, StorageSources, withhold_recorded_damage,
 };
 use distlib_net::{
     AllowlistHooks, Blobs, BytePacer, NetError, Transport, allowlist, blobs::serving_events,
@@ -108,6 +108,10 @@ impl Runtime {
     /// which. Only the ALPNs the endpoint advertises are declared out of
     /// order — they have to be, since the endpoint exists before any handler
     /// does. That is the gap [`MembershipNode::protocols`] is tested against.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the order of the steps is what this documents; each says why it comes where it does"
+    )]
     pub async fn start(secret: &SecretKey, config: &Config, data_dir: &DataDir) -> Result<Self> {
         // `init` has usually done this, and `run` refuses a directory with no
         // identity in it — but a caller that starts a node from a key it holds
@@ -147,6 +151,10 @@ impl Runtime {
         .context("could not start the catalogue")?;
         // The event bus, before anything that publishes into it.
         let tasks = Tasks::new(distlib_api::events::bus());
+        // Before the heartbeat: a copy found damaged before a restart is not
+        // announced again (#280).
+        let damage = DamageRecord::load(data_dir.damaged_file());
+        withhold_recorded_damage(&damage, &store, catalogue.holdings()).await;
         // On the same swarm, one topic the whole group shares, apart from the
         // membership and catalogue topics. It beats once this node knows its
         // group and where it is, and both arrive from the node.
@@ -188,6 +196,7 @@ impl Runtime {
                 events: tasks.events(),
                 config,
                 data_dir,
+                damage: &damage,
             },
         );
 
@@ -493,6 +502,8 @@ struct CustodyInputs<'a> {
     config: &'a Config,
     /// Where the checks of kept copies save how far they have got.
     data_dir: &'a DataDir,
+    /// The damaged copies recorded, withheld already, to repair.
+    damage: &'a DamageRecord,
 }
 
 /// What keeps this node's custody: working it out, keeping it within the
@@ -695,6 +706,7 @@ fn start_repairs(me: MemberId, inputs: &CustodyInputs<'_>, storage: &Storage) ->
         availability: inputs.availability.clone(),
         holdings: inputs.catalogue.holdings().clone(),
         storage: storage.clone(),
+        damage: inputs.damage.clone(),
     });
     let checks = Checks::start(CheckSources {
         blobs: inputs.blobs.clone(),
