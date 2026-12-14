@@ -676,10 +676,12 @@ async fn a_repair_with_no_room_on_the_volume_waits_for_room() {
 
     let (key, seconds_dir) = second.stop().await;
     let second = Node::start_checking(key, &core, seconds_dir, CHECKING).await;
+    // At least once: the copy recorded as damaged is repaired at once, and
+    // a check that finds it still gone meanwhile has it repaired again.
     until(
         "the custodian's copy is put right, with room",
         || async { second.runtime.repairs().counts() },
-        |counts| counts.repaired == 1,
+        |counts| counts.repaired >= 1,
     )
     .await;
     assert_eq!(std::fs::read(&bytes).unwrap(), book_bytes);
