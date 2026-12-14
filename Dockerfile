@@ -40,6 +40,10 @@ USER distlib
 ENV DISTLIB_DATA_DIR=/data
 VOLUME /data
 
+# glibc's default of up to eight heaps per core holds freed memory; two use
+# 15-34 % less at 100k items (6g-8a).
+ENV MALLOC_ARENA_MAX=2
+
 # Inside a container, loopback is the container's own: both listeners bind
 # every interface, and which of them the host exposes, and where, is decided
 # by `docker run -p`. The API is guarded by its token either way; publish it

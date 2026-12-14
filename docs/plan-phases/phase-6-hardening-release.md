@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed (#263), 6f-1b (#264), 6f-2 (#265), 6f-3 (#267), 6g-1 (#268), 6g-2 (#269), 6g-3 (#270), 6g-4 (#271), 6g-5 (#272), 6g-6a (#275), 6g-6b (#276), 6h-1 and 6g-7a (#281), 6g-7b (#285), 6g-7c (#286, #287), 6g-7d (#288).** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed (#263), 6f-1b (#264), 6f-2 (#265), 6f-3 (#267), 6g-1 (#268), 6g-2 (#269), 6g-3 (#270), 6g-4 (#271), 6g-5 (#272), 6g-6a (#275), 6g-6b (#276), 6h-1 and 6g-7a (#281), 6g-7b (#285), 6g-7c (#286, #287), 6g-7d (#288), 6g-8a.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -547,6 +547,41 @@ Ivan's review of `v0.1.0-rc.1` (#280), before 6h-2's drills (P6-26):
   by a check or a download, and dropped when it is put right, each written whole at
   once. On start it is withheld from the catalogue before the first heartbeat, and the repairs
   begin with it.
+
+### 6g-8 — a 100k-item catalogue (9 PRs)
+
+v1 supports hundreds of members and 100k+ items (Ivan, P6-29). Measured on master after 6g-7, 5
+members and 100k items: a newcomer was stopped by the store watchdog, 3 of 3 times; one member's
+read model stopped at 939 items until it was restarted; adds slowed from 120/s to 11/s; each node
+used 1.3–3.2 GB, which did not fall when idle; and idle work took 16–27 % of a core. The rest of
+#282 goes in here too:
+- **6g-8a** — glibc's heaps limited to two (#282 item 8).
+
+  *Done:* `MALLOC_ARENA_MAX=2` in the Docker image and in `docs/deployment.md`'s systemd unit.
+  On a 3-member group restarted on 100k items, 15–34 % less memory at the same time after start
+  (at 10 minutes 1.0–1.6 GB, against 1.4–2.0 GB). `bench/scale.py` is the measurement's harness.
+- **6g-8b** — no pass over the whole catalogue where a request or a start waits on it:
+  `node.status` keeps the storage use as a running total rather than listing every blob tag
+  whenever one changed (3.5 s at 100k), and a start does not replay every item into the read
+  model (3 minutes at 100k).
+- **6g-8c** — redb's page caches capped (item 8). After 6g-8b: capped at 64 MiB first, they made
+  `node.status` take over 5 s.
+- **6g-8d** — the store watchdog stops a node on store errors only, and a shutdown has a
+  deadline (item 3).
+- **6g-8e** — the read model keeps up: diagnosed and fixed. During an import the adding member's
+  read model also fell behind its adds, 12 items/s against 140.
+- **6g-8f** — a member's own items: an add costs the same at any catalogue size, and the API
+  answers without first reading each own item back (part of item 4; about 3 minutes for a member
+  that added 100k items).
+- **6g-8g** — a newcomer catches up on a 100k catalogue (item 9). Timeboxed.
+- **6g-8h** — idle work: coverage only on change, the content sweep from one blob listing
+  (items 5, 6).
+- **6g-8i** — the backstop syncs with 3 random members (item 7), the small fixes (item 10), and a
+  proposal the log rejects is answered as rejected, not applied.
+
+Accepted on `bench/scale.py` at 100k items: a newcomer joins, steady memory is under 300 MiB, and
+idle work is under 5 % of a core. Replaying the read model on a membership change (item 4) waits
+for these numbers.
 
 ### 6h — §9's acceptance, drills and soak (2 PRs)
 
