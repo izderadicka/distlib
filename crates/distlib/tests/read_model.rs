@@ -253,6 +253,120 @@ async fn a_read_model_that_was_lost_is_rebuilt_from_the_document() {
     alice.shutdown().await;
 }
 
+/// Bob's projection of `item`, once he has one.
+async fn projected(bob: &Runtime, item: ItemId) -> StoredItem {
+    until(
+        &format!("bob projects {item}"),
+        || async { bob.store().item(item).await.unwrap() },
+        Option::is_some,
+    )
+    .await
+    .expect("projected")
+}
+
+/// Puts bob's row of `item` wrong by hand: a replay writes it right again,
+/// and going on from a clean stop leaves it as it is.
+async fn put_wrong(bob: &Runtime, item: ItemId) {
+    let mut wrong = projected(bob, item).await;
+    wrong.item.title = Some("Put wrong by hand".to_owned());
+    bob.store().upsert_item(wrong).await.unwrap();
+}
+
+/// A node stopped cleanly goes on from where it stopped rather than replay
+/// the document (6g-8b2), and an item that reached its catalogue as it
+/// stopped, not projected yet, is projected at its next start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_stopped_cleanly_goes_on_from_where_it_stopped() {
+    init_logging();
+    let dir = TempDir::new().unwrap();
+    let (alice, bob, bob_key, config) = a_founded_pair(dir.path()).await;
+    alice.catalogue().ready().await;
+    alice.catalogue().write(&an_item(6, "Dune")).await.unwrap();
+    agree_on(&bob, &alice, 1, "after the first item").await;
+    // Projected from a batch, which takes every change waiting with it: the
+    // first item's own changes, left from bob's start, are not carried below.
+    alice
+        .catalogue()
+        .write(&an_item(5, "God Emperor of Dune"))
+        .await
+        .unwrap();
+    agree_on(&bob, &alice, 2, "before the row is put wrong").await;
+    put_wrong(&bob, item_id(6)).await;
+
+    // Bob projects nothing more, so the next item reaches his catalogue
+    // alone.
+    bob.projection().stop();
+    alice
+        .catalogue()
+        .write(&an_item(7, "Dune Messiah"))
+        .await
+        .unwrap();
+    until(
+        "bob's catalogue has the second item",
+        || async { bob.catalogue().item_ids().await.unwrap() },
+        |ids| ids.contains(&item_id(7)),
+    )
+    .await;
+    assert_eq!(bob.store().item(item_id(7)).await.unwrap(), None);
+    bob.shutdown().await;
+    drop(bob);
+    let bobs_dir = DataDir::new(dir.path().join("bob"));
+    until_released(&bobs_dir).await;
+
+    let bob = Runtime::start(&bob_key, &config, &bobs_dir).await.unwrap();
+    // Changes once what the start does is done, replay or not.
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        bob.projection().replays().changed(),
+    )
+    .await
+    .expect("the start's projection finishes")
+    .unwrap();
+    until(
+        "bob projects the second item at the start",
+        || async { bob.store().item(item_id(7)).await.unwrap() },
+        |item| item.as_ref().map(|stored| &stored.item) == Some(&an_item(7, "Dune Messiah")),
+    )
+    .await;
+    assert_eq!(
+        projected(&bob, item_id(6)).await.item.title.as_deref(),
+        Some("Put wrong by hand"),
+        "not replayed"
+    );
+
+    bob.shutdown().await;
+    alice.shutdown().await;
+}
+
+/// A node that did not stop cleanly, its projection stopped where it was as a
+/// crash leaves it, replays at its next start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_did_not_stop_cleanly_replays() {
+    init_logging();
+    let dir = TempDir::new().unwrap();
+    let (alice, bob, bob_key, config) = a_founded_pair(dir.path()).await;
+    alice.catalogue().ready().await;
+    alice
+        .catalogue()
+        .write(&an_item(8, "Hyperion"))
+        .await
+        .unwrap();
+    agree_on(&bob, &alice, 1, "before the row is put wrong").await;
+    put_wrong(&bob, item_id(8)).await;
+
+    bob.projection().shutdown();
+    bob.shutdown().await;
+    drop(bob);
+    let bobs_dir = DataDir::new(dir.path().join("bob"));
+    until_released(&bobs_dir).await;
+
+    let bob = Runtime::start(&bob_key, &config, &bobs_dir).await.unwrap();
+    agree_on(&bob, &alice, 1, "after the replay").await;
+
+    bob.shutdown().await;
+    alice.shutdown().await;
+}
+
 /// How long an item the content sweep repaired may take to be projected
 /// whole: the sweep's first round, five seconds after the catalogue opens,
 /// and room to spare — but under the thirty seconds after which a sync round
@@ -490,7 +604,6 @@ async fn a_reindex_names_an_item_that_did_not_project_and_status_counts_it() {
         .await
         .unwrap();
     runtime.catalogue().ready().await;
-    let mut events = runtime.events().subscribe();
 
     let mut absurd = listed_item(1);
     for file in absurd.files.values_mut() {
@@ -499,19 +612,20 @@ async fn a_reindex_names_an_item_that_did_not_project_and_status_counts_it() {
     runtime.catalogue().write(&absurd).await.unwrap();
     let after = listed_item(2).id;
     runtime.catalogue().write(&listed_item(2)).await.unwrap();
-    until_heard(
-        "the item written after it is projected",
-        &mut events,
-        |event| *event == (Event::ItemAdded { item_id: after }),
+
+    // Polled, not heard: the start's replay may be what projects these, and
+    // a replay publishes nothing and counts its failures once it is done.
+    let api = api(&runtime, &key);
+    until(
+        "the item written after it is projected, and the other counted",
+        || async {
+            let projected = runtime.store().item(after).await.unwrap().is_some();
+            let status = api.call("node.status", None).await.unwrap();
+            (projected, status["read_model"].clone())
+        },
+        |seen| *seen == (true, json!({ "stopped": false, "items_not_projected": 1 })),
     )
     .await;
-
-    let api = api(&runtime, &key);
-    let status = api.call("node.status", None).await.unwrap();
-    assert_eq!(
-        status["read_model"],
-        json!({ "stopped": false, "items_not_projected": 1 })
-    );
     let reindexed = api.call("admin.reindex", None).await.unwrap();
     assert_eq!(reindexed, json!({ "not_projected": [absurd.id] }));
 

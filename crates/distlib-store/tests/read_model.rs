@@ -756,6 +756,7 @@ async fn a_store_of_another_version_is_started_afresh() {
             "alone_since",
             "blob_last_used",
             "bookmarks",
+            "clean_stop",
             "item_files",
             "items",
             "last_used",

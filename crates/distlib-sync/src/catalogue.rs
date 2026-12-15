@@ -1286,7 +1286,7 @@ async fn open_when_founded(opening: Opening) {
     // does *not* do is take only the new ones — it dials every peer in the list,
     // which is why what it is handed is kept narrow.
     //
-    // All four arms run until shutdown, which only the re-offering one can
+    // All three arms run until shutdown, which only the re-offering one can
     // see: it holds `opened`, so when its receivers go it returns and the
     // others are dropped with it.
     let (sync_again, asked) = mpsc::unbounded_channel();
@@ -1296,17 +1296,14 @@ async fn open_when_founded(opening: Opening) {
         missing,
     };
     let news = pump.news();
+    // A task of its own, which `Catalogue::shutdown` leaves running: it ends
+    // when the document's events do, as the router closes the docs engine,
+    // and so the reader's last batch has every change the document had
+    // (6g-8b2). Nothing to read leaves the reader the content sweep's news.
+    if let Some(events) = events {
+        tokio::spawn(async move { pump.run(events, &asks).await }.in_current_span());
+    }
     tokio::select! {
-        () = async move {
-            match events {
-                Some(events) => pump.run(events, &asks).await,
-                // Nothing to read. The reader still hears from the content
-                // sweep, which holds its own handle on the same news.
-                None => drop(pump),
-            }
-            // The stream ends at shutdown. The other arms go on until then.
-            std::future::pending::<()>().await;
-        } => {}
         () = offer_peers_as_they_are_learned(
             doc.clone(),
             membership.clone(),

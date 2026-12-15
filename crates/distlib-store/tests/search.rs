@@ -203,6 +203,7 @@ async fn an_index_reopens_onto_what_it_already_held() {
     let first = SearchIndex::open(Some(dir.path().to_path_buf()))
         .await
         .expect("the index opens");
+    assert!(first.opened_empty(), "a new index");
     first
         .index_item(Item {
             title: Some("Neuromancer".to_owned()),
@@ -216,6 +217,7 @@ async fn an_index_reopens_onto_what_it_already_held() {
     let second = SearchIndex::open(Some(dir.path().to_path_buf()))
         .await
         .expect("the index opens again");
+    assert!(!second.opened_empty(), "kept");
     assert_eq!(second.search("Neuromancer", 10).await.unwrap(), vec![id]);
 }
 
@@ -301,6 +303,7 @@ async fn an_index_from_before_versions_is_started_afresh() {
     let index = SearchIndex::open(Some(dir.path().to_path_buf()))
         .await
         .expect("an old index opens");
+    assert!(index.opened_empty(), "started afresh");
     assert_eq!(
         index.search("over", 10).await.unwrap(),
         Vec::new(),

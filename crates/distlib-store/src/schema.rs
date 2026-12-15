@@ -21,16 +21,16 @@
 ///
 /// **Bump it with any change to either**, in the PR that makes the change.
 /// Everything in the read model but `last_used`, `blob_last_used` and `alone_since` is derived from
-/// the document and replayed in full at every start (C7), so a read model of another
-/// version is not migrated: it is thrown away and the replay that runs anyway
-/// refills it. The three are lost with it, which leaves the cache equally old and
+/// the document and replayed in full at a start that follows no clean stop (C7, 6g-8b2), so a
+/// read model of another version is not migrated: it is thrown away, its clean stop with it,
+/// and the replay refills it. The three are lost with it, which leaves the cache equally old and
 /// starts each item's time alone over once.
 /// A phase-3 read model has no version at all, which reads as 0.
 ///
 /// Kept in SQLite's `PRAGMA user_version` and in the index directory's
 /// `VERSION` file, because each half can be opened, and so has to be judged,
 /// on its own.
-pub const READ_MODEL_VERSION: u32 = 11;
+pub const READ_MODEL_VERSION: u32 = 12;
 
 /// Run on every connection, before anything else.
 ///
@@ -161,5 +161,12 @@ CREATE TABLE IF NOT EXISTS blob_last_used (
 CREATE TABLE IF NOT EXISTS alone_since (
     item  TEXT    PRIMARY KEY,
     since INTEGER NOT NULL
+) STRICT;
+
+-- What the projection kept at a clean stop, as JSON, so that the next start
+-- does not replay the document (6g-8b2). One row at most, taken at a start.
+CREATE TABLE IF NOT EXISTS clean_stop (
+    id     INTEGER PRIMARY KEY CHECK (id = 0),
+    record TEXT    NOT NULL
 ) STRICT;
 ";
