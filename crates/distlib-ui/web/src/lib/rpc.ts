@@ -63,18 +63,21 @@ export interface PinCounts {
   releasing: number;
 }
 
-/** The bytes a node keeps, each blob once under the strongest reason. */
+/**
+ * The bytes a node keeps, each blob once under the strongest reason; each
+ * `null` until the node has counted them once after it started.
+ */
 export interface Storage {
   /** `[storage] limit_bytes`; `null` for no limit. */
   limit_bytes: number | null;
   /** What this node added. */
-  own_bytes: number;
+  own_bytes: number | null;
   /** What it keeps for the group's custody. */
-  custody_bytes: number;
+  custody_bytes: number | null;
   /** Copies of items left with one copy elsewhere, kept until their custodians hold them again. */
-  emergency_bytes: number;
+  emergency_bytes: number | null;
   /** What it downloaded or kept after custody, evicted when space is short. */
-  cache_bytes: number;
+  cache_bytes: number | null;
   /** What is not cache over the limit on its own: nothing left to evict. */
   mandatory_over_limit: boolean;
   /** When the last garbage collection pass began, in microseconds since the epoch. */

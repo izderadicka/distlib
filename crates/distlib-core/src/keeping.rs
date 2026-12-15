@@ -7,7 +7,7 @@
 //! them is released.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     str::FromStr,
 };
 
@@ -17,7 +17,7 @@ use crate::{ContentHash, ItemId};
 ///
 /// Ordered strongest first, so a blob kept for two reasons counts under the
 /// lesser of them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum KeepReason {
     /// This node added the item: kept for as long as it is a member.
     Own,
@@ -105,16 +105,35 @@ impl KeptBlobs {
         self.0.iter().map(|(hash, kept)| (*hash, kept.bytes))
     }
 
-    /// Adds the tag that keeps `blob`, of `bytes`, for `reason` and `item`.
+    /// Adds the tag that keeps `blob`, of `bytes`, for `reason` and `item`;
+    /// a tag already here is not added twice.
     pub fn add(&mut self, reason: KeepReason, item: ItemId, blob: ContentHash, bytes: u64) {
-        self.0
-            .entry(blob)
-            .or_insert(KeptBlob {
-                bytes,
-                tags: Vec::new(),
-            })
-            .tags
-            .push((reason, item));
+        let kept = self.0.entry(blob).or_insert(KeptBlob {
+            bytes,
+            tags: Vec::new(),
+        });
+        kept.bytes = bytes;
+        if !kept.tags.contains(&(reason, item)) {
+            kept.tags.push((reason, item));
+        }
+    }
+
+    /// Removes the tag that keeps `blob` for `reason` and `item`, and the
+    /// blob with its last tag.
+    pub fn remove(&mut self, reason: KeepReason, item: ItemId, blob: ContentHash) {
+        if let Entry::Occupied(mut kept) = self.0.entry(blob) {
+            kept.get_mut().tags.retain(|tag| *tag != (reason, item));
+            if kept.get().tags.is_empty() {
+                kept.remove();
+            }
+        }
+    }
+
+    /// Sets the size of `blob`, if it is kept.
+    pub fn resize(&mut self, blob: ContentHash, bytes: u64) {
+        if let Some(kept) = self.0.get_mut(&blob) {
+            kept.bytes = bytes;
+        }
     }
 
     /// The bytes kept for each reason, each blob counted once under the
@@ -310,6 +329,25 @@ mod tests {
         );
         assert_eq!(kept.usage().mandatory_bytes(), 127);
         assert_eq!(kept.usage().total_bytes(), 130);
+    }
+
+    #[test]
+    fn a_tag_added_twice_counts_once_and_a_blob_goes_with_its_last_tag() {
+        let mut kept = KeptBlobs::default();
+        kept.add(KeepReason::Own, item(1), blob(1), 0);
+        let once = kept.clone();
+        kept.add(KeepReason::Own, item(1), blob(1), 0);
+        assert_eq!(kept, once, "the same tag again");
+        kept.add(KeepReason::Cache, item(2), blob(1), 0);
+        kept.resize(blob(1), 10);
+        kept.resize(blob(2), 99);
+        assert_eq!(kept.usage().own_bytes, 10, "the size set");
+        assert_eq!(kept.usage().total_bytes(), 10, "an unkept blob not sized");
+
+        kept.remove(KeepReason::Own, item(1), blob(1));
+        assert_eq!(kept.usage().cache_bytes, 10, "the other tag keeps it");
+        kept.remove(KeepReason::Cache, item(2), blob(1));
+        assert_eq!(kept, KeptBlobs::default());
     }
 
     #[test]

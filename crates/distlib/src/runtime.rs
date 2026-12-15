@@ -173,7 +173,8 @@ impl Runtime {
         // What fills the read model: after the catalogue, and before the
         // router so it watches before any peer sends changes — it replays the
         // document either way, but subscribing late is more work.
-        let upkeep = StorageUpkeep::start(&store, served, &collections, gc_interval(config));
+        let upkeep =
+            StorageUpkeep::start(&store, &media, served, &collections, gc_interval(config));
         let store_watch = StoreWatch::start(&media, &catalogue);
         let uploads = open_uploads(config, data_dir).await?;
         let projection = Projection::start(
@@ -779,11 +780,14 @@ struct StorageUpkeep {
     served_recorder: JoinHandle<()>,
     /// Reports garbage collection once it stops (C42).
     collection_watch: JoinHandle<()>,
+    /// Counts what is kept, once, for `node.status` (6g-8b1).
+    first_count: JoinHandle<()>,
 }
 
 impl StorageUpkeep {
     fn start(
         store: &Store,
+        media: &Blobs,
         served: mpsc::Receiver<ContentHash>,
         collections: &watch::Receiver<Option<SystemTime>>,
         gc_interval: Duration,
@@ -794,12 +798,24 @@ impl StorageUpkeep {
                 collections.clone(),
                 gc_interval,
             )),
+            first_count: tokio::spawn(count_kept(media.clone())),
         }
     }
 
     fn stop(&self) {
         self.served_recorder.abort();
         self.collection_watch.abort();
+        self.first_count.abort();
+    }
+}
+
+async fn count_kept(media: Blobs) {
+    let started = tokio::time::Instant::now();
+    match media.count_kept().await {
+        Ok(()) => tracing::info!(took = ?started.elapsed(), "counted what this node keeps"),
+        Err(error) => {
+            tracing::error!(%error, "could not count what this node keeps; node.status shows no storage use until a restart");
+        }
     }
 }
 
