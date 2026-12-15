@@ -585,7 +585,11 @@ used 1.3–3.2 GB, which did not fall when idle; and idle work took 16–27 % of
     for content in the read model's `clean_stop` table (read-model version 12). A start takes the
     record, durably, and goes on from it if the build, the members and the search index are
     unchanged; otherwise, and after a crash or a stop that took over 10 s, it replays (P6-31).
-    MEASURED
+    On the 3-member group with 100k items, restarted after a clean stop: the read model went on
+    0.2–0.3 s after the process started, holdings restored (99,998, 45,052 and 42,924 items),
+    where the first start replayed for about 3–4 minutes; every member listed every item by
+    109 s, against 263 s, which is now the founder's API (6g-8f). Shutdown took as long as before,
+    1–3.5 s.
 - **6g-8c** — redb's page caches capped (item 8). After 6g-8b: capped at 64 MiB first, they made
   `node.status` take over 5 s.
 - **6g-8d** — the store watchdog stops a node on store errors only, and a shutdown has a
