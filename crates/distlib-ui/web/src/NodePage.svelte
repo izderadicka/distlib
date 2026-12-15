@@ -168,6 +168,11 @@
     }
     return node.raft ? `core — ${node.raft.toLowerCase()}` : "core";
   }
+
+  /** Bytes kept, which a node counts once after it starts. */
+  function kept(count: number | null): string {
+    return count === null ? "counting…" : bytes(count);
+  }
 </script>
 
 {#if failure}
@@ -232,13 +237,13 @@
       <dt>Limit</dt>
       <dd>{storage.limit_bytes === null ? "none" : bytes(storage.limit_bytes)}</dd>
       <dt>Added here</dt>
-      <dd>{bytes(storage.own_bytes)}</dd>
+      <dd>{kept(storage.own_bytes)}</dd>
       <dt>Kept for the group</dt>
-      <dd>{bytes(storage.custody_bytes)}</dd>
+      <dd>{kept(storage.custody_bytes)}</dd>
       <dt>Emergency copies</dt>
-      <dd>{bytes(storage.emergency_bytes)}</dd>
+      <dd>{kept(storage.emergency_bytes)}</dd>
       <dt>Cache</dt>
-      <dd>{bytes(storage.cache_bytes)}</dd>
+      <dd>{kept(storage.cache_bytes)}</dd>
     </dl>
     {#if storage.mandatory_over_limit}
       <p class="failure">

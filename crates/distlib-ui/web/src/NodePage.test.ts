@@ -398,6 +398,21 @@ describe("the node page", () => {
     expect(cells().map((row) => row[5])).toEqual(["—", "3 of 4", "—"]);
   });
 
+  it("says what is kept is being counted until the node has counted it", async () => {
+    const counting = { own_bytes: null, custody_bytes: null, emergency_bytes: null, cache_bytes: null };
+    answer = { ...answer, status: { ...STATUS, storage: { ...STATUS.storage, ...counting } } };
+    open();
+
+    await screen.findByText("Storage");
+    expect(described("Storage")).toEqual({
+      Limit: "500 GB",
+      "Added here": "counting…",
+      "Kept for the group": "counting…",
+      "Emergency copies": "counting…",
+      Cache: "counting…",
+    });
+  });
+
   it("says when there is no storage limit", async () => {
     answer = { ...answer, status: { ...STATUS, storage: { ...STATUS.storage, limit_bytes: null } } };
     open();

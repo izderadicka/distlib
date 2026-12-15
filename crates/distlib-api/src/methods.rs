@@ -253,15 +253,16 @@ impl Api {
         self.unpublished_own.replace(unpublished);
         Ok(json!({
             "limit_bytes": self.storage.limit(),
-            "own_bytes": usage.own_bytes,
-            "custody_bytes": usage.custody_bytes,
-            "emergency_bytes": usage.emergency_bytes,
-            "cache_bytes": usage.cache_bytes,
+            // `null` until the node's first count of them is done (6g-8b1).
+            "own_bytes": usage.map(|usage| usage.own_bytes),
+            "custody_bytes": usage.map(|usage| usage.custody_bytes),
+            "emergency_bytes": usage.map(|usage| usage.emergency_bytes),
+            "cache_bytes": usage.map(|usage| usage.cache_bytes),
             // What is not cache over the limit on its own: nothing left to evict.
-            "mandatory_over_limit": self
+            "mandatory_over_limit": usage.is_some_and(|usage| self
                 .storage
                 .limit()
-                .is_some_and(|limit| usage.mandatory_bytes() > limit.get()),
+                .is_some_and(|limit| usage.mandatory_bytes() > limit.get())),
             "last_collection_at": self.collections.borrow().map(micros_since_epoch),
             // Kept, not let go of; one the catalogue gains since is not counted.
             "unpublished_own_items": unpublished_own_items,
