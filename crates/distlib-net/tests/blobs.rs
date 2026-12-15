@@ -1138,6 +1138,37 @@ async fn what_changes_while_the_first_count_runs_is_counted() {
     );
 }
 
+/// A keep and a release of one tag at once leave the count as the store
+/// has it, whichever reached the store last.
+#[tokio::test]
+async fn a_keep_and_a_release_of_one_tag_at_once_count_as_the_store_has_it() {
+    let store = MemStore::new();
+    let endpoint = endpoint(SecretKey::generate(), Vec::new()).await;
+    let blobs = Blobs::new(&store, &endpoint);
+    blobs.count_kept().await.unwrap();
+    let blob = added(&store, b"one blob").await;
+    let item = ItemId::from_bytes([1; 32]);
+
+    for _ in 0..200 {
+        let (kept, released) = tokio::join!(
+            tokio::spawn({
+                let blobs = blobs.clone();
+                async move { blobs.keep(KeepReason::Cache, item, blob).await }
+            }),
+            tokio::spawn({
+                let blobs = blobs.clone();
+                async move { blobs.release(KeepReason::Cache, item, blob).await }
+            }),
+        );
+        kept.unwrap().unwrap();
+        released.unwrap().unwrap();
+        assert_eq!(
+            counted(&blobs).await,
+            blobs.kept_blobs().await.unwrap().usage()
+        );
+    }
+}
+
 /// A blob kept before its bytes arrived is counted once its fetch ends.
 #[tokio::test]
 async fn a_fetched_blob_is_counted_once_its_fetch_ends() {

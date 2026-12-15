@@ -115,6 +115,7 @@
   }
 
   const reload = reloader(load);
+  const COUNTING_ASKED_AGAIN_MS = 2000;
   const RELOADED_ON = new Set([
     "resync",
     "membership.changed",
@@ -133,6 +134,16 @@
     });
     reload();
     return stop;
+  });
+
+  // A node counts what it keeps once after it starts, and says nothing when
+  // it is done, so the page asks again until it has.
+  $effect(() => {
+    if (status?.storage.own_bytes !== null) {
+      return;
+    }
+    const again = setTimeout(reload, COUNTING_ASKED_AGAIN_MS);
+    return () => clearTimeout(again);
   });
 
   const neighbours = $derived(new Set(status?.sync.neighbours));

@@ -413,6 +413,27 @@ describe("the node page", () => {
     });
   });
 
+  it("asks again until what is kept is counted", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const counting = { own_bytes: null, custody_bytes: null, emergency_bytes: null, cache_bytes: null };
+      answer = { ...answer, status: { ...STATUS, storage: { ...STATUS.storage, ...counting } } };
+      open();
+      await screen.findByText("Storage");
+      expect(described("Storage").Cache).toBe("counting…");
+
+      answer = { ...answer, status: STATUS };
+      await vi.advanceTimersByTimeAsync(2000);
+      await waitFor(() => expect(described("Storage").Cache).toBe("7 MB"));
+
+      const asked = vi.mocked(call).mock.calls.filter(([method]) => method === "node.status").length;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(vi.mocked(call).mock.calls.filter(([method]) => method === "node.status")).toHaveLength(asked);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("says when there is no storage limit", async () => {
     answer = { ...answer, status: { ...STATUS, storage: { ...STATUS.storage, limit_bytes: null } } };
     open();

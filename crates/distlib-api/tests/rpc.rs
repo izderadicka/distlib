@@ -230,6 +230,8 @@ struct Harness {
     tasks: Tasks,
     /// The API's catalogue, for a test to read what `library.add` wrote.
     catalogue: Catalogue,
+    /// The API's blobs, not counted until a test counts them.
+    blobs: distlib_net::Blobs,
     /// Where the server holds uploads, for a test to see what is left there.
     uploads: std::path::PathBuf,
     _dir: TempDir,
@@ -380,6 +382,7 @@ impl Harness {
             search,
             tasks,
             catalogue,
+            blobs,
             uploads: dir.path().join("uploads"),
             _dir: dir,
         }
@@ -579,6 +582,7 @@ impl Harness {
             search,
             tasks,
             catalogue,
+            blobs,
             uploads: dir.path().join("uploads"),
             _dir: dir,
         };
@@ -1198,6 +1202,35 @@ async fn node_status_reports_the_group_this_node_founded() {
         "a node alone has nobody to be a neighbour of (C14)"
     );
     assert_eq!(status["beats_dropped"], json!(0), "nobody beats too fast");
+    let storage = |status: &Value| {
+        [
+            "own_bytes",
+            "custody_bytes",
+            "emergency_bytes",
+            "cache_bytes",
+            "mandatory_over_limit",
+        ]
+        .map(|field| status["storage"][field].clone())
+    };
+    assert_eq!(
+        storage(&status),
+        [
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            json!(false)
+        ],
+        "not counted yet"
+    );
+
+    harness.blobs.count_kept().await.unwrap();
+    let status = harness.call("node.status", Value::Null).await;
+    assert_eq!(
+        storage(&status),
+        [json!(0), json!(0), json!(0), json!(0), json!(false)],
+        "counted"
+    );
 
     harness.shutdown().await;
 }

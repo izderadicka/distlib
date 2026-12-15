@@ -103,8 +103,8 @@ pub struct Blobs {
 /// what update it.
 #[derive(Debug, Default)]
 struct KeptCount {
-    /// Held through each update, the store read it makes included, so two
-    /// cannot interleave.
+    /// Held through each update, with the tag write and the store read it
+    /// makes, so two cannot interleave.
     kept: tokio::sync::Mutex<Counting>,
     /// The blobs being fetched, each with how many fetches of it run. Their
     /// size can appear at any moment, so it is read again at each count.
@@ -153,19 +153,24 @@ impl Fetching {
         }
     }
 
+    /// Waits for the end to be counted. In a task of its own, so that a
+    /// caller giving up meanwhile does not leave the blob marked.
     async fn end(mut self) {
-        if let Some(blobs) = self.blobs.take() {
-            blobs.fetch_ended(self.hash).await;
+        if let Some(ending) = self.spawn_end() {
+            let _ = ending.await;
         }
+    }
+
+    fn spawn_end(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        let blobs = self.blobs.take()?;
+        let hash = self.hash;
+        Some(tokio::spawn(async move { blobs.fetch_ended(hash).await }))
     }
 }
 
 impl Drop for Fetching {
     fn drop(&mut self) {
-        if let Some(blobs) = self.blobs.take() {
-            let hash = self.hash;
-            tokio::spawn(async move { blobs.fetch_ended(hash).await });
-        }
+        self.spawn_end();
     }
 }
 
@@ -384,6 +389,9 @@ impl Blobs {
     /// the fetch's bytes from the moment they land.
     pub async fn keep(&self, reason: KeepReason, item: ItemId, hash: ContentHash) -> Result<()> {
         let tag = reason.tag(item, hash);
+        // Held from before the tag is set, so a release of the same tag at
+        // the same time reaches the count in the order it reached the store.
+        let mut counting = self.count.kept.lock().await;
         self.store
             .tags()
             .set(&tag, to_blobs(hash))
@@ -393,7 +401,7 @@ impl Blobs {
                 tag,
                 source: Box::new(source),
             })?;
-        match &mut *self.count.kept.lock().await {
+        match &mut *counting {
             Counting::NotYet { tags, .. } => {
                 tags.insert((reason, item, hash));
             }
@@ -407,6 +415,8 @@ impl Blobs {
     /// collection when none does.
     pub async fn release(&self, reason: KeepReason, item: ItemId, hash: ContentHash) -> Result<()> {
         let tag = reason.tag(item, hash);
+        // As in `keep`.
+        let mut counting = self.count.kept.lock().await;
         self.store
             .tags()
             .delete(&tag)
@@ -415,7 +425,7 @@ impl Blobs {
                 tag,
                 source: Box::new(source),
             })?;
-        match &mut *self.count.kept.lock().await {
+        match &mut *counting {
             Counting::NotYet { tags, .. } => {
                 tags.insert((reason, item, hash));
             }
