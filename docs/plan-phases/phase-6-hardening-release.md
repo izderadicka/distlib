@@ -568,7 +568,11 @@ used 1.3–3.2 GB, which did not fall when idle; and idle work took 16–27 % of
     *Done:* `Blobs` counts what is kept once, in the background at start, and then keeps the
     count up to date on each keep, release and fetch's end, in memory; a blob being fetched is
     read again at each count, as before. Until the first count is done, `node.status` gives the
-    four byte figures as `null` and the Node page says "counting…". MEASURED
+    four byte figures as `null` and the Node page says "counting…". On the 3-member group
+    restarted on 100k items, `node.status` answered in 3 ms (10 ms at most, against 3.5 s and
+    more), so the API was ready at 147 s, against 1,279 s. The first count took 10–45 s, in the
+    background. Memory was no higher at the same times after start: 1.0–1.6 GB at 12 minutes,
+    as before.
   - **6g-8b2** — a start does not replay every item into the read model (3 minutes at 100k).
     After a clean stop it loads what the replay would have rebuilt (the items held, those waiting
     for content, those not projected) and skips it; after a crash, or with the members changed,
