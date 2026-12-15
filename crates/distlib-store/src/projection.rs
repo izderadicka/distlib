@@ -325,6 +325,13 @@ async fn run(
     replays: watch::Sender<()>,
     not_projected: watch::Sender<BTreeSet<ItemId>>,
 ) {
+    // First, whatever follows: a start that ends in no clean stop of its own
+    // must leave none behind, however early it ends.
+    let last_stop = store.take_clean_stop().await.unwrap_or_else(|error| {
+        tracing::warn!(%error, "could not read the last clean stop; replaying");
+        None
+    });
+
     // A node with no group yet — freshly started, not founded or joined —
     // waits here indefinitely, which `distlib run` warns about on its own. A
     // reindex asked for in that window is answered at once rather than left
@@ -375,7 +382,7 @@ async fn run(
         stopping: stop_asked.clone(),
         carried: Batch::default(),
     };
-    match writer.clean_stop().await {
+    match writer.can_go_on_from(last_stop) {
         Some(clean_stop) => writer.go_on_from(clean_stop).await,
         None => {
             if let Err(error) = writer.replay().await {
@@ -494,14 +501,8 @@ impl ReadModelWriter {
 
     /// The last clean stop's record, if this start can go on from it: the
     /// same build, the same members, and a search index that was kept.
-    async fn clean_stop(&self) -> Option<CleanStop> {
-        let clean_stop = match self.store.take_clean_stop().await {
-            Ok(clean_stop) => clean_stop?,
-            Err(error) => {
-                tracing::warn!(%error, "could not read the last clean stop; replaying");
-                return None;
-            }
-        };
+    fn can_go_on_from(&self, last_stop: Option<CleanStop>) -> Option<CleanStop> {
+        let clean_stop = last_stop?;
         let kept = clean_stop.build == BUILD
             && clean_stop.members == self.members
             && !self.index.opened_empty();
@@ -547,13 +548,17 @@ impl ReadModelWriter {
         self.replays.send_replace(());
     }
 
-    /// Keeps, for the next start, what was not projected and what it would
-    /// otherwise replay to rebuild. Takes every change until `changes` ends,
+    /// Keeps, for the next start, what was not projected, the items whose
+    /// projection failed among them, and what it would otherwise replay to
+    /// rebuild. Takes every change until `changes` ends,
     /// which is after the last one the document had.
     async fn keep_for_the_next_start(mut self, mut changes: Changes) {
         while let Some(batch) = changes.take().await {
             self.carry(batch);
         }
+        // Tried again, as a replay would.
+        let not_projected = self.not_projected.borrow().clone();
+        self.carried.items.extend(not_projected);
         let Batch {
             items,
             items_with_changed_bookmarks,

@@ -629,6 +629,20 @@ async fn a_reindex_names_an_item_that_did_not_project_and_status_counts_it() {
     let reindexed = api.call("admin.reindex", None).await.unwrap();
     assert_eq!(reindexed, json!({ "not_projected": [absurd.id] }));
 
+    // Tried again after a clean stop, as a replay would (6g-8b2).
+    runtime.shutdown().await;
+    drop((api, runtime));
+    let solo = DataDir::new(dir.path().join("solo"));
+    until_released(&solo).await;
+    let runtime = Runtime::start(&key, &config(&[id]), &solo).await.unwrap();
+    let api = common::api(&runtime, &key);
+    until(
+        "the item that did not project is tried again and counted",
+        || async { api.call("node.status", None).await.unwrap()["read_model"].clone() },
+        |read_model| *read_model == json!({ "stopped": false, "items_not_projected": 1 }),
+    )
+    .await;
+
     runtime.shutdown().await;
 }
 
