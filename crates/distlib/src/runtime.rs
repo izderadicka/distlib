@@ -866,6 +866,13 @@ const STORES_CHECKED_EVERY: Duration = Duration::from_secs(10);
 /// good: a store that stopped once a write failed never answers again, and
 /// one slow moment is not that.
 const FAILED_CHECKS_TO_STOP: u32 = 3;
+/// How long a store takes to answer before that is warned of. A store busy
+/// with large writes is slow, not failed: the documents' store answered in
+/// 4.7 s at 6e-4's worst.
+const STORE_SLOW_AFTER: Duration = Duration::from_secs(10);
+/// How long a store gives no answer before it counts as failed for good:
+/// iroh-docs' store, stopped, keeps a request without ever answering it.
+const STORE_SILENT_FOR: Duration = Duration::from_secs(120);
 
 /// A store the node cannot run without stopped answering, so the node stops
 /// (6e-0). A restart reopens it, once what made it fail, a full disk say, is
@@ -876,15 +883,48 @@ pub enum StoreFailed {
     Blobs(#[source] NetError),
     #[error("the catalogue's store stopped answering")]
     Catalogue(#[source] SyncError),
+    #[error("the {store} gave no answer for {silent_for:?}")]
+    Silent {
+        store: &'static str,
+        silent_for: Duration,
+    },
 }
 
 async fn check_stores(blobs: &Blobs, catalogue: &Catalogue) -> Result<(), StoreFailed> {
-    blobs.check().await.map_err(StoreFailed::Blobs)?;
-    catalogue.check().await.map_err(StoreFailed::Catalogue)
+    answered_in_time("blob store", async {
+        blobs.check().await.map_err(StoreFailed::Blobs)
+    })
+    .await?;
+    answered_in_time("catalogue's store", async {
+        catalogue.check().await.map_err(StoreFailed::Catalogue)
+    })
+    .await
+}
+
+/// `store`'s answer, warned of once it takes [`STORE_SLOW_AFTER`], and
+/// [`StoreFailed::Silent`] once none came for [`STORE_SILENT_FOR`].
+async fn answered_in_time(
+    store: &'static str,
+    answer: impl Future<Output = Result<(), StoreFailed>>,
+) -> Result<(), StoreFailed> {
+    let started = tokio::time::Instant::now();
+    tokio::pin!(answer);
+    if let Ok(answered) = tokio::time::timeout(STORE_SLOW_AFTER, &mut answer).await {
+        return answered;
+    }
+    tracing::warn!(store, after = ?STORE_SLOW_AFTER, "a store is slow to answer; still waiting");
+    let answered = tokio::time::timeout_at(started + STORE_SILENT_FOR, answer)
+        .await
+        .map_err(|_| StoreFailed::Silent {
+            store,
+            silent_for: STORE_SILENT_FOR,
+        })?;
+    tracing::info!(store, took = ?started.elapsed(), "a slow store answered");
+    answered
 }
 
 /// Runs `check` every `every` until it fails [`FAILED_CHECKS_TO_STOP`] times
-/// in a row, and returns the last failure.
+/// in a row, or a store is [`StoreFailed::Silent`], and returns that failure.
 async fn until_a_store_fails<Checked: Future<Output = Result<(), StoreFailed>>>(
     every: Duration,
     mut check: impl FnMut() -> Checked,
@@ -896,6 +936,7 @@ async fn until_a_store_fails<Checked: Future<Output = Result<(), StoreFailed>>>(
         checks.tick().await;
         match check().await {
             Ok(()) => failed_in_a_row = 0,
+            Err(failure @ StoreFailed::Silent { .. }) => return failure,
             Err(failure) => {
                 failed_in_a_row += 1;
                 if failed_in_a_row == FAILED_CHECKS_TO_STOP {
@@ -1045,6 +1086,39 @@ mod tests {
             Duration::from_secs(70),
             "a check every ten seconds"
         );
+    }
+
+    /// A slow answer is waited for, and counts as the answer it is.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_store_is_waited_for() {
+        let slow_failure = async {
+            tokio::time::sleep(STORE_SILENT_FOR - Duration::from_secs(1)).await;
+            Err(StoreFailed::Blobs(NetError::NotAnswering {
+                source: "gone".into(),
+            }))
+        };
+
+        let answer = answered_in_time("test store", slow_failure).await;
+
+        assert!(matches!(answer, Err(StoreFailed::Blobs(_))), "{answer:?}");
+    }
+
+    /// A store with no answer for [`STORE_SILENT_FOR`] fails the node at
+    /// once, without the failures in a row an error needs.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_store_fails_for_good_at_once() {
+        let started = tokio::time::Instant::now();
+        let mut asked = 0;
+
+        let failure = until_a_store_fails(Duration::from_secs(10), || {
+            asked += 1;
+            answered_in_time("test store", std::future::pending())
+        })
+        .await;
+
+        assert!(matches!(failure, StoreFailed::Silent { .. }), "{failure}");
+        assert_eq!(asked, 1);
+        assert_eq!(started.elapsed(), STORE_SILENT_FOR);
     }
 
     /// Passes on time are quiet; none for two intervals is reported.
