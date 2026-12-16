@@ -1,8 +1,8 @@
 # iroh-docs 0.101.0, patched
 
 The crates.io release, with its `[[example]]` and `[[test]]` targets removed from
-`Cargo.toml`. Everything else is upstream, except one change in `src/engine/live.rs`,
-marked `distlib patch`.
+`Cargo.toml`. Everything else is upstream, except two changes, in `src/engine/live.rs` and
+`src/store/fs.rs`, each marked `distlib patch`.
 
 **The live actor's queue of replica events is unbounded.** Upstream bounds it at 1,024.
 The sync actor puts one event in it for every entry it inserts and waits when it is full.
@@ -21,6 +21,9 @@ Pinned by `distlib-sync/tests/iroh_docs.rs`,
 `a_catch_up_while_peers_are_offered_again_does_not_freeze_the_store`. Against the
 upstream crate it fails within seconds.
 
-To drop the patch: remove the `[patch.crates-io]` entry and this directory, once an
+**redb's page cache is capped at 64 MiB.** Upstream opens the database with redb's default
+of 1 GiB, which a node fills as its catalogue grows; see `vendor/iroh-blobs/PATCHED.md`.
+
+To drop the patches: remove the `[patch.crates-io]` entry and this directory, once an
 iroh-docs release no longer lets the two actors wait on each other (that test says
-whether it does).
+whether it does) and lets its caller size the cache.
