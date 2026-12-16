@@ -152,6 +152,13 @@ impl Holdings {
         Ok(kept)
     }
 
+    /// Takes `items` as held without checking them: what a clean stop left
+    /// held, with nothing changed in the store since (6g-8b2).
+    pub fn restore(&self, items: impl IntoIterator<Item = ItemId>) {
+        self.lock().held.extend(items);
+        self.changed.send_replace(Instant::now());
+    }
+
     /// Records that `item` is no longer held: its blobs are let go of, and
     /// go at the next collection.
     pub fn forget(&self, item: ItemId) {

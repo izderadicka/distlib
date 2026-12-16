@@ -357,7 +357,9 @@ impl Runtime {
         self.protocol_support.abort();
         // Before the catalogue, because it reads from it: a projection left
         // running against a closing document logs failures about a shutdown.
-        self.projection.shutdown();
+        // Asked rather than stopped, so that what it has not projected is
+        // kept for the next start, which then need not replay (6g-8b2).
+        self.projection.stop();
         self.keeping.coverage.shutdown();
         self.keeping.probes.shutdown();
         self.keeping.checks.shutdown();
@@ -394,6 +396,12 @@ impl Runtime {
         // Its gossip last: the membership topic, left to say goodbye on its
         // own, would be the same one-topic goodbye as the heartbeat's.
         self.node.shutdown().await;
+        // The router has closed the documents, so the catalogue's changes have
+        // ended and the projection keeps what it had not projected.
+        if let Err(error) = self.router.shutdown().await {
+            tracing::warn!(%error, "router did not shut down cleanly");
+        }
+        self.projection.stopped(PROJECTION_STOPS_WITHIN).await;
         // Explicit: tantivy's `IndexWriter` holds a lockfile for as long as it
         // is alive, and its own `Drop` does not wait for its merge thread to
         // actually exit — only `wait_merging_threads` does that, and `close`
@@ -403,11 +411,12 @@ impl Runtime {
         if let Err(error) = self.search.close().await {
             tracing::warn!(%error, "search index did not close cleanly");
         }
-        if let Err(error) = self.router.shutdown().await {
-            tracing::warn!(%error, "router did not shut down cleanly");
-        }
     }
 }
+
+/// How long a shutdown waits for the read model to keep what it has not
+/// projected; past it, the next start replays (6g-8b2).
+const PROJECTION_STOPS_WITHIN: Duration = Duration::from_secs(10);
 
 /// Says in the log which group protocols this build speaks, for as long as
 /// the node runs (5d-7).

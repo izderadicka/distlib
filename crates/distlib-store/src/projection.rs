@@ -50,10 +50,17 @@
 //! (`iroh-docs`' `Subscribers::send` waits on every subscriber). Two rules keep
 //! the events honest. **They go out after the batch is committed**, index
 //! included, so a page that reacts by searching finds what it was told about.
-//! And **a replay publishes nothing**: it runs on every start and on every
+//! And **a replay publishes nothing**: it runs at a start and on every
 //! `admin.reindex`, and a read model being rebuilt from a document it already
 //! held is not news — publishing it would put every watcher into `resync` at
-//! startup.
+//! startup. Nor does what a start projects instead of a replay.
+//!
+//! **A clean stop keeps what a start would replay to rebuild** (6g-8b2):
+//! what was not projected yet, the items held and those waiting for content.
+//! The catalogue's changes end only once its document has closed, so what is
+//! kept is everything the document had. A start of the same build, with the
+//! same members and its search index kept, goes on from there; any other
+//! start, a crash's included, replays.
 //!
 //! **What an expelled member said stops counting here** (D9): an item's
 //! ratings and reviews are projected only from whoever is a member now. So
@@ -66,11 +73,11 @@
 //! index or write failed are kept, a replay answers `admin.reindex` with its
 //! own, and status reads how many there are and whether this task stopped.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Duration};
 
 use distlib_consensus::MembershipState;
 use distlib_core::{Event, ItemId, MemberId, WishId};
-use distlib_sync::{Batch, Catalogue};
+use distlib_sync::{Batch, Catalogue, Changes};
 use tokio::{
     sync::{broadcast, mpsc, oneshot, watch},
     task::JoinHandle,
@@ -80,8 +87,11 @@ use tracing::Instrument as _;
 use crate::{
     error::{Result, StoreError},
     index::SearchIndex,
-    store::{Store, StoredBookmark, StoredItem, StoredMember, StoredWish, Upserted},
+    store::{CleanStop, Store, StoredBookmark, StoredItem, StoredMember, StoredWish, Upserted},
 };
+
+/// The build a clean stop was kept by: a start of another one replays.
+const BUILD: &str = env!("CARGO_PKG_VERSION");
 
 /// How many reindex requests can be queued while one is running.
 ///
@@ -164,6 +174,10 @@ pub struct Projection {
     task: JoinHandle<()>,
     handle: ProjectionHandle,
     replays: watch::Receiver<()>,
+    /// Set by [`Self::stop`].
+    stopping: watch::Sender<bool>,
+    /// Closed when the task ends.
+    finished: watch::Receiver<()>,
 }
 
 impl Drop for Projection {
@@ -189,29 +203,40 @@ impl Projection {
         let (reindex_tx, reindex_rx) = mpsc::channel(REINDEX_QUEUE);
         let (replays_tx, replays) = watch::channel(());
         let (not_projected_tx, not_projected) = watch::channel(BTreeSet::new());
+        let (stopping, stop_asked) = watch::channel(false);
+        let (finished_tx, finished) = watch::channel(());
         // Names the node on every line the projection logs, as the catalogue's
         // span does: a test runs several nodes in one process.
         let span =
             tracing::debug_span!(parent: None, "projection", me = %catalogue.me().fmt_short());
         let task = tokio::spawn(
-            run(
-                Sources {
-                    catalogue,
-                    store,
-                    index,
-                    membership,
-                    events,
-                },
-                reindex_rx,
-                replays_tx,
-                not_projected_tx,
-            )
+            async move {
+                let _finished = finished_tx;
+                run(
+                    Sources {
+                        catalogue,
+                        store,
+                        index,
+                        membership,
+                        events,
+                    },
+                    Asked {
+                        reindex: reindex_rx,
+                        stop: stop_asked,
+                    },
+                    replays_tx,
+                    not_projected_tx,
+                )
+                .await;
+            }
             .instrument(span),
         );
         Self {
             task,
             handle: ProjectionHandle::new(reindex_tx, not_projected),
             replays,
+            stopping,
+            finished,
         }
     }
 
@@ -221,7 +246,29 @@ impl Projection {
         self.replays.clone()
     }
 
-    /// Stops the task. Dropping this does the same.
+    /// Stops projecting, for a clean stop (6g-8b2): what is not projected
+    /// yet is kept for the next start, with what the start would otherwise
+    /// replay to rebuild, once the catalogue's changes end — when its
+    /// document closes. [`Self::stopped`] waits for that.
+    pub fn stop(&self) {
+        self.stopping.send_replace(true);
+    }
+
+    /// Waits up to `within` for the task to end after [`Self::stop`], then
+    /// stops it where it is: the next start replays.
+    pub async fn stopped(&self, within: Duration) {
+        let mut finished = self.finished.clone();
+        if tokio::time::timeout(within, finished.changed())
+            .await
+            .is_err()
+        {
+            tracing::warn!("the read model did not stop in time; the next start replays it");
+            self.task.abort();
+        }
+    }
+
+    /// Stops the task where it is, as a crash would: the next start replays.
+    /// Dropping this does the same.
     ///
     /// **This alone does not free `index` for reuse.** `abort` drops the
     /// task's future from the outside, at whatever await point it happens to
@@ -248,6 +295,12 @@ impl Projection {
     }
 }
 
+/// What the projection is asked to do besides follow the catalogue.
+struct Asked {
+    reindex: mpsc::Receiver<ReindexRequest>,
+    stop: watch::Receiver<bool>,
+}
+
 /// What the projection reads from and writes to.
 struct Sources {
     catalogue: Catalogue,
@@ -265,10 +318,20 @@ async fn run(
         mut membership,
         events,
     }: Sources,
-    mut reindex_rx: mpsc::Receiver<ReindexRequest>,
+    Asked {
+        reindex: mut reindex_rx,
+        stop: mut stop_asked,
+    }: Asked,
     replays: watch::Sender<()>,
     not_projected: watch::Sender<BTreeSet<ItemId>>,
 ) {
+    // First, whatever follows: a start that ends in no clean stop of its own
+    // must leave none behind, however early it ends.
+    let last_stop = store.take_clean_stop().await.unwrap_or_else(|error| {
+        tracing::warn!(%error, "could not read the last clean stop; replaying");
+        None
+    });
+
     // A node with no group yet — freshly started, not founded or joined —
     // waits here indefinitely, which `distlib run` warns about on its own. A
     // reindex asked for in that window is answered at once rather than left
@@ -282,6 +345,8 @@ async fn run(
             Some(done) = reindex_rx.recv() => {
                 let _ = done.send(Ok(BTreeSet::new()));
             }
+            // Nothing projected, so nothing to keep.
+            () = asked_to_stop(&mut stop_asked) => return,
         }
     }
 
@@ -295,12 +360,14 @@ async fn run(
         }
     };
 
-    // Cold start: the whole document, every time. What this costs is one read
-    // and one upsert per item, and what it buys is that these tables are a
-    // function of the document rather than of everything this node has ever
-    // seen — which is the difference between a node that restarted and one that
-    // did not holding the same rows. The members first, since the replay
-    // projects only what they said.
+    // Cold start: the whole document, unless the last stop was clean. What a
+    // replay costs is one read and one upsert per item, and what it buys is
+    // that these tables are a function of the document rather than of
+    // everything this node has ever seen — which is the difference between a
+    // node that restarted and one that did not holding the same rows. A clean
+    // stop kept what was not projected yet, so starting from it ends in the
+    // same rows (6g-8b2). The members first, since the replay projects only
+    // what they said.
     let members = project_members(&store, &mut membership).await;
     let mut writer = ReadModelWriter {
         catalogue,
@@ -312,33 +379,32 @@ async fn run(
         items_waiting_for_content: BTreeSet::new(),
         items_with_bookmarks_waiting_for_content: BTreeSet::new(),
         wishes_waiting_for_content: BTreeSet::new(),
+        stopping: stop_asked.clone(),
+        carried: Batch::default(),
     };
-    if let Err(error) = writer.replay().await {
-        tracing::error!(%error, "could not replay the catalogue into the read model; it waits for the next change");
+    match writer.can_go_on_from(last_stop) {
+        Some(clean_stop) => writer.go_on_from(clean_stop).await,
+        None => {
+            if let Err(error) = writer.replay().await {
+                tracing::error!(%error, "could not replay the catalogue into the read model; it waits for the next change");
+            }
+        }
     }
 
     loop {
         tokio::select! {
+            // First: once asked to stop, nothing else is projected.
+            biased;
+            () = asked_to_stop(&mut stop_asked) => {
+                writer.keep_for_the_next_start(changes).await;
+                return;
+            }
             batch = changes.take() => {
-                let Some(Batch {
-                    mut items,
-                    mut items_with_changed_bookmarks,
-                    mut changed_wishes,
-                    content_arrived,
-                }) = batch else {
+                let Some(batch) = batch else {
                     tracing::error!("the catalogue stopped reporting changes; the read model stays as it is");
                     return;
                 };
-                if content_arrived {
-                    items.extend(writer.items_waiting_for_content.iter().copied());
-                    items_with_changed_bookmarks
-                        .extend(writer.items_with_bookmarks_waiting_for_content.iter().copied());
-                    changed_wishes.extend(writer.wishes_waiting_for_content.iter().copied());
-                }
-                let mut written = writer.project_changed_items(items).await;
-                written.extend(writer.project_bookmarks(items_with_changed_bookmarks).await);
-                written.extend(writer.project_wishes(changed_wishes).await);
-                for event in written {
+                for event in writer.project_batch(batch).await {
                     // Nobody watching is the ordinary case. Never awaited: a
                     // watcher that falls behind is skipped past, and this task
                     // does not wait for it.
@@ -386,6 +452,10 @@ struct ReadModelWriter {
     items_with_bookmarks_waiting_for_content: BTreeSet<ItemId>,
     /// Wishes last projected with an entry or comment missing its content.
     wishes_waiting_for_content: BTreeSet<WishId>,
+    /// Set once the task is asked to stop.
+    stopping: watch::Receiver<bool>,
+    /// What was left unprojected because the task was asked to stop.
+    carried: Batch,
 }
 
 /// What projecting a set of items came to.
@@ -398,6 +468,135 @@ struct ProjectedItems {
 }
 
 impl ReadModelWriter {
+    /// Projects what `batch` says changed, and says what it wrote.
+    async fn project_batch(
+        &mut self,
+        Batch {
+            mut items,
+            mut items_with_changed_bookmarks,
+            mut changed_wishes,
+            content_arrived,
+        }: Batch,
+    ) -> Vec<Event> {
+        if content_arrived {
+            items.extend(self.items_waiting_for_content.iter().copied());
+            items_with_changed_bookmarks.extend(
+                self.items_with_bookmarks_waiting_for_content
+                    .iter()
+                    .copied(),
+            );
+            changed_wishes.extend(self.wishes_waiting_for_content.iter().copied());
+        }
+        let mut written = self.project_changed_items(items).await;
+        written.extend(self.project_bookmarks(items_with_changed_bookmarks).await);
+        written.extend(self.project_wishes(changed_wishes).await);
+        written
+    }
+
+    /// Whether the task was asked to stop: what is left is carried to the
+    /// next start rather than projected.
+    fn stopping(&self) -> bool {
+        *self.stopping.borrow()
+    }
+
+    /// The last clean stop's record, if this start can go on from it: the
+    /// same build, the same members, and a search index that was kept.
+    fn can_go_on_from(&self, last_stop: Option<CleanStop>) -> Option<CleanStop> {
+        let clean_stop = last_stop?;
+        let kept = clean_stop.build == BUILD
+            && clean_stop.members == self.members
+            && !self.index.opened_empty();
+        if !kept {
+            tracing::info!(
+                "the build, the members or the search index changed since the last clean stop; replaying"
+            );
+        }
+        kept.then_some(clean_stop)
+    }
+
+    /// Goes on from where the last clean stop left the read model, instead of
+    /// a replay (6g-8b2): what was held and waiting as it was, and what it had
+    /// not projected projected now. Nothing is published, as by a replay.
+    async fn go_on_from(&mut self, clean_stop: CleanStop) {
+        let CleanStop {
+            held,
+            items_waiting_for_content,
+            items_with_bookmarks_waiting_for_content,
+            wishes_waiting_for_content,
+            items,
+            items_with_changed_bookmarks,
+            changed_wishes,
+            content_arrived,
+            ..
+        } = clean_stop;
+        tracing::info!(
+            held = held.len(),
+            items = items.len(),
+            "going on from the last clean stop; not replaying the catalogue"
+        );
+        self.catalogue.holdings().restore(held);
+        self.items_waiting_for_content = items_waiting_for_content;
+        self.items_with_bookmarks_waiting_for_content = items_with_bookmarks_waiting_for_content;
+        self.wishes_waiting_for_content = wishes_waiting_for_content;
+        self.project_batch(Batch {
+            items,
+            items_with_changed_bookmarks,
+            changed_wishes,
+            content_arrived,
+        })
+        .await;
+        self.replays.send_replace(());
+    }
+
+    /// Keeps, for the next start, what was not projected, the items whose
+    /// projection failed among them, and what it would otherwise replay to
+    /// rebuild. Takes every change until `changes` ends,
+    /// which is after the last one the document had.
+    async fn keep_for_the_next_start(mut self, mut changes: Changes) {
+        while let Some(batch) = changes.take().await {
+            self.carry(batch);
+        }
+        // Tried again, as a replay would.
+        let not_projected = self.not_projected.borrow().clone();
+        self.carried.items.extend(not_projected);
+        let Batch {
+            items,
+            items_with_changed_bookmarks,
+            changed_wishes,
+            content_arrived,
+        } = self.carried;
+        let clean_stop = CleanStop {
+            build: BUILD.to_owned(),
+            members: self.members,
+            held: self.catalogue.holdings().held().into_iter().collect(),
+            items_waiting_for_content: self.items_waiting_for_content,
+            items_with_bookmarks_waiting_for_content: self.items_with_bookmarks_waiting_for_content,
+            wishes_waiting_for_content: self.wishes_waiting_for_content,
+            items,
+            items_with_changed_bookmarks,
+            changed_wishes,
+            content_arrived,
+        };
+        match self.store.save_clean_stop(&clean_stop).await {
+            Ok(()) => tracing::info!(
+                items = clean_stop.items.len(),
+                "kept the read model for the next start"
+            ),
+            Err(error) => {
+                tracing::warn!(%error, "could not keep the read model for the next start; it replays");
+            }
+        }
+    }
+
+    fn carry(&mut self, batch: Batch) {
+        self.carried.items.extend(batch.items);
+        self.carried
+            .items_with_changed_bookmarks
+            .extend(batch.items_with_changed_bookmarks);
+        self.carried.changed_wishes.extend(batch.changed_wishes);
+        self.carried.content_arrived |= batch.content_arrived;
+    }
+
     /// Projects `items`, changed since they were last projected, and keeps
     /// which of them did not project.
     async fn project_changed_items(&mut self, items: BTreeSet<ItemId>) -> Vec<Event> {
@@ -433,6 +632,10 @@ impl ReadModelWriter {
         let mut indexed = Vec::new();
         let mut projected = ProjectedItems::default();
         for &id in items {
+            if self.stopping() {
+                self.carried.items.insert(id);
+                continue;
+            }
             let mut read = match self.catalogue.read_item(id).await {
                 Ok(Some(read)) => read,
                 // No entry of the item's own: a rating or review that arrived
@@ -515,6 +718,10 @@ impl ReadModelWriter {
     async fn project_bookmarks(&mut self, items: BTreeSet<ItemId>) -> Vec<Event> {
         let mut written = Vec::new();
         for item in items {
+            if self.stopping() {
+                self.carried.items_with_changed_bookmarks.insert(item);
+                continue;
+            }
             let read = match self.catalogue.read_bookmarks(item).await {
                 Ok(read) => read,
                 Err(error) => {
@@ -557,6 +764,10 @@ impl ReadModelWriter {
     async fn project_wishes(&mut self, wishes: BTreeSet<WishId>) -> Vec<Event> {
         let mut written = Vec::new();
         for wish in wishes {
+            if self.stopping() {
+                self.carried.changed_wishes.insert(wish);
+                continue;
+            }
             let mut read = match self.catalogue.read_wish(wish).await {
                 Ok(read) => read,
                 Err(error) => {
@@ -621,6 +832,13 @@ impl ReadModelWriter {
         self.replays.send_replace(());
         Ok(failed)
     }
+}
+
+/// Returns once `stop` is set, or once nobody can set it.
+async fn asked_to_stop(stop: &mut watch::Receiver<bool>) {
+    // The guard is dropped here: held over an await, it would make the task
+    // not `Send`.
+    let _ = stop.wait_for(|stop| *stop).await;
 }
 
 /// Writes the group's membership as the log currently has it, and says who

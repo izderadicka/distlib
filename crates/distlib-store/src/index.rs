@@ -119,6 +119,8 @@ pub struct SearchIndex {
     /// an explicit close rather than relying on the last clone's `Drop`.
     writer: Arc<Mutex<Option<IndexWriter>>>,
     fields: Fields,
+    /// Opened with nothing in it: new, or started afresh.
+    opened_empty: bool,
 }
 
 // Neither `IndexReader` nor `IndexWriter` implements `Debug`, so this names
@@ -141,7 +143,7 @@ impl SearchIndex {
 
     fn open_blocking(dir: Option<&Path>) -> Result<Self> {
         let (schema, fields) = schema();
-        let index = match dir {
+        let (index, opened_empty) = match dir {
             Some(dir) => {
                 let failed = |source: Box<dyn std::error::Error + Send + Sync>| StoreError::Open {
                     path: dir.to_path_buf(),
@@ -149,7 +151,7 @@ impl SearchIndex {
                 };
                 open_versioned(dir, schema).map_err(failed)?
             }
-            None => TantivyIndex::create_in_ram(schema),
+            None => (TantivyIndex::create_in_ram(schema), true),
         };
         // `Manual` rather than the default `OnCommitWithDelay`: `commit`
         // below reloads explicitly, on its own caller's schedule, so a second,
@@ -168,7 +170,15 @@ impl SearchIndex {
             reader,
             writer: Arc::new(Mutex::new(Some(writer))),
             fields,
+            opened_empty,
         })
+    }
+
+    /// Whether it was opened with nothing in it, new or started afresh: a
+    /// read model with such an index is replayed whatever else it kept
+    /// (6g-8b2).
+    pub fn opened_empty(&self) -> bool {
+        self.opened_empty
     }
 
     /// Writes `item` over whatever this id's document held before.
@@ -342,10 +352,11 @@ impl SearchIndex {
     }
 }
 
-/// Opens the index in `dir`, starting it afresh if another version wrote it.
+/// Opens the index in `dir`, starting it afresh if another version wrote it,
+/// and says whether it was opened with nothing in it.
 ///
 /// **Thrown away, not migrated**, for the reason [`READ_MODEL_VERSION`] gives:
-/// the replay that runs at every start refills it. Also started afresh when
+/// the replay that follows refills it. Also started afresh when
 /// tantivy finds a schema it does not expect although the version matched —
 /// a field changed without the bump — since refusing to start over a cache
 /// would be the worse of the two mistakes. The version is written last, so an
@@ -353,22 +364,24 @@ impl SearchIndex {
 fn open_versioned(
     dir: &Path,
     schema: Schema,
-) -> std::result::Result<TantivyIndex, Box<dyn std::error::Error + Send + Sync>> {
+) -> std::result::Result<(TantivyIndex, bool), Box<dyn std::error::Error + Send + Sync>> {
     let version = dir.join(VERSION_FILE);
     let current = READ_MODEL_VERSION.to_string();
     if std::fs::read_to_string(&version).ok().as_deref() != Some(current.as_str()) {
         start_afresh(dir)?;
     }
+    let mut empty = !TantivyIndex::exists(&MmapDirectory::open(dir)?)?;
     let index = match open_or_create(dir, schema.clone()) {
         Err(tantivy::TantivyError::SchemaError(reason)) => {
             tracing::warn!(%reason, "the search index did not match its version; starting it afresh");
             start_afresh(dir)?;
+            empty = true;
             open_or_create(dir, schema)?
         }
         opened => opened?,
     };
     std::fs::write(&version, current)?;
-    Ok(index)
+    Ok((index, empty))
 }
 
 fn open_or_create(dir: &Path, schema: Schema) -> tantivy::Result<TantivyIndex> {

@@ -196,8 +196,8 @@ async fn main() -> Result<()> {
 /// - `noq_proto::connection` warns `MultipathNotNegotiated` when closing a
 ///   path on a connection that never had more than one.
 /// - `tantivy` reports each merge and garbage collection at `info`, and the
-///   search index is rebuilt at every start, so every start lists the old
-///   segments being deleted.
+///   search index is rebuilt at a start after no clean stop, which lists the
+///   old segments being deleted.
 /// - `iroh_util` says "Handing out ConnectionRef" at `info` for every connection
 ///   a download borrows from its pool — nineteen times on one node in one run
 ///   of the manual check.

@@ -1,7 +1,7 @@
 //! The SQLite database itself: opening it, and the rows it holds.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -11,8 +11,10 @@ use distlib_core::{
     Bookmark, BookmarkId, Comment, ContentHash, CustodyItem, FileRecord, Item, ItemId, MemberId,
     Rating, Review, Series, Wish, WishId,
 };
-use rusqlite::{Connection, Row, Statement, Transaction, params, types::Type};
-use serde::{Serialize, de::DeserializeOwned};
+use rusqlite::{
+    Connection, OptionalExtension as _, Row, Statement, Transaction, params, types::Type,
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     error::{Result, StoreError},
@@ -128,6 +130,26 @@ pub struct StoredMember {
     pub is_core: bool,
 }
 
+/// What the projection kept at a clean stop (6g-8b2): enough for the next
+/// start to go on from where it stopped rather than replay the document.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CleanStop {
+    /// The build that stopped; a start of another one replays.
+    pub(crate) build: String,
+    /// Whose ratings, reviews and bookmarks were projected (D9).
+    pub(crate) members: BTreeSet<MemberId>,
+    /// The items this node held.
+    pub(crate) held: BTreeSet<ItemId>,
+    pub(crate) items_waiting_for_content: BTreeSet<ItemId>,
+    pub(crate) items_with_bookmarks_waiting_for_content: BTreeSet<ItemId>,
+    pub(crate) wishes_waiting_for_content: BTreeSet<WishId>,
+    /// What changed and was not projected yet, as a batch of changes has it.
+    pub(crate) items: BTreeSet<ItemId>,
+    pub(crate) items_with_changed_bookmarks: BTreeSet<ItemId>,
+    pub(crate) changed_wishes: BTreeSet<WishId>,
+    pub(crate) content_arrived: bool,
+}
+
 /// The read model's database.
 ///
 /// Cheap to clone, and every clone is the same database: one connection behind
@@ -146,7 +168,7 @@ impl Store {
     /// Opens the read model under `dir`, or in memory when there is no `dir`.
     ///
     /// In memory is not a lesser mode: everything in these tables is derived
-    /// from the document and rebuilt from it at every start, so the difference
+    /// from the document and rebuilt from it at a start, so the difference
     /// between the two is how much of that start is already done.
     pub async fn open(dir: Option<PathBuf>) -> Result<Self> {
         tokio::task::spawn_blocking(move || Self::open_blocking(dir.as_deref()))
@@ -369,6 +391,47 @@ impl Store {
             Ok(())
         })
         .await
+    }
+
+    /// Keeps `record` for the next start, over any kept before.
+    pub(crate) async fn save_clean_stop(&self, record: &CleanStop) -> Result<()> {
+        let record =
+            serde_json::to_string(record).expect("a clean stop is sets of ids and a string");
+        self.write("given a clean stop", move |tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO clean_stop (id, record) VALUES (0, ?1)",
+                params![record],
+            )
+            .map(|_| ())
+        })
+        .await
+    }
+
+    /// The last clean stop's record, taken, so that a start which ends in no
+    /// other one is followed by a replay: `None` after a crash, and for a
+    /// record this build cannot read.
+    ///
+    /// **Taken durably**: a lost transaction here would bring the record back
+    /// after a power cut, with the writes since gone from it.
+    pub(crate) async fn take_clean_stop(&self) -> Result<Option<CleanStop>> {
+        let record: Option<String> = self
+            .write("asked for its clean stop", |tx| {
+                let record = tx
+                    .query_row("SELECT record FROM clean_stop WHERE id = 0", [], |row| {
+                        row.get(0)
+                    })
+                    .optional()?;
+                tx.execute("DELETE FROM clean_stop", [])?;
+                Ok(record)
+            })
+            .await?;
+        self.read(|conn| conn.execute_batch("PRAGMA wal_checkpoint(FULL)"))
+            .await?;
+        Ok(record.and_then(|record| {
+            serde_json::from_str(&record)
+                .inspect_err(|error| tracing::warn!(%error, "a clean stop this build cannot read"))
+                .ok()
+        }))
     }
 
     /// Records that this node used `item` at `at`.
@@ -1101,5 +1164,45 @@ fn unreadable<E: std::error::Error + Send + Sync + 'static>(
             Type::Text,
             format!("the read model's {column} column: {source}").into(),
         )
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // test code: a panic on a broken invariant is the point
+mod tests {
+    use super::*;
+
+    fn a_clean_stop() -> CleanStop {
+        CleanStop {
+            build: "0.1.0".to_owned(),
+            held: BTreeSet::from([ItemId::from_bytes([1; 32])]),
+            items: BTreeSet::from([ItemId::from_bytes([2; 32])]),
+            content_arrived: true,
+            ..CleanStop::default()
+        }
+    }
+
+    /// The record's encoding on disk, pinned: a change to it is a change a
+    /// read model of the last build cannot read, and replays.
+    #[test]
+    fn a_clean_stop_is_encoded_as_it_was() {
+        let one = "01".repeat(32);
+        let two = "02".repeat(32);
+        assert_eq!(
+            serde_json::to_string(&a_clean_stop()).unwrap(),
+            format!(
+                r#"{{"build":"0.1.0","members":[],"held":["{one}"],"items_waiting_for_content":[],"items_with_bookmarks_waiting_for_content":[],"wishes_waiting_for_content":[],"items":["{two}"],"items_with_changed_bookmarks":[],"changed_wishes":[],"content_arrived":true}}"#
+            )
+        );
+    }
+
+    /// Taken once: a start that ends in no clean stop of its own leaves none.
+    #[tokio::test]
+    async fn a_clean_stop_is_taken_once() {
+        let store = Store::open(None).await.unwrap();
+        assert_eq!(store.take_clean_stop().await.unwrap(), None);
+        store.save_clean_stop(&a_clean_stop()).await.unwrap();
+        assert_eq!(store.take_clean_stop().await.unwrap(), Some(a_clean_stop()));
+        assert_eq!(store.take_clean_stop().await.unwrap(), None);
     }
 }

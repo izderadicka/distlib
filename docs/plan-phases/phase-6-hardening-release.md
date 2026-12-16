@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed (#263), 6f-1b (#264), 6f-2 (#265), 6f-3 (#267), 6g-1 (#268), 6g-2 (#269), 6g-3 (#270), 6g-4 (#271), 6g-5 (#272), 6g-6a (#275), 6g-6b (#276), 6h-1 and 6g-7a (#281), 6g-7b (#285), 6g-7c (#286, #287), 6g-7d (#288), 6g-8a (#289), 6g-8b1.** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed (#263), 6f-1b (#264), 6f-2 (#265), 6f-3 (#267), 6g-1 (#268), 6g-2 (#269), 6g-3 (#270), 6g-4 (#271), 6g-5 (#272), 6g-6a (#275), 6g-6b (#276), 6h-1 and 6g-7a (#281), 6g-7b (#285), 6g-7c (#286, #287), 6g-7d (#288), 6g-8a (#289), 6g-8b1 (#290), 6g-8b2.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -577,6 +577,19 @@ used 1.3–3.2 GB, which did not fall when idle; and idle work took 16–27 % of
     After a clean stop it loads what the replay would have rebuilt (the items held, those waiting
     for content, those not projected) and skips it; after a crash, or with the members changed,
     it replays as now (Ivan).
+
+    *Done:* a stop asks the projection to stop rather than aborting it. It carries what it has
+    not projected, then takes every change until the catalogue's feed ends, which is once the
+    router has closed the documents: the feed's pump now runs in its own task, which the
+    catalogue's shutdown leaves running. It then keeps that, the items held and those waiting
+    for content in the read model's `clean_stop` table (read-model version 12). A start takes the
+    record, durably, and goes on from it if the build, the members and the search index are
+    unchanged; otherwise, and after a crash or a stop that took over 10 s, it replays (P6-31).
+    On the 3-member group with 100k items, restarted after a clean stop: the read model went on
+    0.2–0.3 s after the process started, holdings restored (99,998, 45,052 and 42,924 items),
+    where the first start replayed for about 3–4 minutes; every member listed every item by
+    109 s, against 263 s, which is now the founder's API (6g-8f). Shutdown took as long as before,
+    1–3.5 s.
 - **6g-8c** — redb's page caches capped (item 8). After 6g-8b: capped at 64 MiB first, they made
   `node.status` take over 5 s.
 - **6g-8d** — the store watchdog stops a node on store errors only, and a shutdown has a
