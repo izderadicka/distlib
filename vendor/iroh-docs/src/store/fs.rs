@@ -90,7 +90,9 @@ enum CurrentTransaction {
 
 #[cfg(feature = "fs-store")]
 fn open_database(path: &std::path::Path) -> Result<Database> {
-    match Database::create(path) {
+    // distlib patch: redb caches up to 1 GiB of pages by default, and a node
+    // holding 100k items reached that. 64 MiB keeps reads quick.
+    match Database::builder().set_cache_size(64 << 20).create(path) {
         Ok(db) => Ok(db),
         Err(redb::DatabaseError::UpgradeRequired(v)) => Err(anyhow!(
             "Opening the database failed: Upgrading from redb {v} no longer supported. Use an older redb version first."
