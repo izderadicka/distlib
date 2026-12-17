@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed (#263), 6f-1b (#264), 6f-2 (#265), 6f-3 (#267), 6g-1 (#268), 6g-2 (#269), 6g-3 (#270), 6g-4 (#271), 6g-5 (#272), 6g-6a (#275), 6g-6b (#276), 6h-1 and 6g-7a (#281), 6g-7b (#285), 6g-7c (#286, #287), 6g-7d (#288), 6g-8a (#289), 6g-8b1 (#290), 6g-8b2 (#291), 6g-8c.** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed (#263), 6f-1b (#264), 6f-2 (#265), 6f-3 (#267), 6g-1 (#268), 6g-2 (#269), 6g-3 (#270), 6g-4 (#271), 6g-5 (#272), 6g-6a (#275), 6g-6b (#276), 6h-1 and 6g-7a (#281), 6g-7b (#285), 6g-7c (#286, #287), 6g-7d (#288), 6g-8a (#289), 6g-8b1 (#290), 6g-8b2 (#291), 6g-8c (#292), 6g-8d.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -599,6 +599,11 @@ used 1.3–3.2 GB, which did not fall when idle; and idle work took 16–27 % of
   `library.list` in 473 ms, against 654.
 - **6g-8d** — the store watchdog stops a node on store errors only, and a shutdown has a
   deadline (item 3).
+
+  *Done:* a slow store is waited for, with a `warn` after 10 s; three errors in a row stop the
+  node as before, and so does a store with no answer for two minutes, at once. The documents'
+  check no longer fails after 10 s. `distlib run` gives the node 30 s to shut down, then logs an
+  `error` and exits with 75 for its supervisor to restart it (P6-33).
 - **6g-8e** — the read model keeps up: diagnosed and fixed. During an import the adding member's
   read model also fell behind its adds, 12 items/s against 140.
 - **6g-8f** — a member's own items: an add costs the same at any catalogue size, and the API

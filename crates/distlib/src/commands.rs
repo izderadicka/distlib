@@ -117,7 +117,7 @@ pub async fn run(paths: &Paths, found_group: bool) -> Result<()> {
         Err(error) => {
             // Shut down before returning: a live node dropped leaves iroh
             // complaining about its endpoint, after the error that matters.
-            runtime.shutdown().await;
+            shut_down(&runtime).await;
             return Err(error);
         }
     };
@@ -131,7 +131,7 @@ pub async fn run(paths: &Paths, found_group: bool) -> Result<()> {
     }
     // Stop serving before the node it serves goes away.
     drop(api);
-    runtime.shutdown().await;
+    shut_down(&runtime).await;
     match stopped {
         Stopped::Requested => Ok(()),
         Stopped::Expelled => bail!(
@@ -233,6 +233,26 @@ fn spawn_reporters(runtime: &Runtime) -> [tokio::task::JoinHandle<()>; 2] {
         }),
     ]
 }
+
+/// Shuts `runtime` down, or exits with [`EXIT_RESTART_ME`] once that takes
+/// longer than [`SHUTDOWN_WITHIN`]: a node stuck stopping, on a store that no
+/// longer answers say, would otherwise wait for its supervisor to kill it.
+async fn shut_down(runtime: &Runtime) {
+    if tokio::time::timeout(SHUTDOWN_WITHIN, runtime.shutdown())
+        .await
+        .is_err()
+    {
+        tracing::error!(
+            within = ?SHUTDOWN_WITHIN,
+            "the node did not finish stopping in time; exiting for a supervisor to restart it"
+        );
+        std::process::exit(EXIT_RESTART_ME);
+    }
+}
+
+/// How long a node has to shut down: under systemd's stop timeout,
+/// `TimeoutStopSec=60` in the deployment guide's unit.
+const SHUTDOWN_WITHIN: Duration = Duration::from_secs(30);
 
 /// The exit status of a node that stopped so that it can be restarted:
 /// `EX_TEMPFAIL`. Distinct from the plain failure of an expelled node or a

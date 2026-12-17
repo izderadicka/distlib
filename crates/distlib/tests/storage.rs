@@ -412,7 +412,8 @@ async fn a_restart_empties_the_blob_stores_temp() {
 
 /// A store that stops answering stops the node (6e-0): its iroh-docs engine
 /// shut down under it, as a failed write leaves it, is reported once three
-/// checks ten seconds apart have failed.
+/// checks ten seconds apart have failed, or once one caught as it stopped
+/// has had no answer for two minutes.
 #[cfg(feature = "slow-tests")]
 #[tokio::test]
 async fn a_store_that_stops_answering_is_reported() {
@@ -429,11 +430,14 @@ async fn a_store_that_stops_answering_is_reported() {
 
     docs.shutdown().await;
 
-    let failure = tokio::time::timeout(Duration::from_secs(60), runtime.store_failed())
+    let failure = tokio::time::timeout(Duration::from_secs(150), runtime.store_failed())
         .await
-        .expect("reported within three checks");
+        .expect("reported within three checks, or one silent one");
     assert!(
-        matches!(*failure, distlib::StoreFailed::Catalogue(_)),
+        matches!(
+            *failure,
+            distlib::StoreFailed::Catalogue(_) | distlib::StoreFailed::Silent { .. }
+        ),
         "{failure}"
     );
     runtime.shutdown().await;

@@ -232,7 +232,9 @@ async fn what_one_member_writes_the_other_reads() {
 }
 
 /// The documents' store answers a check while it runs, and once it has shut
-/// down does not: what a store that failed for good looks like (6e-0).
+/// down does not: what a store that failed for good looks like (6e-0). It
+/// fails the check, or keeps it unanswered, as a check that reaches it as it
+/// stops is.
 #[tokio::test]
 async fn a_documents_store_that_has_shut_down_does_not_answer() {
     let (_to_alice, alice_sees) = watch::channel(MembershipState::new());
@@ -241,7 +243,8 @@ async fn a_documents_store_that_has_shut_down_does_not_answer() {
 
     alice.shutdown().await;
 
-    assert!(alice.catalogue.check().await.is_err());
+    let answer = tokio::time::timeout(Duration::from_secs(10), alice.catalogue.check()).await;
+    assert!(!matches!(answer, Ok(Ok(()))), "it answered");
 }
 
 /// Three founders, each with its catalogue open — and the senders of the

@@ -84,7 +84,9 @@ WantedBy=multi-user.target
 `on-abnormal`, not `on-failure`: the node exits with an error when the group expels it or its
 store fails (a full disk, say), and restarting does not help either. Both are in the log. A core
 node whose Raft stops for good exits with status 75 instead, and a restart is what it needs:
-`RestartForceExitStatus=75` does it. Docker's restart policies cannot tell the statuses apart.
+`RestartForceExitStatus=75` does it. So does a node that has not finished stopping 30 s after it
+began: it logs an error and exits with 75 rather than wait for systemd's kill. Docker's restart
+policies cannot tell the statuses apart.
 
 `MALLOC_ARENA_MAX=2` keeps glibc to two heaps, where its default allows eight per core; with a
 100k-item catalogue a node then uses 15–34 % less memory. Set it however the node is started; the
