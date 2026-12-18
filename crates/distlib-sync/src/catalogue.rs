@@ -124,21 +124,27 @@ pub struct ReadItem {
     /// since the epoch — iroh-docs' own clock for the record. A rating or a
     /// review is not a change to the item, so neither moves it.
     pub last_modified: u64,
-    /// Whether an entry was left out because its content has not arrived —
-    /// one of the item's own, or a rating or review.
+    /// The content of the entries left out because it has not arrived — one
+    /// of the item's own, or a rating or review.
     ///
     /// The item is still worth projecting: what is here is true, and §5.2's
-    /// catalogue is grow-only, so the rest only adds. This says to come back.
-    pub waiting_for_content: bool,
+    /// catalogue is grow-only, so the rest only adds. This says to come back
+    /// once one of these lands (6g-8g2).
+    pub content_missing: BTreeSet<ContentHash>,
 }
 
 /// What [`Catalogue::read_files`] found besides the files themselves.
 #[derive(Debug, Default)]
 struct ReadFiles {
     creator: Option<MemberId>,
-    waiting_for_content: bool,
+    content_missing: BTreeSet<ContentHash>,
     /// When the list taken was written.
     last_modified: u64,
+}
+
+/// The content an entry's value is, as the rest of distlib names a blob.
+fn content_hash(entry: &Entry) -> ContentHash {
+    ContentHash::from_bytes(*entry.content_hash().as_bytes())
 }
 
 /// Folds `entry` into `item`, logging what this build cannot use.
@@ -170,8 +176,8 @@ fn absorb(item: &mut Item, entry: &Entry, value: &[u8]) -> Absorbed {
 pub struct ItemBookmarks {
     /// Each counted only if its member wrote it (D9), by member, then id.
     pub bookmarks: Vec<ReadBookmark>,
-    /// Whether a bookmark was left out because its content has not arrived.
-    pub waiting_for_content: bool,
+    /// The content of the bookmarks left out because it has not arrived.
+    pub content_missing: BTreeSet<ContentHash>,
 }
 
 /// A wish as this node holds it, for a reader that projects it: every
@@ -180,9 +186,9 @@ pub struct ItemBookmarks {
 pub struct ReadWish {
     pub entries: BTreeMap<MemberId, Wish>,
     pub comments: BTreeMap<MemberId, Comment>,
-    /// Whether an entry or comment was left out because its content has not
+    /// The content of the entries and comments left out because it has not
     /// arrived.
-    pub waiting_for_content: bool,
+    pub content_missing: BTreeSet<ContentHash>,
 }
 
 /// One member's bookmark on an item, as this node holds it.
@@ -217,11 +223,11 @@ pub struct RecordedFailure {
     pub written: u64,
 }
 
-/// The community entries that count under one key prefix, and whether one
-/// that would have counted was left out because its content has not arrived.
+/// The community entries that count under one key prefix, and the content of
+/// those that would have counted but have not arrived.
 struct CommunityEntries<T> {
     entries: Vec<CommunityEntry<T>>,
-    waiting_for_content: bool,
+    content_missing: BTreeSet<ContentHash>,
 }
 
 /// A local file imported into the blob store, kept from garbage collection
@@ -643,7 +649,7 @@ impl Catalogue {
 
         let mut item = Item::new(id);
         let mut last_modified = 0;
-        let mut waiting_for_content = false;
+        let mut content_missing = BTreeSet::new();
         let mut found = false;
         while let Some(entry) = entries.next().await {
             let entry = entry.map_err(SyncError::docs("read from"))?;
@@ -654,7 +660,7 @@ impl Catalogue {
             }
             last_modified = last_modified.max(entry.timestamp());
             let Some(value) = self.content(&entry).await? else {
-                waiting_for_content = true;
+                content_missing.insert(content_hash(&entry));
                 tracing::debug!(
                     key = %String::from_utf8_lossy(entry.key()),
                     "the content of this entry has not arrived yet; leaving the field out"
@@ -674,13 +680,13 @@ impl Catalogue {
         let reviews = self
             .read_community_entries(CommunityKey::reviews_of(id), Review::decode)
             .await?;
+        content_missing.extend(files.content_missing);
+        content_missing.extend(ratings.content_missing);
+        content_missing.extend(reviews.content_missing);
         Ok(Some(ReadItem {
             item,
             creator: files.creator,
-            waiting_for_content: waiting_for_content
-                || files.waiting_for_content
-                || ratings.waiting_for_content
-                || reviews.waiting_for_content,
+            content_missing,
             ratings: values_by_member(ratings.entries),
             reviews: values_by_member(reviews.entries),
             last_modified: last_modified.max(files.last_modified),
@@ -704,7 +710,7 @@ impl Catalogue {
         while let Some(entry) = entries.next().await {
             let entry = entry.map_err(SyncError::docs("read from"))?;
             let Some(value) = self.content(&entry).await? else {
-                read.waiting_for_content = true;
+                read.content_missing.insert(content_hash(&entry));
                 tracing::debug!(%key, "the content of a file list has not arrived yet; leaving it out");
                 continue;
             };
@@ -921,12 +927,12 @@ impl Catalogue {
         Ok(self.read_bookmarks(item).await?.bookmarks)
     }
 
-    /// [`Self::bookmarks`], and whether one was left out because its content
-    /// has not arrived.
+    /// [`Self::bookmarks`], and the content of those left out because it has
+    /// not arrived.
     pub async fn read_bookmarks(&self, item: ItemId) -> Result<ItemBookmarks> {
         let CommunityEntries {
             entries,
-            waiting_for_content,
+            content_missing,
         } = self
             .read_community_entries(CommunityKey::bookmarks_of(item), Bookmark::decode)
             .await?;
@@ -951,12 +957,12 @@ impl Catalogue {
         bookmarks.sort_unstable_by_key(|read| (read.member, read.id));
         Ok(ItemBookmarks {
             bookmarks,
-            waiting_for_content,
+            content_missing,
         })
     }
 
-    /// [`Self::wishes`] and [`Self::wish_comments`] together, and whether one
-    /// was left out because its content has not arrived.
+    /// [`Self::wishes`] and [`Self::wish_comments`] together, and the content
+    /// of those left out because it has not arrived.
     pub async fn read_wish(&self, wish: WishId) -> Result<ReadWish> {
         let entries = self
             .read_community_entries(CommunityKey::wish_entries_of(wish), Wish::decode)
@@ -965,7 +971,7 @@ impl Catalogue {
             .read_community_entries(CommunityKey::comments_on(wish), Comment::decode)
             .await?;
         Ok(ReadWish {
-            waiting_for_content: entries.waiting_for_content || comments.waiting_for_content,
+            content_missing: &entries.content_missing | &comments.content_missing,
             entries: values_by_member(entries.entries),
             comments: values_by_member(comments.entries),
         })
@@ -1040,7 +1046,7 @@ impl Catalogue {
         tokio::pin!(entries);
 
         let mut entries_that_count = Vec::new();
-        let mut waiting_for_content = false;
+        let mut content_missing = BTreeSet::new();
         while let Some(entry) = entries.next().await {
             let entry = entry.map_err(SyncError::docs("read from"))?;
             let key = String::from_utf8_lossy(entry.key());
@@ -1054,7 +1060,7 @@ impl Catalogue {
             }
             let Some(value) = self.content(&entry).await? else {
                 tracing::debug!(%key, "the content of this entry has not arrived yet; leaving it out");
-                waiting_for_content = true;
+                content_missing.insert(content_hash(&entry));
                 continue;
             };
             if value == CLEARED {
@@ -1072,7 +1078,7 @@ impl Catalogue {
         }
         Ok(CommunityEntries {
             entries: entries_that_count,
-            waiting_for_content,
+            content_missing,
         })
     }
 
@@ -1737,7 +1743,7 @@ async fn fetch_one(
     match asked {
         Ok(Ok(())) => {
             tracing::debug!(%hash, "fetched content nobody offered");
-            news.content_landed();
+            news.content_landed(ContentHash::from_bytes(*hash.as_bytes()));
             true
         }
         // Ordinary rather than alarming: nobody reachable has it yet. Asked
