@@ -571,15 +571,11 @@ impl Store {
     /// The content each member added (phase 5's D8): the sizes of the blobs
     /// of each item it created, so a blob in two items counts twice, and two
     /// files of one item sharing it once. Members that added nothing are left
-    /// out.
+    /// out. Kept up as items are written, not summed here (6g-8e).
     pub async fn added_bytes(&self) -> Result<BTreeMap<MemberId, u64>> {
         self.read(|conn| {
-            // `TOTAL`, as in `custody_items`: one absurd size must not fail it.
-            let mut statement = conn.prepare(&format!(
-                "SELECT items.creator, TOTAL(blobs.size) FROM items \
-                 JOIN ({ITEM_BLOBS}) blobs ON blobs.item = items.id \
-                 GROUP BY items.creator"
-            ))?;
+            let mut statement =
+                conn.prepare("SELECT member, bytes FROM added_bytes WHERE bytes > 0")?;
             let added = statement
                 .query_map([], |row| {
                     Ok((identifier(row, 0, "member")?, row.get::<_, f64>(1)? as u64))
@@ -871,11 +867,16 @@ fn discard_tables(conn: &mut Connection) -> rusqlite::Result<()> {
 fn upsert_item(tx: &Transaction<'_>, stored: &StoredItem) -> rusqlite::Result<Upserted> {
     let item = &stored.item;
     let id = item.id.to_string();
-    let existed: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM items WHERE id = ?1)",
-        params![id],
-        |row| row.get(0),
-    )?;
+    let before: Option<String> = tx
+        .query_row(
+            "SELECT creator FROM items WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(creator) = &before {
+        add_to_added_bytes(tx, creator, -item_bytes(tx, &id)?)?;
+    }
     tx.execute(
         "INSERT INTO items (id, kind, title, authors, genres, series, series_index, \
                             year, lang, description, last_modified, creator) \
@@ -921,12 +922,34 @@ fn upsert_item(tx: &Transaction<'_>, stored: &StoredItem) -> rusqlite::Result<Up
     REVIEWS.replace(tx, &id, &stored.reviews, |insert, (member, review)| {
         insert.execute(params![id, member.to_string(), review.as_str()])
     })?;
+    add_to_added_bytes(tx, &stored.creator.to_string(), item_bytes(tx, &id)?)?;
 
-    Ok(if existed {
+    Ok(if before.is_some() {
         Upserted::Updated
     } else {
         Upserted::Created
     })
+}
+
+/// What item `id` adds to its creator's [`Store::added_bytes`]: its blobs'
+/// sizes, a blob two of its files share counted once. `TOTAL`, as in
+/// `custody_items`: one absurd size must not fail it.
+fn item_bytes(tx: &Transaction<'_>, id: &str) -> rusqlite::Result<f64> {
+    tx.query_row(
+        "SELECT TOTAL(size) FROM \
+         (SELECT MAX(size) AS size FROM item_files WHERE item = ?1 GROUP BY blob)",
+        params![id],
+        |row| row.get(0),
+    )
+}
+
+fn add_to_added_bytes(tx: &Transaction<'_>, member: &str, bytes: f64) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO added_bytes (member, bytes) VALUES (?1, ?2) \
+         ON CONFLICT(member) DO UPDATE SET bytes = bytes + excluded.bytes",
+        params![member, bytes],
+    )?;
+    Ok(())
 }
 
 /// Every file row, or just one item's, grouped by the item it belongs to.

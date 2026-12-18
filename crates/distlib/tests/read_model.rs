@@ -226,17 +226,16 @@ async fn a_read_model_that_was_lost_is_rebuilt_from_the_document() {
     let (alice, bob, bob_key, config) = a_founded_pair(dir.path()).await;
 
     alice.catalogue().ready().await;
-    alice
-        .catalogue()
-        .write(&an_item(4, "Neuromancer"))
-        .await
-        .unwrap();
-    alice
-        .catalogue()
-        .write(&an_item(5, "Count Zero"))
-        .await
-        .unwrap();
-    agree_on(&bob, &alice, 2, "before the read model is deleted").await;
+    // More than the projection reads at once.
+    for seed in 1..=ITEMS_REPLAYED {
+        alice
+            .catalogue()
+            .write(&an_item(seed, &format!("Book {seed}")))
+            .await
+            .unwrap();
+    }
+    let items = usize::from(ITEMS_REPLAYED);
+    agree_on(&bob, &alice, items, "before the read model is deleted").await;
 
     bob.shutdown().await;
     drop(bob);
@@ -247,11 +246,15 @@ async fn a_read_model_that_was_lost_is_rebuilt_from_the_document() {
     remove_once_closed(&bobs_dir.db_dir()).await;
 
     let bob = Runtime::start(&bob_key, &config, &bobs_dir).await.unwrap();
-    agree_on(&bob, &alice, 2, "after the read model is deleted").await;
+    agree_on(&bob, &alice, items, "after the read model is deleted").await;
 
     bob.shutdown().await;
     alice.shutdown().await;
 }
+
+/// How many items the rebuilt read model replays: more than the projection
+/// reads at once (6g-8e).
+const ITEMS_REPLAYED: u8 = 40;
 
 /// Bob's projection of `item`, once he has one.
 async fn projected(bob: &Runtime, item: ItemId) -> StoredItem {

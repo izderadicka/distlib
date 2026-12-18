@@ -77,10 +77,10 @@ use std::{collections::BTreeSet, time::Duration};
 
 use distlib_consensus::MembershipState;
 use distlib_core::{Event, ItemId, MemberId, WishId};
-use distlib_sync::{Batch, Catalogue, Changes};
+use distlib_sync::{Batch, Catalogue, Changes, ReadItem};
 use tokio::{
     sync::{broadcast, mpsc, oneshot, watch},
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
 };
 use tracing::Instrument as _;
 
@@ -98,6 +98,16 @@ const BUILD: &str = env!("CARGO_PKG_VERSION");
 /// One: a reindex already in flight makes every request behind it redundant,
 /// since it will re-read whatever a queued request would have asked for too.
 const REINDEX_QUEUE: usize = 1;
+
+/// How many items the projection reads at once (6g-8e).
+///
+/// A read of iroh-docs commits its open write transaction first, an fsync,
+/// so one item at a time during an import read 23 items a second against
+/// 160 added. Reads that reach its store back to back commit once.
+const ITEMS_READ_AT_ONCE: usize = 16;
+
+/// An item as the catalogue read it, if it has an entry of its own.
+type ItemRead = distlib_sync::Result<Option<ReadItem>>;
 
 /// What a reindex answers: the items that did not project.
 pub type Reindexed = Result<BTreeSet<ItemId>>;
@@ -465,6 +475,8 @@ struct ProjectedItems {
     written: Vec<Event>,
     /// The items whose read, index or write failed.
     failed: BTreeSet<ItemId>,
+    /// The items written to the search index, searchable once it commits.
+    indexed: Vec<ItemId>,
 }
 
 impl ReadModelWriter {
@@ -600,7 +612,9 @@ impl ReadModelWriter {
     /// Projects `items`, changed since they were last projected, and keeps
     /// which of them did not project.
     async fn project_changed_items(&mut self, items: BTreeSet<ItemId>) -> Vec<Event> {
-        let ProjectedItems { written, failed } = self.project_items(&items).await;
+        let ProjectedItems {
+            written, failed, ..
+        } = self.project_items(&items).await;
         self.not_projected.send_if_modified(|not_projected| {
             items.iter().fold(false, |changed, id| {
                 let changed_now = if failed.contains(id) {
@@ -615,7 +629,9 @@ impl ReadModelWriter {
     }
 
     /// Re-reads each item and writes it over whatever the tables — and the
-    /// search index — held, with what current members said about it.
+    /// search index — held, with what current members said about it. Read
+    /// [`ITEMS_READ_AT_ONCE`] at a time, written one at a time as each read
+    /// finishes.
     ///
     /// Failures are logged and counted per item rather than returned: one
     /// item that cannot be read must not stop the rest of a replay, and the
@@ -629,87 +645,113 @@ impl ReadModelWriter {
     /// decides whether this batch is news (see the module docs), and so that
     /// nothing is told before the commit at the end.
     async fn project_items(&mut self, items: &BTreeSet<ItemId>) -> ProjectedItems {
-        let mut indexed = Vec::new();
         let mut projected = ProjectedItems::default();
-        for &id in items {
+        let mut unread = items.iter().copied();
+        let mut reads = JoinSet::new();
+        for id in unread.by_ref().take(ITEMS_READ_AT_ONCE) {
+            self.start_reading(&mut reads, id);
+        }
+        while let Some(joined) = reads.join_next().await {
+            let (id, read) =
+                joined.unwrap_or_else(|failed| std::panic::resume_unwind(failed.into_panic()));
             if self.stopping() {
                 self.carried.items.insert(id);
                 continue;
             }
-            let mut read = match self.catalogue.read_item(id).await {
-                Ok(Some(read)) => read,
-                // No entry of the item's own: a rating or review that arrived
-                // before its item. Skipped rather than written as an empty row;
-                // the item's own entries mark it again when they land.
-                Ok(None) => continue,
-                Err(error) => {
-                    tracing::error!(%id, %error, "could not read a catalogue item to project it");
-                    projected.failed.insert(id);
-                    continue;
-                }
-            };
-
-            if read.waiting_for_content {
-                self.items_waiting_for_content.insert(id);
-            } else {
-                self.items_waiting_for_content.remove(&id);
+            if let Some(next) = unread.next() {
+                self.start_reading(&mut reads, next);
             }
-            // Not an item until its file list is here (P5-66).
-            let Some(creator) = read.creator else {
-                tracing::debug!(%id, waiting_for_content = read.waiting_for_content, "no file list here yet; not projected");
-                continue;
-            };
-
-            // Before the write below, so a row in the read model is never
-            // newer than the holdings behind it.
-            if let Err(error) = self.catalogue.holdings().recheck(&read.item).await {
-                tracing::warn!(%id, %error, "could not work out whether this node holds an item");
-            }
-
-            if let Err(error) = self.index.index_item(read.item.clone()).await {
-                tracing::error!(%id, %error, "could not write a catalogue item to the search index");
-                projected.failed.insert(id);
-            } else {
-                indexed.push(id);
-            }
-
-            read.ratings
-                .retain(|member, _| self.members.contains(member));
-            read.reviews
-                .retain(|member, _| self.members.contains(member));
-            match self
-                .store
-                .upsert_item(StoredItem {
-                    item: read.item,
-                    ratings: read.ratings,
-                    reviews: read.reviews,
-                    creator,
-                    last_modified: read.last_modified,
-                })
-                .await
-            {
-                Ok(upserted) => {
-                    tracing::debug!(%id, ?upserted, "projected");
-                    projected.written.push(match upserted {
-                        Upserted::Created => Event::ItemAdded { item_id: id },
-                        Upserted::Updated => Event::ItemChanged { item_id: id },
-                    });
-                }
-                Err(error) => {
-                    tracing::error!(%id, %error, "could not write a catalogue item to the read model");
-                    projected.failed.insert(id);
-                }
-            }
+            self.project_read(id, read, &mut projected).await;
         }
 
+        // What a stop left unread.
+        self.carried.items.extend(unread);
+
         // Skipped when nothing reached the index above: a commit is not free.
-        if !indexed.is_empty()
+        if !projected.indexed.is_empty()
             && let Err(error) = self.index.commit().await
         {
             tracing::error!(%error, "could not commit the search index");
-            projected.failed.extend(indexed);
+            projected
+                .failed
+                .extend(std::mem::take(&mut projected.indexed));
         }
         projected
+    }
+
+    /// Writes what the catalogue read of `id` into the search index and the
+    /// tables, and counts it in `projected`.
+    async fn project_read(&mut self, id: ItemId, read: ItemRead, projected: &mut ProjectedItems) {
+        let mut read = match read {
+            Ok(Some(read)) => read,
+            // No entry of the item's own: a rating or review that arrived
+            // before its item. Skipped rather than written as an empty row;
+            // the item's own entries mark it again when they land.
+            Ok(None) => return,
+            Err(error) => {
+                tracing::error!(%id, %error, "could not read a catalogue item to project it");
+                projected.failed.insert(id);
+                return;
+            }
+        };
+
+        if read.waiting_for_content {
+            self.items_waiting_for_content.insert(id);
+        } else {
+            self.items_waiting_for_content.remove(&id);
+        }
+        // Not an item until its file list is here (P5-66).
+        let Some(creator) = read.creator else {
+            tracing::debug!(%id, waiting_for_content = read.waiting_for_content, "no file list here yet; not projected");
+            return;
+        };
+
+        // Before the write below, so a row in the read model is never
+        // newer than the holdings behind it.
+        if let Err(error) = self.catalogue.holdings().recheck(&read.item).await {
+            tracing::warn!(%id, %error, "could not work out whether this node holds an item");
+        }
+
+        if let Err(error) = self.index.index_item(read.item.clone()).await {
+            tracing::error!(%id, %error, "could not write a catalogue item to the search index");
+            projected.failed.insert(id);
+        } else {
+            projected.indexed.push(id);
+        }
+
+        read.ratings
+            .retain(|member, _| self.members.contains(member));
+        read.reviews
+            .retain(|member, _| self.members.contains(member));
+        match self
+            .store
+            .upsert_item(StoredItem {
+                item: read.item,
+                ratings: read.ratings,
+                reviews: read.reviews,
+                creator,
+                last_modified: read.last_modified,
+            })
+            .await
+        {
+            Ok(upserted) => {
+                tracing::debug!(%id, ?upserted, "projected");
+                projected.written.push(match upserted {
+                    Upserted::Created => Event::ItemAdded { item_id: id },
+                    Upserted::Updated => Event::ItemChanged { item_id: id },
+                });
+            }
+            Err(error) => {
+                tracing::error!(%id, %error, "could not write a catalogue item to the read model");
+                projected.failed.insert(id);
+            }
+        }
+    }
+
+    /// Reads `id` from the catalogue alongside the other reads in `reads`.
+    fn start_reading(&self, reads: &mut JoinSet<(ItemId, ItemRead)>, id: ItemId) {
+        let catalogue = self.catalogue.clone();
+        reads.spawn(async move { (id, catalogue.read_item(id).await) });
     }
 
     /// Re-reads each item's bookmarks and writes them over what the table

@@ -30,7 +30,7 @@
 /// Kept in SQLite's `PRAGMA user_version` and in the index directory's
 /// `VERSION` file, because each half can be opened, and so has to be judged,
 /// on its own.
-pub const READ_MODEL_VERSION: u32 = 12;
+pub const READ_MODEL_VERSION: u32 = 13;
 
 /// Run on every connection, before anything else.
 ///
@@ -161,6 +161,14 @@ CREATE TABLE IF NOT EXISTS blob_last_used (
 CREATE TABLE IF NOT EXISTS alone_since (
     item  TEXT    PRIMARY KEY,
     since INTEGER NOT NULL
+) STRICT;
+
+-- What each member added (phase 5's D8), kept up by every write of an item,
+-- so that reading it costs the same at any catalogue size (6g-8e). `REAL`, as
+-- the `TOTAL` it sums: one absurd size must not fail a write.
+CREATE TABLE IF NOT EXISTS added_bytes (
+    member TEXT PRIMARY KEY,
+    bytes  REAL NOT NULL
 ) STRICT;
 
 -- What the projection kept at a clean stop, as JSON, so that the next start
