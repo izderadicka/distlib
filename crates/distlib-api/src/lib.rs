@@ -77,6 +77,8 @@ pub struct Server {
     /// Turn membership, catalogue-swarm and probe changes into events. Owned here so
     /// that they stop with the server rather than outliving it.
     publishers: [tokio::task::JoinHandle<()>; 4],
+    /// Checks the catalogue for the own items, after the server starts.
+    own_items_check: tokio::task::JoinHandle<()>,
 }
 
 impl Server {
@@ -95,6 +97,7 @@ impl Drop for Server {
         self.publishers
             .iter()
             .for_each(tokio::task::JoinHandle::abort);
+        self.own_items_check.abort();
     }
 }
 
@@ -112,10 +115,11 @@ struct Shared {
 /// itself, since all are already in `api`.
 ///
 /// Returns once the listener is bound, so a caller that immediately connects
-/// will not race the server into existence. First it finds the own items the
-/// catalogue lacks, before any add is in flight to look like one.
+/// will not race the server into existence. First it lists the own items,
+/// before any add is in flight to look like one; which of them the catalogue
+/// lacks is read after, since that reads each back (6g-8f).
 pub async fn serve(addr: SocketAddr, api: Api, token: SecretString) -> std::io::Result<Server> {
-    api.find_unpublished_own().await;
+    let own = api.list_own().await;
     let listener = TcpListener::bind(addr).await?;
     let addr = listener.local_addr()?;
 
@@ -141,6 +145,10 @@ pub async fn serve(addr: SocketAddr, api: Api, token: SecretString) -> std::io::
             Event::ProbesChanged,
         )),
     ];
+    let own_items_check = tokio::spawn({
+        let api = api.clone();
+        async move { api.find_unpublished_own(own).await }
+    });
     let shared = Arc::new(Shared { api, token });
     // The token guards these routes rather than the whole router, so that
     // the UI's files are served beside them unguarded (D3) and an unknown path
@@ -173,6 +181,7 @@ pub async fn serve(addr: SocketAddr, api: Api, token: SecretString) -> std::io::
         addr,
         task,
         publishers,
+        own_items_check,
     })
 }
 
