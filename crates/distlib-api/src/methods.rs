@@ -115,26 +115,35 @@ pub struct Api {
     pub storage: Storage,
     /// When the last garbage collection pass began; `None` before the first.
     pub collections: watch::Receiver<Option<SystemTime>>,
-    /// Own items the catalogue lacked when the API started.
+    /// Own items the catalogue lacked when the API started, once checked.
     pub unpublished_own: UnpublishedOwn,
 }
 
 /// Own items the catalogue lacked when the API started: an add that stopped
 /// before it was written, or a catalogue lost or restored in part. Nothing
-/// tells these apart, so their files are kept (#225).
+/// tells these apart, so their files are kept (#225). `None` until the
+/// catalogue has been checked for them, which runs after the API starts
+/// (6g-8f).
 #[derive(Debug, Clone, Default)]
-pub struct UnpublishedOwn(Arc<Mutex<BTreeSet<ItemId>>>);
+pub struct UnpublishedOwn(Arc<Mutex<Option<BTreeSet<ItemId>>>>);
 
 impl UnpublishedOwn {
-    fn items(&self) -> BTreeSet<ItemId> {
+    fn items(&self) -> Option<BTreeSet<ItemId>> {
         self.lock().clone()
     }
 
-    fn replace(&self, items: BTreeSet<ItemId>) {
-        *self.lock() = items;
+    fn found(&self, items: BTreeSet<ItemId>) {
+        *self.lock() = Some(items);
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeSet<ItemId>> {
+    /// Forgets those of `published` it holds: the catalogue has them now.
+    fn forget(&self, published: &BTreeSet<ItemId>) {
+        if let Some(items) = self.lock().as_mut() {
+            items.retain(|item| !published.contains(item));
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<BTreeSet<ItemId>>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -246,11 +255,7 @@ impl Api {
     /// The bytes this node keeps, by reason, against its storage limit.
     async fn storage(&self) -> Result<Value, Error> {
         let usage = self.blobs.usage().await.map_err(net_error)?;
-        let unpublished = self
-            .missing_from_catalogue(self.unpublished_own.items())
-            .await;
-        let unpublished_own_items = unpublished.len();
-        self.unpublished_own.replace(unpublished);
+        let unpublished_own_items = self.recheck_unpublished_own().await;
         Ok(json!({
             "limit_bytes": self.storage.limit(),
             // `null` until the node's first count of them is done (6g-8b1).
@@ -265,6 +270,7 @@ impl Api {
                 .is_some_and(|limit| usage.mandatory_bytes() > limit.get())),
             "last_collection_at": self.collections.borrow().map(micros_since_epoch),
             // Kept, not let go of; one the catalogue gains since is not counted.
+            // `null` until the catalogue has been checked for them (6g-8f).
             "unpublished_own_items": unpublished_own_items,
         }))
     }
@@ -1219,23 +1225,27 @@ impl Api {
         Ok((item, imported.into_values().collect()))
     }
 
-    /// Finds the own items the catalogue lacks, and warns once naming them.
-    /// Their files are kept: a missing entry may be an add that stopped
-    /// before it was written, or a catalogue lost or restored in part (#225).
-    pub(crate) async fn find_unpublished_own(&self) {
-        let items: BTreeSet<ItemId> = match self.blobs.kept(KeepReason::Own).await {
+    /// The items this node keeps as its own. Listed before the API starts,
+    /// so that no add in flight is among them to look unpublished.
+    pub(crate) async fn list_own(&self) -> BTreeSet<ItemId> {
+        match self.blobs.kept(KeepReason::Own).await {
             Ok(kept) => kept.into_iter().map(|(item, _)| item).collect(),
             Err(error) => {
                 tracing::warn!(%error, "could not list what this node keeps as its own");
-                return;
+                BTreeSet::new()
             }
-        };
-        if items.is_empty() {
-            return;
         }
-        // Own tags mean a group, whose catalogue opens shortly after start.
-        self.catalogue.ready().await;
-        let unpublished = self.missing_from_catalogue(items).await;
+    }
+
+    /// Finds those of `own` the catalogue lacks, and warns once naming them.
+    /// Their files are kept: a missing entry may be an add that stopped
+    /// before it was written, or a catalogue lost or restored in part (#225).
+    pub(crate) async fn find_unpublished_own(&self, own: BTreeSet<ItemId>) {
+        if !own.is_empty() {
+            // Own tags mean a group, whose catalogue opens shortly after start.
+            self.catalogue.ready().await;
+        }
+        let unpublished = self.missing_from_catalogue(&own).await;
         if !unpublished.is_empty() {
             tracing::warn!(
                 items = ?unpublished,
@@ -1243,14 +1253,24 @@ impl Api {
                  it was written, or a catalogue lost or restored in part"
             );
         }
-        self.unpublished_own.replace(unpublished);
+        self.unpublished_own.found(unpublished);
+    }
+
+    /// Re-reads the unpublished own items and forgets those the catalogue
+    /// has gained; how many are left, `None` until they were first found.
+    async fn recheck_unpublished_own(&self) -> Option<usize> {
+        let items = self.unpublished_own.items()?;
+        let missing = self.missing_from_catalogue(&items).await;
+        let published = items.difference(&missing).copied().collect();
+        self.unpublished_own.forget(&published);
+        Some(missing.len())
     }
 
     /// Those of `items` the catalogue has no entry of. One that cannot be
     /// read is left out: it is not known to be missing.
-    async fn missing_from_catalogue(&self, items: BTreeSet<ItemId>) -> BTreeSet<ItemId> {
+    async fn missing_from_catalogue(&self, items: &BTreeSet<ItemId>) -> BTreeSet<ItemId> {
         let mut missing = BTreeSet::new();
-        for item in items {
+        for &item in items {
             match self.catalogue.item(item).await {
                 Ok(None) => {
                     missing.insert(item);
@@ -2570,6 +2590,20 @@ mod tests {
     use distlib_core::GroupSettings;
 
     use super::*;
+
+    /// Only those still missing are read again: a catalogue lost in part can
+    /// leave many (#225).
+    #[test]
+    fn unpublished_own_items_forget_the_published_ones() {
+        let item = |seed| ItemId::from_bytes([seed; 32]);
+        let unpublished = UnpublishedOwn::default();
+        unpublished.forget(&BTreeSet::from([item(1)]));
+        assert_eq!(unpublished.items(), None, "unknown until found");
+
+        unpublished.found(BTreeSet::from([item(1), item(2)]));
+        unpublished.forget(&BTreeSet::from([item(1), item(3)]));
+        assert_eq!(unpublished.items(), Some(BTreeSet::from([item(2)])));
+    }
 
     #[test]
     fn the_checks_block_has_its_golden_encoding() {

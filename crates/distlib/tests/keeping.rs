@@ -19,8 +19,8 @@ use tempfile::TempDir;
 mod common;
 use common::{
     PLEDGE, api, bound, collecting, config, download, following, found, group_settings,
-    init_logging, pledge, profile, remove_once_closed, until_a_pass_collects, until_projected,
-    until_released,
+    init_logging, pledge, profile, remove_once_closed, until, until_a_pass_collects,
+    until_projected, until_released,
 };
 
 /// Long enough for in-process nodes to elect, replicate, reconcile, project
@@ -209,7 +209,8 @@ async fn starting_the_api_keeps_and_counts_the_files_of_an_add_that_stopped_befo
     let unpublished = || async {
         api.call("node.status", None).await.unwrap()["storage"]["unpublished_own_items"].clone()
     };
-    assert_eq!(unpublished().await, 1);
+    // Checked after the server starts (6g-8f).
+    until("the unwritten add found", unpublished, |items| *items == 1).await;
 
     let added = api
         .call(
