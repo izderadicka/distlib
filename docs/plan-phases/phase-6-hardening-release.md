@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed (#263), 6f-1b (#264), 6f-2 (#265), 6f-3 (#267), 6g-1 (#268), 6g-2 (#269), 6g-3 (#270), 6g-4 (#271), 6g-5 (#272), 6g-6a (#275), 6g-6b (#276), 6h-1 and 6g-7a (#281), 6g-7b (#285), 6g-7c (#286, #287), 6g-7d (#288), 6g-8a (#289), 6g-8b1 (#290), 6g-8b2 (#291), 6g-8c (#292), 6g-8d (#293), 6g-8e (#294), 6g-8f.** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed (#263), 6f-1b (#264), 6f-2 (#265), 6f-3 (#267), 6g-1 (#268), 6g-2 (#269), 6g-3 (#270), 6g-4 (#271), 6g-5 (#272), 6g-6a (#275), 6g-6b (#276), 6h-1 and 6g-7a (#281), 6g-7b (#285), 6g-7c (#286, #287), 6g-7d (#288), 6g-8a (#289), 6g-8b1 (#290), 6g-8b2 (#291), 6g-8c (#292), 6g-8d (#293), 6g-8e (#294), 6g-8f (#295), 6g-8g1.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -625,7 +625,23 @@ used 1.3–3.2 GB, which did not fall when idle; and idle work took 16–27 % of
   `node.status`' `unpublished_own_items` is `null` until that is done (P6-35). On the 3-member
   group restarted on 100k items, the API answered 11 s after the first start (which replays the
   read model) and 1 s after the second, against 128 and 83 s on master.
-- **6g-8g** — a newcomer catches up on a 100k catalogue (item 9). Timeboxed.
+- **6g-8g** — a newcomer catches up on a 100k catalogue (item 9). Timeboxed; three causes
+  found, a PR each (Ivan):
+  - **6g-8g1** — every download of a node hung for good. On master, in a 5-member group importing
+    100k items, one member stopped at 26,575 items until it was restarted: its catalogue was whole,
+    but 73,425 items' values were never fetched.
+
+    *Done:* iroh-util 0.6.0's connection pool, which iroh-blobs' downloader fetches through,
+    waits on itself once more than 100 requests for one peer queue at once. The vendored
+    iroh-blobs takes iroh-util 0.7.0, whose rewritten pool builds unchanged (P6-36). In the same
+    run with it, every member listed every item 31 s after the import ended, and a restarted
+    member answered in 0.5 s and listed them in 1 s.
+  - **6g-8g2** — the read model re-reads only the items whose content landed. It re-read every
+    item waiting for content at each arrival: on a newcomer that is the whole catalogue, and
+    iroh-docs' one actor was busy for over 9 minutes with nothing projected.
+  - **6g-8g3** — a catalogue store that is busy writing is not silent. A newcomer's first sync
+    alone held iroh-docs' actor for 108 s, and with several peers at once the store watchdog
+    stopped the node at 120 s.
 - **6g-8h** — idle work: coverage only on change, the content sweep from one blob listing
   (items 5, 6).
 - **6g-8i** — the backstop syncs with 3 random members (item 7), the small fixes (item 10), and a

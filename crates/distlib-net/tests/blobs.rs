@@ -248,6 +248,40 @@ async fn a_limited_provider_serves_two_downloaders_at_its_rate_together() {
     let _ = a_router.shutdown().await;
 }
 
+/// More fetches from one member at once than iroh-util 0.6's connection pool
+/// queued for a peer (100). That pool then waited on itself, and every
+/// download of the node hung for good: a member stopped at a quarter of a
+/// 100k catalogue (6g-8g).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_burst_of_fetches_from_one_member_all_arrive() {
+    const FETCHES_AT_ONCE: u64 = 300;
+    let store = MemStore::new();
+    let (id, addr, _router) = serving(&store).await;
+    let mut hashes = Vec::new();
+    for seed in 0..FETCHES_AT_ONCE {
+        hashes.push(added_bytes(&store, 64, seed).await);
+    }
+    let blobs = fetcher(id, &addr).await;
+
+    let fetches: Vec<_> = hashes
+        .iter()
+        .map(|&hash| {
+            let blobs = blobs.clone();
+            tokio::spawn(async move { blobs.fetch(hash, vec![id]).await })
+        })
+        .collect();
+    let all = tokio::time::timeout(Duration::from_secs(30), async {
+        for fetch in fetches {
+            fetch.await.unwrap().unwrap();
+        }
+    })
+    .await;
+    assert!(all.is_ok(), "{FETCHES_AT_ONCE} fetches at once hung");
+    for hash in hashes {
+        assert!(blobs.has(hash).await.unwrap());
+    }
+}
+
 #[tokio::test]
 async fn a_media_blob_added_on_one_node_is_fetched_by_another() {
     let a_secret = SecretKey::generate();
