@@ -285,25 +285,38 @@ proptest! {
     }
 
     /// What each member added is the size of the blobs of each item it
-    /// created, a blob two of its files share counted once (C63).
+    /// created, a blob two of its files share counted once (C63), as the
+    /// items last written say: an item written again, with other files or
+    /// another creator, counts as it is now (6g-8e).
     #[test]
     fn added_bytes_are_the_files_of_each_item_a_member_created(
         items in distinct_items(0..5),
+        rewrites in distinct_items(0..5),
     ) {
         runtime().block_on(async {
             let store = empty().await;
-            let mut expected: BTreeMap<MemberId, u64> = BTreeMap::new();
-            for mut stored in items {
+            let ids: Vec<ItemId> = items.iter().map(|stored| stored.item.id).collect();
+            // Each rewrite takes an id written before, while there are any.
+            let rewrites = rewrites.into_iter().zip(ids).map(|(mut stored, id)| {
+                stored.item.id = id;
+                stored
+            });
+            let mut last_written: BTreeMap<ItemId, StoredItem> = BTreeMap::new();
+            for mut stored in items.into_iter().chain(rewrites) {
                 for file in stored.item.files.values_mut() {
                     file.size >>= 20;
                 }
-                let size: u64 = stored.item.blob_sizes().values().sum();
-                // An item with no files adds nothing, not a zero.
-                if !stored.item.files.is_empty() {
-                    *expected.entry(stored.creator).or_default() += size;
-                }
+                last_written.insert(stored.item.id, stored.clone());
                 store.upsert_item(stored).await.expect("the item is written");
             }
+
+            let mut expected: BTreeMap<MemberId, u64> = BTreeMap::new();
+            for stored in last_written.values() {
+                *expected.entry(stored.creator).or_default() +=
+                    stored.item.blob_sizes().values().sum::<u64>();
+            }
+            // A member that added nothing is left out, not a zero.
+            expected.retain(|_, bytes| *bytes > 0);
             prop_assert_eq!(store.added_bytes().await.expect("read"), expected);
             Ok(())
         })?;
@@ -753,6 +766,7 @@ async fn a_store_of_another_version_is_started_afresh() {
     assert_eq!(
         tables,
         [
+            "added_bytes",
             "alone_since",
             "blob_last_used",
             "bookmarks",

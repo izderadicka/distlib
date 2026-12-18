@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed (#263), 6f-1b (#264), 6f-2 (#265), 6f-3 (#267), 6g-1 (#268), 6g-2 (#269), 6g-3 (#270), 6g-4 (#271), 6g-5 (#272), 6g-6a (#275), 6g-6b (#276), 6h-1 and 6g-7a (#281), 6g-7b (#285), 6g-7c (#286, #287), 6g-7d (#288), 6g-8a (#289), 6g-8b1 (#290), 6g-8b2 (#291), 6g-8c (#292), 6g-8d.** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed (#263), 6f-1b (#264), 6f-2 (#265), 6f-3 (#267), 6g-1 (#268), 6g-2 (#269), 6g-3 (#270), 6g-4 (#271), 6g-5 (#272), 6g-6a (#275), 6g-6b (#276), 6h-1 and 6g-7a (#281), 6g-7b (#285), 6g-7c (#286, #287), 6g-7d (#288), 6g-8a (#289), 6g-8b1 (#290), 6g-8b2 (#291), 6g-8c (#292), 6g-8d (#293), 6g-8e.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -606,9 +606,19 @@ used 1.3–3.2 GB, which did not fall when idle; and idle work took 16–27 % of
   `error` and exits with 75 for its supervisor to restart it (P6-33).
 - **6g-8e** — the read model keeps up: diagnosed and fixed. During an import the adding member's
   read model also fell behind its adds, 12 items/s against 140.
-- **6g-8f** — a member's own items: an add costs the same at any catalogue size, and the API
-  answers without first reading each own item back (part of item 4; about 3 minutes for a member
-  that added 100k items).
+
+  *Done:* two causes. A read of iroh-docs commits its open write transaction first, an fsync,
+  and the projection read one item at a time, four reads each; it now reads 16 items at once,
+  so reads that reach the store together commit once. And every add summed every item's files
+  for its pledge check, on the connection the projection writes through, so the projection
+  slowed as the catalogue grew; what each member added is now a running total, kept by each
+  item's write (read-model version 13; P6-34). On 3 members adding 10k items, two runs each,
+  alternated: master added at 190–195 items/s while the adder's read model read 18–37, and
+  every item was read 66–69 s in; now 144–149 and 116–175, all read 69–72 s in. The reading is
+  the same work, done during the import rather than after it.
+- **6g-8f** — a member's own items: the API answers without first reading each own item back
+  (part of item 4; about 3 minutes for a member that added 100k items). An add's cost at any
+  catalogue size moved to 6g-8e (P6-34).
 - **6g-8g** — a newcomer catches up on a 100k catalogue (item 9). Timeboxed.
 - **6g-8h** — idle work: coverage only on change, the content sweep from one blob listing
   (items 5, 6).
