@@ -1674,8 +1674,9 @@ async fn fetch_content_nobody_offered(doc: Doc, fetching: Fetching, repairing: R
                     looked_for = wanted;
                     next_sweep = Instant::now() + SWEEP_EVERY;
                 }
+                // Tried again next round.
                 Err(error) => {
-                    tracing::debug!(%error, "could not look for content that has not arrived");
+                    tracing::warn!(%error, "could not look for content that has not arrived");
                 }
             }
         }
@@ -1801,8 +1802,11 @@ async fn fetch_one(
             tracing::debug!(%hash, %error, "no member had this content");
             false
         }
+        // An entry's value is small, so this is a member that holds it but
+        // does not send it, which is not ordinary: a download pool that hung did this for 80 minutes with
+        // nothing at `info` (6g-8g1). Asked again after a wait.
         Err(_) => {
-            tracing::debug!(%hash, "gave up waiting for this content for now");
+            tracing::warn!(%hash, "gave up waiting for this content for now");
             false
         }
     }

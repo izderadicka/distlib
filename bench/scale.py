@@ -48,7 +48,6 @@ class Node:
             "DISTLIB_API__BIND_ADDR": f"127.0.0.1:{self.api_port}",
             "DISTLIB_NET__BIND_ADDR_V4": f"127.0.0.1:{self.net_port}",
             "DISTLIB_NET__RELAY_MODE": "disabled",
-            "RUST_LOG": os.environ.get("RUST_LOG", "info"),
             # As the Docker image and the systemd unit set it.
             "MALLOC_ARENA_MAX": "2",
         }
