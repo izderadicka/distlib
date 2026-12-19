@@ -1548,8 +1548,9 @@ const FETCH_AGAIN: Duration = Duration::from_secs(5);
 /// seconds. An entry that arrives without its content is queued by the pump
 /// instead, so this is the backstop for what the queue did not hold — a full
 /// queue, or content lost after it arrived — and runs at once when the
-/// membership changes.
-const SWEEP_EVERY: Duration = Duration::from_secs(300);
+/// membership changes. Every five minutes, at 100k items, it took 7 % of a
+/// core: 21 s a read (6g-8h).
+const SWEEP_EVERY: Duration = Duration::from_secs(30 * 60);
 
 /// How many hashes the pump may queue for the sweep before it drops one,
 /// which then waits for the next full read (Ivan: a hard cap rather than a

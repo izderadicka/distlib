@@ -11,7 +11,6 @@ use std::{
 
 use distlib_consensus::MembershipState;
 use distlib_core::{CustodyGroup, CustodyItem, ItemId, MemberId};
-use distlib_store::{Store, StoreError};
 use distlib_sync::{Availability, Holdings};
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -47,8 +46,6 @@ pub struct CoverageSources {
     pub custody: Custody,
     /// For `max_settle_secs`.
     pub membership: watch::Receiver<MembershipState>,
-    /// An item's creator and size.
-    pub store: Store,
     /// Who is online, and what they hold.
     pub availability: Availability,
     /// What this node holds.
@@ -112,15 +109,6 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Why coverage could not be worked out this time.
-#[derive(Debug, thiserror::Error)]
-enum CoverageError {
-    #[error(transparent)]
-    Store(#[from] StoreError),
-    #[error("the count failed")]
-    Count(#[from] JoinError),
-}
-
 async fn run(sources: CoverageSources, every: Duration, inner: std::sync::Weak<Inner>) {
     let mut ticks = tokio::time::interval(every);
     loop {
@@ -142,31 +130,23 @@ async fn run(sources: CoverageSources, every: Duration, inner: std::sync::Weak<I
 /// Coverage now, of every member online whose holdings are known.
 async fn count_now(
     sources: &CoverageSources,
-) -> Result<HashMap<MemberId, MemberCoverage>, CoverageError> {
+) -> Result<HashMap<MemberId, MemberCoverage>, JoinError> {
     let CoverageSources {
         custody,
         membership,
-        store,
         availability,
         holdings,
     } = sources;
-    let Some((group, since)) = custody.assignments(holdings.held()) else {
+    let Some((group, held)) = custody.assignments(holdings.held()) else {
         return Ok(HashMap::new());
     };
     let max_settle = Duration::from_secs(membership.borrow().settings().max_settle_secs.into());
     let online = availability.online().borrow().clone();
     let judged = to_judge(online, |member| availability.knows_holdings_of(member));
 
-    let mut held = Vec::with_capacity(since.len());
-    for (item, since) in since {
-        if let Some(stored) = store.item(item).await? {
-            held.push((stored.custody_item(), since));
-        }
-    }
-
     let availability = availability.clone();
     let now = Instant::now();
-    let counted = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         count(
             &group,
             &held,
@@ -175,8 +155,7 @@ async fn count_now(
             |since| now.saturating_duration_since(since) >= max_settle,
         )
     })
-    .await?;
-    Ok(counted)
+    .await
 }
 
 /// The members of `online` whose holdings are known.

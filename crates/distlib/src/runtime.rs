@@ -676,7 +676,6 @@ fn start_keeping(me: MemberId, inputs: &CustodyInputs<'_>) -> Keeping {
         CoverageSources {
             custody: custody.clone(),
             membership: inputs.node.subscribe(),
-            store: inputs.store.clone(),
             availability: inputs.availability.clone(),
             holdings: inputs.catalogue.holdings().clone(),
         },
