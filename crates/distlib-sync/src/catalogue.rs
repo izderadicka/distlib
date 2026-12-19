@@ -265,6 +265,8 @@ pub struct Catalogue {
 #[derive(Debug)]
 struct Inner {
     docs: Docs,
+    /// The document store's counts, of which [`Catalogue::store_requests_taken`].
+    store_metrics: Arc<iroh_docs::metrics::Metrics>,
     blobs: BlobsProtocol,
     /// This node's key, as an iroh-docs author.
     ///
@@ -354,6 +356,7 @@ impl Catalogue {
         )
         .await
         .map_err(SyncError::docs("started"))?;
+        let store_metrics = Arc::clone(engine.metrics());
         let docs = Docs::new(engine);
 
         let author = Author::from(key.clone());
@@ -389,6 +392,7 @@ impl Catalogue {
                 blobs: BlobsProtocol::new(&blobs, serving_events),
                 holdings: Holdings::new(blobs),
                 docs,
+                store_metrics,
                 author: author_id,
                 me,
                 writes_since_the_last_pass,
@@ -437,6 +441,14 @@ impl Catalogue {
             .transpose()
             .map_err(SyncError::docs("listed"))?;
         Ok(())
+    }
+
+    /// How many requests the document store has taken up since it started.
+    /// It climbs while the store works, through a long sync whose entries it
+    /// already holds too, and stops when the store does: what tells a store
+    /// too busy to answer [`Self::check`] soon from one that stopped (6g-8g3).
+    pub fn store_requests_taken(&self) -> u64 {
+        self.inner.store_metrics.actor_tick_main.get()
     }
 
     /// Waits until this node has a catalogue to read and write.

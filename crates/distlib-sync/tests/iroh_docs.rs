@@ -5,7 +5,9 @@
 
 use std::time::Duration;
 
-use iroh_docs::{Author, ContentStatus, InsertError, NamespaceSecret, PeerIdBytes, store::Store};
+use iroh_docs::{
+    Author, ContentStatus, InsertError, NamespaceSecret, PeerIdBytes, SyncOutcome, store::Store,
+};
 
 const PEER: PeerIdBytes = [3; 32];
 
@@ -77,6 +79,95 @@ async fn an_older_entry_from_a_peer_undoes_a_delete_but_not_a_newer_value() {
         *cleared.content_hash().as_bytes(),
         *blake3::hash(b"null").as_bytes()
     );
+}
+
+/// **A peer's values are answered with ours it lacks or holds older, and only
+/// those (6g-8g3).** A member that saw a newcomer empty sends it everything
+/// it holds in one message, and asks for the newcomer's in return. Arriving
+/// after the newcomer caught up from another member, iroh-docs 0.101 searched
+/// all the peer's values for each of the newcomer's own: at 300,000 entries one
+/// such message held the store for over six minutes. `vendor/iroh-docs` looks
+/// them up instead; this pins that the answer is unchanged.
+#[tokio::test]
+async fn a_peers_values_are_answered_with_only_what_it_lacks_or_holds_older() {
+    let namespace = NamespaceSecret::from_bytes(&[1; 32]);
+    let author = Author::from_bytes(&[2; 32]);
+    let id = namespace.id();
+    let [mut empty, mut member, mut newcomer] = [(); 3].map(|()| Store::memory());
+    for store in [&mut empty, &mut member, &mut newcomer] {
+        store.new_replica(namespace.clone()).unwrap();
+    }
+    let write = async |store: &mut Store, key: &[u8]| {
+        store
+            .open_replica(&id)
+            .unwrap()
+            .hash_and_insert(key, &author, key)
+            .await
+            .unwrap();
+        // Timestamps are in microseconds: the next write is strictly newer.
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    };
+    write(&mut member, b"held alike").await;
+    let held_alike = member
+        .get_exact(id, author.id(), b"held alike", false)
+        .unwrap()
+        .unwrap();
+    newcomer
+        .open_replica(&id)
+        .unwrap()
+        .insert_remote_entry(held_alike, PEER, ContentStatus::Complete)
+        .await
+        .unwrap();
+    write(&mut newcomer, b"newer at the member").await;
+    write(&mut member, b"newer at the member").await;
+    write(&mut member, b"newer at the newcomer").await;
+    write(&mut newcomer, b"newer at the newcomer").await;
+    write(&mut member, b"only at the member").await;
+    write(&mut newcomer, b"only at the newcomer").await;
+
+    // The member answers the newcomer as it was: with everything it holds.
+    let as_it_was = empty.open_replica(&id).unwrap().sync_initial_message();
+    let everything = member
+        .open_replica(&id)
+        .unwrap()
+        .sync_process_message(as_it_was.unwrap(), PEER, &mut SyncOutcome::default())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut newcomers_round = SyncOutcome::default();
+    let answer = newcomer
+        .open_replica(&id)
+        .unwrap()
+        .sync_process_message(everything, PEER, &mut newcomers_round)
+        .await
+        .unwrap()
+        .unwrap();
+    member
+        .open_replica(&id)
+        .unwrap()
+        .sync_process_message(answer, PEER, &mut SyncOutcome::default())
+        .await
+        .unwrap();
+
+    assert_eq!(newcomers_round.num_recv, 4);
+    assert_eq!(
+        newcomers_round.num_sent, 2,
+        "the newcomer's newer entry and its own, not the one held alike"
+    );
+    for key in [
+        b"held alike".as_slice(),
+        b"newer at the member",
+        b"newer at the newcomer",
+        b"only at the member",
+        b"only at the newcomer",
+    ] {
+        assert_eq!(
+            member.get_exact(id, author.id(), key, false).unwrap(),
+            newcomer.get_exact(id, author.id(), key, false).unwrap(),
+            "{}",
+            String::from_utf8_lossy(key)
+        );
+    }
 }
 
 /// A docs node on loopback: blobs, gossip and docs behind one router, as the
