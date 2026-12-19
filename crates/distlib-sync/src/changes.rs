@@ -31,7 +31,7 @@ use std::{
     time::SystemTime,
 };
 
-use distlib_core::{CommunityKey, ItemId, Key, MemberId, WishId};
+use distlib_core::{CommunityKey, ContentHash, ItemId, Key, MemberId, WishId};
 use futures_lite::stream::{Stream, StreamExt as _};
 use iroh::EndpointId;
 use iroh_blobs::Hash;
@@ -43,9 +43,9 @@ use tokio::sync::{mpsc, watch};
 
 /// Everything that has changed since the reader last looked.
 ///
-/// A *set* and a flag rather than a queue, because both questions the reader
-/// asks are idempotent: "which items should I re-read" and "might something
-/// that was unreadable be readable now".
+/// Sets rather than a queue, because both questions the reader asks are
+/// idempotent: "which items should I re-read" and "which content that was
+/// missing is here now".
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Batch {
     /// Items with at least one entry written locally or arrived from a peer.
@@ -54,17 +54,12 @@ pub struct Batch {
     pub items_with_changed_bookmarks: BTreeSet<ItemId>,
     /// Wishes with at least one entry or comment written or arrived.
     pub changed_wishes: BTreeSet<WishId>,
-    /// Content landed for some entry — which item's is not said.
+    /// Content that landed for entries, by hash.
     ///
-    /// **Deliberately not resolved to an item here.** `LiveEvent::ContentReady`
-    /// carries a hash, and turning a hash into an item would mean this type
-    /// keeping an index of which items are waiting on which content — state
-    /// that has to be rebuilt after a restart and kept true through every
-    /// overwrite. The reader already knows which items it projected with
-    /// something missing, because it is what left them out; it is a far smaller
-    /// set and it is derived rather than maintained. So this is a nudge, and
-    /// the reader decides what it is a nudge about.
-    pub content_arrived: bool,
+    /// **Not resolved to an item here.** The reader knows which items it
+    /// projected with which content missing, because it is what left them
+    /// out, so it re-reads only those waiting on these (6g-8g2).
+    pub content_landed: BTreeSet<ContentHash>,
 }
 
 impl Batch {
@@ -73,7 +68,7 @@ impl Batch {
         self.items.is_empty()
             && self.items_with_changed_bookmarks.is_empty()
             && self.changed_wishes.is_empty()
-            && !self.content_arrived
+            && self.content_landed.is_empty()
     }
 }
 
@@ -226,18 +221,18 @@ pub(crate) struct News {
 }
 
 impl News {
-    /// Some content landed: the reader re-reads what it left incomplete.
-    pub(crate) fn content_landed(&self) {
+    /// `content` landed: the reader re-reads what it left out for want of it.
+    pub(crate) fn content_landed(&self, content: ContentHash) {
         self.probe_failures.send_replace(());
-        if self.mark_content_landed() {
+        if self.mark_content_landed(content) {
             self.wake();
         }
     }
 
-    /// Marks that content landed, answering whether that is news — once is
-    /// enough until the reader has taken the batch.
-    fn mark_content_landed(&self) -> bool {
-        !std::mem::replace(&mut self.batch().content_arrived, true)
+    /// Marks that `content` landed, answering whether that is news — once
+    /// is enough until the reader has taken the batch.
+    fn mark_content_landed(&self, content: ContentHash) -> bool {
+        self.batch().content_landed.insert(content)
     }
 
     fn wake(&self) {
@@ -329,9 +324,16 @@ impl Pump {
                 &self.news.probe_failures,
                 entry.key(),
             ),
-            LiveEvent::ContentReady { .. } | LiveEvent::PendingContentReady => {
+            LiveEvent::ContentReady { hash } => {
                 self.news.probe_failures.send_replace(());
-                self.news.mark_content_landed()
+                self.news
+                    .mark_content_landed(ContentHash::from_bytes(*hash.as_bytes()))
+            }
+            // Says which sync's downloads are done, not what they were: each
+            // of them was its own `ContentReady`.
+            LiveEvent::PendingContentReady => {
+                self.news.probe_failures.send_replace(());
+                false
             }
             // Neighbours and sync rounds are the swarm's business, not the read
             // model's: what a sync *found* arrives as the inserts above.
@@ -606,6 +608,28 @@ mod tests {
         assert!(probe_failures.has_changed().unwrap());
     }
 
+    /// Content iroh-docs fetched is news of that content; that a sync's
+    /// downloads are all done says nothing more (6g-8g2).
+    #[tokio::test]
+    async fn content_that_landed_is_named_by_its_hash() {
+        let (pump, feed) = feed();
+        let _kept_open = pump.news();
+        let (asks, _asked, _missed) = asks();
+        let hash = Hash::new([8]);
+        let events = vec![
+            Ok(LiveEvent::ContentReady { hash }),
+            Ok(LiveEvent::PendingContentReady),
+        ];
+        pump.run(futures_lite::stream::iter(events), &asks).await;
+        assert_eq!(
+            *feed.pending.lock().unwrap(),
+            Batch {
+                content_landed: BTreeSet::from([ContentHash::from_bytes(*hash.as_bytes())]),
+                ..Batch::default()
+            }
+        );
+    }
+
     /// An entry from a peer, of `len` bytes, its content `status` here.
     fn remote_insert(content: u8, len: u64, status: ContentStatus) -> anyhow::Result<LiveEvent> {
         let id = RecordIdentifier::new(
@@ -678,8 +702,9 @@ mod tests {
         let mut changes = feed.changes();
 
         let probe_failures = feed.probe_failures_changed();
-        news.content_landed();
-        news.content_landed();
+        let content = ContentHash::from_bytes([7; 32]);
+        news.content_landed(content);
+        news.content_landed(content);
         assert_eq!(*feed.woken.borrow(), 1, "the second was not news");
         assert!(
             probe_failures.has_changed().unwrap(),
@@ -688,12 +713,12 @@ mod tests {
         assert_eq!(
             changes.take().await,
             Some(Batch {
-                content_arrived: true,
+                content_landed: BTreeSet::from([content]),
                 ..Batch::default()
             })
         );
 
-        news.content_landed();
+        news.content_landed(content);
         assert_eq!(*feed.woken.borrow(), 2, "taken, so news again");
     }
 

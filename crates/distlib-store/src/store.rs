@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::{
     error::{Result, StoreError},
     schema,
+    waiting::WaitingForContent,
 };
 
 /// The file the read model lives in, inside the directory the caller names.
@@ -140,14 +141,14 @@ pub(crate) struct CleanStop {
     pub(crate) members: BTreeSet<MemberId>,
     /// The items this node held.
     pub(crate) held: BTreeSet<ItemId>,
-    pub(crate) items_waiting_for_content: BTreeSet<ItemId>,
-    pub(crate) items_with_bookmarks_waiting_for_content: BTreeSet<ItemId>,
-    pub(crate) wishes_waiting_for_content: BTreeSet<WishId>,
+    pub(crate) items_waiting_for_content: WaitingForContent<ItemId>,
+    pub(crate) items_with_bookmarks_waiting_for_content: WaitingForContent<ItemId>,
+    pub(crate) wishes_waiting_for_content: WaitingForContent<WishId>,
     /// What changed and was not projected yet, as a batch of changes has it.
     pub(crate) items: BTreeSet<ItemId>,
     pub(crate) items_with_changed_bookmarks: BTreeSet<ItemId>,
     pub(crate) changed_wishes: BTreeSet<WishId>,
-    pub(crate) content_arrived: bool,
+    pub(crate) content_landed: BTreeSet<ContentHash>,
 }
 
 /// The read model's database.
@@ -1200,7 +1201,12 @@ mod tests {
             build: "0.1.0".to_owned(),
             held: BTreeSet::from([ItemId::from_bytes([1; 32])]),
             items: BTreeSet::from([ItemId::from_bytes([2; 32])]),
-            content_arrived: true,
+            items_waiting_for_content: BTreeMap::from([(
+                ItemId::from_bytes([3; 32]),
+                BTreeSet::from([ContentHash::from_bytes([4; 32])]),
+            )])
+            .into(),
+            content_landed: BTreeSet::from([ContentHash::from_bytes([5; 32])]),
             ..CleanStop::default()
         }
     }
@@ -1211,10 +1217,13 @@ mod tests {
     fn a_clean_stop_is_encoded_as_it_was() {
         let one = "01".repeat(32);
         let two = "02".repeat(32);
+        let three = "03".repeat(32);
+        let four = "04".repeat(32);
+        let five = "05".repeat(32);
         assert_eq!(
             serde_json::to_string(&a_clean_stop()).unwrap(),
             format!(
-                r#"{{"build":"0.1.0","members":[],"held":["{one}"],"items_waiting_for_content":[],"items_with_bookmarks_waiting_for_content":[],"wishes_waiting_for_content":[],"items":["{two}"],"items_with_changed_bookmarks":[],"changed_wishes":[],"content_arrived":true}}"#
+                r#"{{"build":"0.1.0","members":[],"held":["{one}"],"items_waiting_for_content":{{"{three}":["{four}"]}},"items_with_bookmarks_waiting_for_content":{{}},"wishes_waiting_for_content":{{}},"items":["{two}"],"items_with_changed_bookmarks":[],"changed_wishes":[],"content_landed":["{five}"]}}"#
             )
         );
     }

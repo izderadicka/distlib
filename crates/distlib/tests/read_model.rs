@@ -15,7 +15,7 @@
 #![cfg(feature = "slow-tests")]
 #![allow(clippy::unwrap_used)] // test code: a panic on a broken invariant is the point
 
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{collections::BTreeMap, net::SocketAddr, path::Path, time::Duration};
 
 use distlib::Runtime;
 use distlib_core::{
@@ -115,7 +115,7 @@ async fn agree_on_search(node: &Runtime, against: &Runtime, query: &str, what: &
 
 /// Alice and bob, founded as one group, with bob's data directory named so the
 /// test can start a second node on it.
-async fn a_founded_pair(dir: &Path) -> (Runtime, Runtime, SecretKey, Config) {
+async fn a_founded_pair(dir: &Path) -> (Runtime, Runtime, SecretKey, SecretKey, Config) {
     let alice_key = SecretKey::generate();
     let bob_key = SecretKey::generate();
     let alice_id = MemberId::from(alice_key.public());
@@ -142,7 +142,7 @@ async fn a_founded_pair(dir: &Path) -> (Runtime, Runtime, SecretKey, Config) {
         .await
         .unwrap();
 
-    (alice, bob, bob_key, config)
+    (alice, bob, alice_key, bob_key, config)
 }
 
 /// The acceptance, as the phase doc states it.
@@ -153,7 +153,7 @@ async fn a_founded_pair(dir: &Path) -> (Runtime, Runtime, SecretKey, Config) {
 async fn a_restarted_node_holds_what_a_node_that_never_restarted_holds() {
     init_logging();
     let dir = TempDir::new().unwrap();
-    let (alice, bob, bob_key, config) = a_founded_pair(dir.path()).await;
+    let (alice, bob, _, bob_key, config) = a_founded_pair(dir.path()).await;
 
     alice.catalogue().ready().await;
     alice.catalogue().write(&an_item(1, "Dune")).await.unwrap();
@@ -223,7 +223,7 @@ async fn a_restarted_node_holds_what_a_node_that_never_restarted_holds() {
 async fn a_read_model_that_was_lost_is_rebuilt_from_the_document() {
     init_logging();
     let dir = TempDir::new().unwrap();
-    let (alice, bob, bob_key, config) = a_founded_pair(dir.path()).await;
+    let (alice, bob, _, bob_key, config) = a_founded_pair(dir.path()).await;
 
     alice.catalogue().ready().await;
     // More than the projection reads at once.
@@ -282,7 +282,7 @@ async fn put_wrong(bob: &Runtime, item: ItemId) {
 async fn a_node_stopped_cleanly_goes_on_from_where_it_stopped() {
     init_logging();
     let dir = TempDir::new().unwrap();
-    let (alice, bob, bob_key, config) = a_founded_pair(dir.path()).await;
+    let (alice, bob, _, bob_key, config) = a_founded_pair(dir.path()).await;
     alice.catalogue().ready().await;
     alice.catalogue().write(&an_item(6, "Dune")).await.unwrap();
     agree_on(&bob, &alice, 1, "after the first item").await;
@@ -347,7 +347,7 @@ async fn a_node_stopped_cleanly_goes_on_from_where_it_stopped() {
 async fn a_node_that_did_not_stop_cleanly_replays() {
     init_logging();
     let dir = TempDir::new().unwrap();
-    let (alice, bob, bob_key, config) = a_founded_pair(dir.path()).await;
+    let (alice, bob, _, bob_key, config) = a_founded_pair(dir.path()).await;
     alice.catalogue().ready().await;
     alice
         .catalogue()
@@ -390,7 +390,7 @@ const REPAIRED: Duration = Duration::from_secs(20);
 async fn an_item_whose_content_the_sweep_fetched_is_projected_whole() {
     init_logging();
     let dir = TempDir::new().unwrap();
-    let (alice, bob, bob_key, config) = a_founded_pair(dir.path()).await;
+    let (alice, bob, _, bob_key, config) = a_founded_pair(dir.path()).await;
     let item = an_item(6, "Dune");
 
     alice.catalogue().ready().await;
@@ -408,13 +408,95 @@ async fn an_item_whose_content_the_sweep_fetched_is_projected_whole() {
     bob.catalogue().ready().await;
     let read = bob.catalogue().read_item(item.id).await.unwrap().unwrap();
     assert!(
-        read.waiting_for_content,
+        !read.content_missing.is_empty(),
         "bob must come back without the content, or the sweep has nothing to repair"
     );
 
     until_within(
         REPAIRED,
         "the repaired item is projected whole",
+        || async { bob.store().item(item.id).await.unwrap() },
+        |stored| stored.as_ref().is_some_and(|stored| stored.item == item),
+    )
+    .await;
+
+    bob.shutdown().await;
+    alice.shutdown().await;
+}
+
+/// **An item waiting for its content at a clean stop waits on after it**
+/// (6g-8g2): content landing after the next start re-reads only the items
+/// waiting on it, so the clean stop has to keep which those are.
+///
+/// Bob comes back without his content while alice is away, so nobody can
+/// send it and his item waits. He stops cleanly and starts again; alice
+/// returns, the sweep fetches the content, and the item is projected whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_item_waiting_for_content_at_a_clean_stop_is_projected_whole_after_it() {
+    init_logging();
+    let dir = TempDir::new().unwrap();
+    let (alice, bob, alice_key, bob_key, config) = a_founded_pair(dir.path()).await;
+    let item = an_item(6, "Dune");
+    alice.catalogue().ready().await;
+    alice.catalogue().write(&item).await.unwrap();
+    agree_on(&bob, &alice, 1, "before bob loses his content").await;
+
+    // Alice comes back where bob's log says she is.
+    let mut alices_config = config.clone();
+    alices_config.net.bind_addr_v4 = alice
+        .endpoint()
+        .bound_sockets()
+        .into_iter()
+        .find(SocketAddr::is_ipv4)
+        .expect("alice is bound to IPv4");
+    let alices_dir = DataDir::new(dir.path().join("alice"));
+    let bobs_dir = DataDir::new(dir.path().join("bob"));
+    alice.shutdown().await;
+    bob.shutdown().await;
+    drop((alice, bob));
+    until_released(&alices_dir).await;
+    until_released(&bobs_dir).await;
+    remove_once_closed(&bobs_dir.db_dir()).await;
+    remove_once_closed(&bobs_dir.blobs_dir()).await;
+
+    let bob = Runtime::start(&bob_key, &config, &bobs_dir).await.unwrap();
+    bob.catalogue().ready().await;
+    let read = bob.catalogue().read_item(item.id).await.unwrap().unwrap();
+    assert!(
+        !read.content_missing.is_empty(),
+        "bob must come back without the content"
+    );
+    let finished = |bob: &Runtime| {
+        let mut replays = bob.projection().replays();
+        async move {
+            tokio::time::timeout(Duration::from_secs(10), replays.changed())
+                .await
+                .expect("the start's projection finishes")
+                .unwrap();
+        }
+    };
+    finished(&bob).await;
+    bob.shutdown().await;
+    drop(bob);
+    until_released(&bobs_dir).await;
+
+    let bob = Runtime::start(&bob_key, &config, &bobs_dir).await.unwrap();
+    finished(&bob).await;
+    assert_ne!(
+        bob.store()
+            .item(item.id)
+            .await
+            .unwrap()
+            .map(|stored| stored.item),
+        Some(item.clone()),
+        "nobody could send bob the content yet"
+    );
+    let alice = Runtime::start(&alice_key, &alices_config, &alices_dir)
+        .await
+        .unwrap();
+    until_within(
+        Duration::from_secs(60),
+        "the item is projected whole once its content lands",
         || async { bob.store().item(item.id).await.unwrap() },
         |stored| stored.as_ref().is_some_and(|stored| stored.item == item),
     )
@@ -437,7 +519,7 @@ async fn an_item_whose_content_the_sweep_fetched_is_projected_whole() {
 async fn a_search_index_that_was_lost_is_rebuilt_from_the_document() {
     init_logging();
     let dir = TempDir::new().unwrap();
-    let (alice, bob, bob_key, config) = a_founded_pair(dir.path()).await;
+    let (alice, bob, _, bob_key, config) = a_founded_pair(dir.path()).await;
 
     alice.catalogue().ready().await;
     alice
@@ -782,7 +864,7 @@ async fn library_search_and_item_read_what_the_catalogue_wrote() {
 async fn the_member_who_wrote_the_file_list_first_created_the_item() {
     init_logging();
     let dir = TempDir::new().unwrap();
-    let (alice, bob, _, _) = a_founded_pair(dir.path()).await;
+    let (alice, bob, _, _, _) = a_founded_pair(dir.path()).await;
     alice.catalogue().ready().await;
     bob.catalogue().ready().await;
 
@@ -814,7 +896,7 @@ async fn the_member_who_wrote_the_file_list_first_created_the_item() {
 async fn an_item_is_projected_only_once_its_file_list_is_here() {
     init_logging();
     let dir = TempDir::new().unwrap();
-    let (alice, bob, _, _) = a_founded_pair(dir.path()).await;
+    let (alice, bob, _, _, _) = a_founded_pair(dir.path()).await;
     alice.catalogue().ready().await;
 
     let item = an_item(5, "Dune");

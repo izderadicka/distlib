@@ -35,6 +35,7 @@ pub mod index;
 pub mod projection;
 pub mod schema;
 pub mod store;
+mod waiting;
 
 pub use error::{Result, StoreError};
 pub use index::SearchIndex;

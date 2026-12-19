@@ -15,32 +15,21 @@
 //! one node. Subscribing first costs nothing: what lands in the gap merges into
 //! the set the first drain takes.
 //!
-//! **Content arriving is handled by remembering what was left out.** An entry
-//! and its bytes arrive separately, so an item can project with a field
-//! missing; `ContentReady` then says only *that some* content landed, not whose.
-//! Rather than index which items are waiting on which hashes — state to rebuild
-//! after every restart and keep true through every overwrite — this keeps the
-//! set of items it last projected incomplete. It is derived rather than
-//! maintained, it is empty in the steady state, and re-reading an item that
-//! turned out not to need it costs one read and writes the same rows.
+//! **Content arriving is handled by remembering what was left out, and for
+//! want of what.** An entry and its bytes arrive separately, so an item can
+//! project with a field missing. The read says which content it lacked, and
+//! [`WaitingForContent`] keeps each item by that content; a landed hash
+//! re-reads only the items waiting on it (6g-8g2). Re-reading every waiting
+//! item at each arrival was cheap while the set was small, but a newcomer
+//! waits on the whole catalogue, and at 100k items that kept iroh-docs' one
+//! actor busy for minutes with nothing projected.
 //!
-//! **That set is also what covers content this crate is never told about, and
-//! the mechanism is worth stating because it is not obvious.**
-//! `LiveEvent::ContentReady` is emitted from the live actor's `on_download_ready`
-//! (`iroh-docs-0.101.0/src/engine/live.rs:645`) — that is, only for downloads
-//! *iroh-docs itself* started. Bytes that reach the store by any other route
-//! emit nothing, and the catalogue's own repair sweep (P2-18) is exactly such a
-//! route: it drives the blobs `Downloader` directly, for content the docs
-//! engine already gave up on. Without a second nudge, an item repaired by the
-//! sweep would stay half-projected until something else happened to touch it.
-//!
-//! So the sweep gives that nudge itself: every fetch it completes sets
-//! `content_arrived`, the same flag `ContentReady` sets, and an item it
-//! repaired is re-read at once (phase 4's 4b-6). Until then a sync round did
-//! it by accident — each one ends with `PendingContentReady`
-//! (`live.rs:613-620`), and the catalogue used to re-offer its peers every
-//! thirty seconds whether or not anything had changed. That timer is a
-//! ten-minute backstop now, so a quiet group runs no rounds to lean on.
+//! **Content reaches this crate by two routes, and both name the hash.**
+//! iroh-docs' own downloads end in `LiveEvent::ContentReady { hash }`. The
+//! catalogue's repair sweep (P2-18) drives the blobs `Downloader` directly,
+//! for content the docs engine gave up on, so no `ContentReady` follows; it
+//! names each hash it fetched itself (phase 4's 4b-6). `PendingContentReady`
+//! names nothing, and each download it closes was its own `ContentReady`.
 
 //! **It tells watchers what it wrote, and only when it is news** (phase 3's
 //! D1). The projection is the one place that knows both that an item changed
@@ -88,6 +77,7 @@ use crate::{
     error::{Result, StoreError},
     index::SearchIndex,
     store::{CleanStop, Store, StoredBookmark, StoredItem, StoredMember, StoredWish, Upserted},
+    waiting::WaitingForContent,
 };
 
 /// The build a clean stop was kept by: a start of another one replays.
@@ -386,9 +376,9 @@ async fn run(
         members,
         replays,
         not_projected,
-        items_waiting_for_content: BTreeSet::new(),
-        items_with_bookmarks_waiting_for_content: BTreeSet::new(),
-        wishes_waiting_for_content: BTreeSet::new(),
+        items_waiting_for_content: WaitingForContent::default(),
+        items_with_bookmarks_waiting_for_content: WaitingForContent::default(),
+        wishes_waiting_for_content: WaitingForContent::default(),
         stopping: stop_asked.clone(),
         carried: Batch::default(),
     };
@@ -457,11 +447,11 @@ struct ReadModelWriter {
     /// Items whose last projection failed; closed when this task stops.
     not_projected: watch::Sender<BTreeSet<ItemId>>,
     /// Items last projected with an entry missing its content.
-    items_waiting_for_content: BTreeSet<ItemId>,
+    items_waiting_for_content: WaitingForContent<ItemId>,
     /// Items whose bookmarks were last projected with one missing its content.
-    items_with_bookmarks_waiting_for_content: BTreeSet<ItemId>,
+    items_with_bookmarks_waiting_for_content: WaitingForContent<ItemId>,
     /// Wishes last projected with an entry or comment missing its content.
-    wishes_waiting_for_content: BTreeSet<WishId>,
+    wishes_waiting_for_content: WaitingForContent<WishId>,
     /// Set once the task is asked to stop.
     stopping: watch::Receiver<bool>,
     /// What was left unprojected because the task was asked to stop.
@@ -487,18 +477,15 @@ impl ReadModelWriter {
             mut items,
             mut items_with_changed_bookmarks,
             mut changed_wishes,
-            content_arrived,
+            content_landed,
         }: Batch,
     ) -> Vec<Event> {
-        if content_arrived {
-            items.extend(self.items_waiting_for_content.iter().copied());
-            items_with_changed_bookmarks.extend(
-                self.items_with_bookmarks_waiting_for_content
-                    .iter()
-                    .copied(),
-            );
-            changed_wishes.extend(self.wishes_waiting_for_content.iter().copied());
-        }
+        items.extend(self.items_waiting_for_content.waiting_on(&content_landed));
+        items_with_changed_bookmarks.extend(
+            self.items_with_bookmarks_waiting_for_content
+                .waiting_on(&content_landed),
+        );
+        changed_wishes.extend(self.wishes_waiting_for_content.waiting_on(&content_landed));
         let mut written = self.project_changed_items(items).await;
         written.extend(self.project_bookmarks(items_with_changed_bookmarks).await);
         written.extend(self.project_wishes(changed_wishes).await);
@@ -538,7 +525,7 @@ impl ReadModelWriter {
             items,
             items_with_changed_bookmarks,
             changed_wishes,
-            content_arrived,
+            content_landed,
             ..
         } = clean_stop;
         tracing::info!(
@@ -554,7 +541,7 @@ impl ReadModelWriter {
             items,
             items_with_changed_bookmarks,
             changed_wishes,
-            content_arrived,
+            content_landed,
         })
         .await;
         self.replays.send_replace(());
@@ -575,7 +562,7 @@ impl ReadModelWriter {
             items,
             items_with_changed_bookmarks,
             changed_wishes,
-            content_arrived,
+            content_landed,
         } = self.carried;
         let clean_stop = CleanStop {
             build: BUILD.to_owned(),
@@ -587,7 +574,7 @@ impl ReadModelWriter {
             items,
             items_with_changed_bookmarks,
             changed_wishes,
-            content_arrived,
+            content_landed,
         };
         match self.store.save_clean_stop(&clean_stop).await {
             Ok(()) => tracing::info!(
@@ -606,7 +593,7 @@ impl ReadModelWriter {
             .items_with_changed_bookmarks
             .extend(batch.items_with_changed_bookmarks);
         self.carried.changed_wishes.extend(batch.changed_wishes);
-        self.carried.content_arrived |= batch.content_arrived;
+        self.carried.content_landed.extend(batch.content_landed);
     }
 
     /// Projects `items`, changed since they were last projected, and keeps
@@ -695,14 +682,12 @@ impl ReadModelWriter {
             }
         };
 
-        if read.waiting_for_content {
-            self.items_waiting_for_content.insert(id);
-        } else {
-            self.items_waiting_for_content.remove(&id);
-        }
+        let content_missing = std::mem::take(&mut read.content_missing);
+        let waiting_for = content_missing.len();
+        self.items_waiting_for_content.wait(id, content_missing);
         // Not an item until its file list is here (P5-66).
         let Some(creator) = read.creator else {
-            tracing::debug!(%id, waiting_for_content = read.waiting_for_content, "no file list here yet; not projected");
+            tracing::debug!(%id, waiting_for, "no file list here yet; not projected");
             return;
         };
 
@@ -772,11 +757,8 @@ impl ReadModelWriter {
                 }
             };
 
-            if read.waiting_for_content {
-                self.items_with_bookmarks_waiting_for_content.insert(item);
-            } else {
-                self.items_with_bookmarks_waiting_for_content.remove(&item);
-            }
+            self.items_with_bookmarks_waiting_for_content
+                .wait(item, read.content_missing);
 
             let bookmarks = read
                 .bookmarks
@@ -818,11 +800,8 @@ impl ReadModelWriter {
                 }
             };
 
-            if read.waiting_for_content {
-                self.wishes_waiting_for_content.insert(wish);
-            } else {
-                self.wishes_waiting_for_content.remove(&wish);
-            }
+            self.wishes_waiting_for_content
+                .wait(wish, std::mem::take(&mut read.content_missing));
             read.entries
                 .retain(|member, _| self.members.contains(member));
             read.comments
