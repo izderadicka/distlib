@@ -24,6 +24,7 @@ pub struct CustodyStatus {
 /// One item's part in the totals.
 #[derive(Debug, Clone, Copy)]
 struct Part {
+    creator: MemberId,
     size_bytes: u64,
     demand_bytes: u64,
     mine: bool,
@@ -101,9 +102,17 @@ impl CustodyView {
         &self.group
     }
 
-    /// When `item`'s custodians were last worked out, if it is known.
-    pub(crate) fn assigned_since(&self, item: ItemId) -> Option<Instant> {
-        self.items.get(&item).map(|part| part.since)
+    /// `item` as custody sees it, and when its custodians were last worked
+    /// out, if it is known.
+    pub(crate) fn assigned(&self, item: ItemId) -> Option<(CustodyItem, Instant)> {
+        self.items.get(&item).map(|part| {
+            let item = CustodyItem {
+                item,
+                creator: part.creator,
+                size_bytes: part.size_bytes,
+            };
+            (item, part.since)
+        })
     }
 
     pub(crate) fn status(&self) -> CustodyStatus {
@@ -117,6 +126,7 @@ impl CustodyView {
 
     fn insert(&mut self, item: &CustodyItem, mine: bool, since: Instant) {
         let part = Part {
+            creator: item.creator,
             size_bytes: item.size_bytes,
             demand_bytes: self.group.demand_bytes(item),
             mine,
@@ -214,14 +224,18 @@ mod tests {
     fn an_items_custodians_are_dated_anew_only_when_its_files_change() {
         let (group, me, other) = pair();
         let mut view = CustodyView::compute(group, me, &[item(1, other, 100)]);
-        let worked_out = view.assigned_since(ItemId::from_bytes([1; 32]));
+        let assigned =
+            |view: &CustodyView| view.assigned(ItemId::from_bytes([1; 32])).expect("known");
+        let (_, worked_out) = assigned(&view);
         std::thread::sleep(std::time::Duration::from_millis(5));
 
         // A rating or a review: the same files.
         view.update(&item(1, other, 100));
-        assert_eq!(view.assigned_since(ItemId::from_bytes([1; 32])), worked_out);
+        assert_eq!(assigned(&view), (item(1, other, 100), worked_out));
         // A file added.
         view.update(&item(1, other, 150));
-        assert!(view.assigned_since(ItemId::from_bytes([1; 32])) > worked_out);
+        let (changed, since) = assigned(&view);
+        assert_eq!(changed, item(1, other, 150));
+        assert!(since > worked_out);
     }
 }

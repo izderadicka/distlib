@@ -139,19 +139,20 @@ impl Custody {
             .is_some_and(|view| view.is_mine(item))
     }
 
-    /// The settled group, and when each of `items` that custody knows had its
-    /// custodians worked out. `None` until custody has been computed.
+    /// The settled group, and each of `items` that custody knows, as it sees
+    /// it, with when its custodians were worked out. `None` until custody has
+    /// been computed.
     pub(crate) fn assignments(
         &self,
         items: impl IntoIterator<Item = ItemId>,
-    ) -> Option<(CustodyGroup, Vec<(ItemId, Instant)>)> {
+    ) -> Option<(CustodyGroup, Vec<(CustodyItem, Instant)>)> {
         let view = self.inner.view.borrow();
         let view = view.as_ref()?;
-        let since = items
+        let assigned = items
             .into_iter()
-            .filter_map(|item| view.assigned_since(item).map(|since| (item, since)))
+            .filter_map(|item| view.assigned(item))
             .collect();
-        Some((view.group().clone(), since))
+        Some((view.group().clone(), assigned))
     }
 
     /// The settled group. `None` until custody has been computed.
