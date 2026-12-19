@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 
 use distlib_core::MemberId;
+use rand::seq::SliceRandom as _;
 
 /// `members` in the order to ask them: online holders, the other online
 /// members, offline holders, then everyone else — so an offline member is
@@ -41,17 +42,9 @@ fn tiers(
     ]
 }
 
-/// `members` in a random order. Randomness that fails — it does not, on any
-/// platform this runs on — leaves them as they were: the order is a spread
-/// of load, not a correctness matter.
+/// `members` in a random order.
 fn shuffled(mut members: Vec<MemberId>) -> Vec<MemberId> {
-    for last in (1..members.len()).rev() {
-        let pick = getrandom::u32()
-            .ok()
-            .and_then(|draw| usize::try_from(draw).ok())
-            .map_or(last, |draw| draw % (last + 1));
-        members.swap(last, pick);
-    }
+    members.shuffle(&mut rand::rng());
     members
 }
 

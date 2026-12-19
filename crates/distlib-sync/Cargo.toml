@@ -33,6 +33,8 @@ futures-lite = { workspace = true }
 blake3 = { workspace = true }
 # A heartbeat's epoch, and the jitter between beats.
 getrandom = { workspace = true }
+# Which members a repair round of the catalogue offers.
+rand = { workspace = true }
 tokio = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
