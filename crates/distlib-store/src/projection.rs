@@ -53,10 +53,12 @@
 //!
 //! **What an expelled member said stops counting here** (D9): an item's
 //! ratings and reviews are projected only from whoever is a member now. So
-//! when the *set* of members changes, everything is replayed — rare, and the
-//! one operation this task already has for "make every row true again". A
-//! membership change that leaves the set alone (a pledge, a proposal, an
-//! approval) replays nothing.
+//! when the *set* of members changes, everything is replayed — the one
+//! operation this task already has for "make every row true again". Unless
+//! the change only adds members who have written nothing yet, which changes
+//! no row (6g-8k): at 100k items a replay took every node three minutes, and
+//! a join is the common change. A membership change that leaves the set alone
+//! (a pledge, a proposal, an approval) replays nothing.
 //!
 //! **It says what it could not project** (6g-3): the items whose last read,
 //! index or write failed are kept, a replay answers `admin.reindex` with its
@@ -382,7 +384,7 @@ async fn run(
         stopping: stop_asked.clone(),
         carried: Batch::default(),
     };
-    match writer.can_go_on_from(last_stop) {
+    match writer.can_go_on_from(last_stop).await {
         Some(clean_stop) => writer.go_on_from(clean_stop).await,
         None => {
             if let Err(error) = writer.replay().await {
@@ -417,13 +419,7 @@ async fn run(
                     return;
                 }
                 let current_members = project_members(&writer.store, &mut membership).await;
-                if current_members != writer.members {
-                    writer.members = current_members;
-                    tracing::info!("the group's members changed; replaying the read model");
-                    if let Err(error) = writer.replay().await {
-                        tracing::error!(%error, "could not replay the catalogue into the read model; it waits for the next change");
-                    }
-                }
+                writer.members_changed(current_members).await;
             }
             Some(done) = reindex_rx.recv() => {
                 tracing::info!("reindexing the read model on request");
@@ -499,18 +495,59 @@ impl ReadModelWriter {
     }
 
     /// The last clean stop's record, if this start can go on from it: the
-    /// same build, the same members, and a search index that was kept.
-    fn can_go_on_from(&self, last_stop: Option<CleanStop>) -> Option<CleanStop> {
+    /// same build, members that change no row, and a search index that was
+    /// kept.
+    async fn can_go_on_from(&self, last_stop: Option<CleanStop>) -> Option<CleanStop> {
         let clean_stop = last_stop?;
         let kept = clean_stop.build == BUILD
-            && clean_stop.members == self.members
-            && !self.index.opened_empty();
+            && !self.index.opened_empty()
+            && !self.rows_change_with_members(&clean_stop.members).await;
         if !kept {
             tracing::info!(
                 "the build, the members or the search index changed since the last clean stop; replaying"
             );
         }
         kept.then_some(clean_stop)
+    }
+
+    /// Takes `current` as the members, and replays if that changes a row.
+    async fn members_changed(&mut self, current: BTreeSet<MemberId>) {
+        if current == self.members {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.members, current);
+        if !self.rows_change_with_members(&previous).await {
+            tracing::info!(
+                "members joined who have written nothing yet; not replaying the read model"
+            );
+            return;
+        }
+        tracing::info!("the group's members changed; replaying the read model");
+        if let Err(error) = self.replay().await {
+            tracing::error!(%error, "could not replay the catalogue into the read model; it waits for the next change");
+        }
+    }
+
+    /// Whether going from `previous` to the current members changes a row: a
+    /// member left, or one joined who has already written something — a
+    /// member admitted again, say, whose ratings count again. A member who
+    /// has written nothing has nothing to project. A document that cannot
+    /// say is taken to have it.
+    async fn rows_change_with_members(&self, previous: &BTreeSet<MemberId>) -> bool {
+        if !previous.is_subset(&self.members) {
+            return true;
+        }
+        for joined in self.members.difference(previous) {
+            match self.catalogue.has_written(*joined).await {
+                Ok(false) => {}
+                Ok(true) => return true,
+                Err(error) => {
+                    tracing::warn!(member = %joined, %error, "could not tell whether a member who joined has written anything; replaying");
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Goes on from where the last clean stop left the read model, instead of

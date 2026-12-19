@@ -18,6 +18,7 @@
 use std::{collections::BTreeMap, net::SocketAddr, path::Path, time::Duration};
 
 use distlib::Runtime;
+use distlib_consensus::MembershipEvent;
 use distlib_core::{
     Config, ContentHash, DataDir, Event, FileRecord, Item, ItemId, ItemKind, MemberId, Series,
 };
@@ -333,6 +334,128 @@ async fn a_node_stopped_cleanly_goes_on_from_where_it_stopped() {
     .await;
     assert_eq!(
         projected(&bob, item_id(6)).await.item.title.as_deref(),
+        Some("Put wrong by hand"),
+        "not replayed"
+    );
+
+    bob.shutdown().await;
+    alice.shutdown().await;
+}
+
+/// A member who joins having written nothing changes no row, so the read
+/// model is not replayed (6g-8k): at 100k items a replay took every node three
+/// minutes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_who_joins_having_written_nothing_replays_nothing() {
+    init_logging();
+    let dir = TempDir::new().unwrap();
+    let (alice, bob, alice_key, _, _) = a_founded_pair(dir.path()).await;
+    alice.catalogue().ready().await;
+    alice.catalogue().write(&an_item(9, "Ubik")).await.unwrap();
+    agree_on(&bob, &alice, 1, "after the first item").await;
+    // A batch takes every change waiting with it, so the first item's own
+    // late changes cannot write its row again after it is put wrong.
+    alice
+        .catalogue()
+        .write(&an_item(12, "The Man in the High Castle"))
+        .await
+        .unwrap();
+    agree_on(&bob, &alice, 2, "before the row is put wrong").await;
+    put_wrong(&bob, item_id(9)).await;
+
+    let newcomer = MemberId::from(SecretKey::generate().public());
+    alice
+        .node()
+        .propose(
+            MembershipEvent::MemberAdded {
+                member: profile(newcomer, "newcomer"),
+            },
+            &alice_key,
+        )
+        .await
+        .unwrap();
+    // Written before the projection decides, in the same turn of its loop:
+    // so once a later item is projected, the join has been dealt with.
+    until(
+        "bob's read model has the newcomer",
+        || async { bob.store().members().await.unwrap() },
+        |members| members.iter().any(|stored| stored.member == newcomer),
+    )
+    .await;
+    alice
+        .catalogue()
+        .write(&an_item(10, "Valis"))
+        .await
+        .unwrap();
+    projected(&bob, item_id(10)).await;
+
+    assert_eq!(
+        projected(&bob, item_id(9)).await.item.title.as_deref(),
+        Some("Put wrong by hand"),
+        "not replayed"
+    );
+    bob.shutdown().await;
+    alice.shutdown().await;
+}
+
+/// A member who joined while the read model was stopped, having written
+/// nothing, does not make the next start replay: it goes on from the clean
+/// stop (6g-8k).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_who_joined_during_a_clean_stop_replays_nothing_at_the_start() {
+    init_logging();
+    let dir = TempDir::new().unwrap();
+    let (alice, bob, alice_key, bob_key, config) = a_founded_pair(dir.path()).await;
+    alice.catalogue().ready().await;
+    alice
+        .catalogue()
+        .write(&an_item(11, "Solaris"))
+        .await
+        .unwrap();
+    agree_on(&bob, &alice, 1, "after the first item").await;
+    // As in the join test above: the first item's late changes go first.
+    alice
+        .catalogue()
+        .write(&an_item(13, "His Master's Voice"))
+        .await
+        .unwrap();
+    agree_on(&bob, &alice, 2, "before the row is put wrong").await;
+    put_wrong(&bob, item_id(11)).await;
+
+    // Bob's projection stops with the old members; the group then grows.
+    bob.projection().stop();
+    let newcomer = MemberId::from(SecretKey::generate().public());
+    alice
+        .node()
+        .propose(
+            MembershipEvent::MemberAdded {
+                member: profile(newcomer, "newcomer"),
+            },
+            &alice_key,
+        )
+        .await
+        .unwrap();
+    until(
+        "bob's node has the newcomer",
+        || async { bob.node().membership() },
+        |membership| membership.is_member(&newcomer),
+    )
+    .await;
+    bob.shutdown().await;
+    drop(bob);
+    let bobs_dir = DataDir::new(dir.path().join("bob"));
+    until_released(&bobs_dir).await;
+
+    let bob = Runtime::start(&bob_key, &config, &bobs_dir).await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        bob.projection().replays().changed(),
+    )
+    .await
+    .expect("the start's projection finishes")
+    .unwrap();
+    assert_eq!(
+        projected(&bob, item_id(11)).await.item.title.as_deref(),
         Some("Put wrong by hand"),
         "not replayed"
     );
