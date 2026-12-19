@@ -138,7 +138,6 @@ fn coverage_probes_and_repairs(
         CoverageSources {
             custody: custody.clone(),
             membership: node.subscribe(),
-            store: store.clone(),
             availability: availability.clone(),
             holdings: catalogue.holdings().clone(),
         },
