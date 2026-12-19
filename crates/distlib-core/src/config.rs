@@ -141,7 +141,7 @@ impl Default for LibraryConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AvailabilityConfig {
-    /// Seconds between this node's heartbeats in a group of up to fifty;
+    /// Seconds between this node's heartbeats in a group of up to twenty;
     /// stretched in proportion above that, and never longer than 20 minutes.
     /// Its peers count it offline after three missed. Never zero, which would
     /// beat without pause.
@@ -469,7 +469,7 @@ impl Config {
              \n\
              [availability]\n\
              # Seconds between the heartbeats that tell the group this node is\n\
-             # online, stretched in groups of more than fifty, to at most 20\n\
+             # online, stretched in groups of more than twenty, to at most 20\n\
              # minutes. Peers count the node offline after three missed.\n\
              beat_interval_secs = {beat_interval}\n\
              \n\

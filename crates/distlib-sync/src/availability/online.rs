@@ -17,8 +17,8 @@ use tokio::time::Instant;
 /// The longest a member waits between beats, however large the group (D4's
 /// budget stops stretching here).
 ///
-/// Above 1,000 members at the default interval, so beyond that every node
-/// receives more beats the larger the group grows. Fine for the thousands §2
+/// Above 400 members at the default interval, so beyond that every node
+/// receives more beats the larger the group grows: at 1,000, fifty a minute. Fine for the thousands §2
 /// aims at; a group far larger would need presence reworked (C32).
 pub(super) const MAX_INTERVAL: Duration = Duration::from_secs(20 * 60);
 
