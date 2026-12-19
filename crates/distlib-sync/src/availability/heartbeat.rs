@@ -59,8 +59,9 @@ const TOPIC_TAG: &[u8] = b"distlib.availability.v1";
 
 /// Above this many members, each sender stretches its interval in proportion,
 /// so every node still receives about this many beats per interval (D4's
-/// budget — Ivan's call).
-const BUDGET: usize = 50;
+/// budget — Ivan's call). It was fifty; at 32 members beats were about a third
+/// of an idle node's traffic (#282 item 7, P6-44).
+const BUDGET: usize = 20;
 
 /// How long a goodbye is given to leave before the endpoint closes under it.
 ///
@@ -137,7 +138,7 @@ impl Availability {
     /// knows where it is.
     ///
     /// A beat goes out at once, then every interval — stretched in groups
-    /// over fifty, give or take a tenth so the group does not beat in step —
+    /// over twenty, give or take a tenth so the group does not beat in step —
     /// and again whenever this node's address statement changes, a neighbour
     /// comes up, or what it holds changes (at most once per ten seconds).
     ///
@@ -496,7 +497,7 @@ async fn beat(beating: Beating, mut neighbours: watch::Receiver<usize>) {
     }
 }
 
-/// D4's budget: `interval` once per fifty members, or part of fifty — and
+/// D4's budget: `interval` once per twenty members, or part of twenty — and
 /// never more than [`MAX_INTERVAL`], however large the group or the setting.
 fn stretch(interval: Duration, members: usize) -> Duration {
     let times = u32::try_from(members.div_ceil(BUDGET).max(1)).unwrap_or(u32::MAX);
@@ -875,8 +876,8 @@ mod tests {
     const SECOND: Duration = Duration::from_secs(1);
 
     #[test]
-    fn the_interval_stretches_once_per_fifty_members() {
-        for (members, times) in [(0, 1), (1, 1), (50, 1), (51, 2), (100, 2), (101, 3)] {
+    fn the_interval_stretches_once_per_twenty_members() {
+        for (members, times) in [(0, 1), (1, 1), (20, 1), (21, 2), (40, 2), (41, 3)] {
             assert_eq!(
                 stretch(60 * SECOND, members),
                 times * 60 * SECOND,
@@ -887,8 +888,9 @@ mod tests {
 
     #[test]
     fn the_interval_stops_stretching_at_twenty_minutes() {
-        assert_eq!(stretch(60 * SECOND, 1_000), 20 * 60 * SECOND);
-        assert_eq!(stretch(60 * SECOND, 1_001), MAX_INTERVAL);
+        assert_eq!(stretch(60 * SECOND, 380), 19 * 60 * SECOND);
+        assert_eq!(stretch(60 * SECOND, 400), 20 * 60 * SECOND);
+        assert_eq!(stretch(60 * SECOND, 401), MAX_INTERVAL);
         assert_eq!(stretch(60 * SECOND, usize::MAX), MAX_INTERVAL);
         assert_eq!(
             stretch(2 * 60 * 60 * SECOND, 1),
