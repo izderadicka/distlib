@@ -1524,25 +1524,30 @@ async fn offer_peers_as_they_are_learned(
 struct KnownPeers(HashMap<EndpointId, EndpointAddr>);
 
 impl KnownPeers {
-    /// What a round offers: on a repair [`REPAIR_PEERS`] of `reachable` at
-    /// random, otherwise each peer whose address is new.
+    /// What a round offers: each peer whose address is new and, on a repair,
+    /// [`REPAIR_PEERS`] of the rest at random.
+    ///
+    /// News goes into a repair too: an address learned while a repair was
+    /// pending would otherwise be written down as known without being offered.
     fn peers_for_round(&mut self, repair: bool, reachable: Vec<EndpointAddr>) -> Vec<EndpointAddr> {
-        if repair {
-            // Rebuilt rather than extended, so a member that left and came back
-            // is offered again without anything here knowing that it did.
-            self.0 = reachable
-                .iter()
-                .map(|peer| (peer.id, peer.clone()))
-                .collect();
-            return chosen_at_random(&reachable);
-        }
-        let news: Vec<EndpointAddr> = reachable
+        let (news, already_known): (Vec<_>, Vec<_>) = reachable
             .into_iter()
-            .filter(|peer| self.0.get(&peer.id) != Some(peer))
+            .partition(|peer| self.0.get(&peer.id) != Some(peer));
+        if !repair {
+            self.0
+                .extend(news.iter().map(|peer| (peer.id, peer.clone())));
+            return news;
+        }
+        // Rebuilt rather than extended, so a member that left and came back
+        // is offered again without anything here knowing that it did.
+        self.0 = news
+            .iter()
+            .chain(&already_known)
+            .map(|peer| (peer.id, peer.clone()))
             .collect();
-        self.0
-            .extend(news.iter().map(|peer| (peer.id, peer.clone())));
-        news
+        news.into_iter()
+            .chain(chosen_at_random(&already_known))
+            .collect()
     }
 }
 
@@ -1915,21 +1920,40 @@ mod tests {
         assert_eq!(ever_chosen.len(), group.len());
     }
 
-    /// A repair offers three of everyone reachable; after it a reaction
-    /// offers only an address that is new.
+    /// `peer` at another address.
+    fn moved(peer: &EndpointAddr) -> EndpointAddr {
+        EndpointAddr::new(peer.id).with_ip_addr("127.0.0.1:4433".parse().expect("an address"))
+    }
+
+    /// Every address is offered once as it is learned; after that a repair
+    /// offers three, and a reaction only an address that is new.
     #[test]
-    fn a_reaction_after_a_repair_offers_only_news() {
+    fn a_reaction_offers_only_news_and_a_repair_three() {
         let group = peers(10);
         let mut known = KnownPeers::default();
+        assert_eq!(known.peers_for_round(false, group.clone()), group);
+        assert!(known.peers_for_round(false, group.clone()).is_empty());
         assert_eq!(known.peers_for_round(true, group.clone()).len(), 3);
 
-        assert!(known.peers_for_round(false, group.clone()).is_empty());
-
-        let moved = EndpointAddr::new(group[0].id)
-            .with_ip_addr("127.0.0.1:4433".parse().expect("an address"));
         let mut now = group.clone();
-        now[0] = moved.clone();
-        assert_eq!(known.peers_for_round(false, now), [moved]);
+        now[0] = moved(&group[0]);
+        assert_eq!(known.peers_for_round(false, now), [moved(&group[0])]);
+    }
+
+    /// An address that changed before a repair is offered by it, whether or
+    /// not it is among the three drawn (Codex on #301).
+    #[test]
+    fn a_repair_offers_news_beside_its_three() {
+        let group = peers(10);
+        let mut known = KnownPeers::default();
+        known.peers_for_round(false, group.clone());
+
+        let mut now = group.clone();
+        now[0] = moved(&group[0]);
+        let offered = known.peers_for_round(true, now);
+        assert_eq!(offered.len(), 4, "the news and three others");
+        assert!(offered.contains(&moved(&group[0])));
+        assert!(!offered.contains(&group[0]), "where it was is not offered");
     }
 
     #[test]

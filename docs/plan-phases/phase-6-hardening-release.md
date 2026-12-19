@@ -672,9 +672,9 @@ used 1.3–3.2 GB, which did not fall when idle; and idle work took 16–27 % of
   - **6g-8i1** — the backstop syncs with 3 random members.
 
     *Done:* a repair round, every 10 minutes or on a membership change, offers the catalogue to
-    3 members chosen at random (`rand`), and iroh-docs adds the 5 it remembers; it offered every
-    member. The membership change is sampled too (Ivan, P6-42): a new member is offered as its
-    address is learned.
+    3 members chosen at random (`rand`) and any whose address is new, and iroh-docs adds the 5 it
+    remembers; it offered every member. The membership change is sampled too (Ivan, P6-42): a new
+    member is offered as its address is learned.
   - **6g-8i2** — the small fixes.
   - **6g-8i3** — a proposal the log rejects is answered as rejected.
 
