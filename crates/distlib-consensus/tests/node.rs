@@ -3463,3 +3463,62 @@ async fn a_raise_waits_for_a_voter_that_is_leaving_the_core() {
     bystander.shutdown().await;
     founder.shutdown().await;
 }
+
+/// A proposal refused as stale is sent again, and answered `Ok` only once it
+/// is in effect (6g-8i3). The founder's pledges and the follower's race, so
+/// the log holds refused entries beside the accepted ones: more entries than
+/// the two a round that never raced would write.
+#[tokio::test]
+async fn a_proposal_refused_as_stale_is_answered_ok_only_once_in_effect() {
+    let (founder, follower) = a_founder_and_its_follower().await;
+    let applied = || {
+        founder
+            .node
+            .raft()
+            .expect("the founder runs raft")
+            .metrics()
+            .borrow()
+            .last_applied
+            .map_or(0, |log_id| log_id.index)
+    };
+    let before = applied();
+
+    const ROUNDS: u64 = 10;
+    for round in 0..ROUNDS {
+        let pledge = PLEDGE + ROUNDS + round;
+        let (founders, followers) = tokio::join!(
+            founder.node.propose(
+                MembershipEvent::PledgeChanged {
+                    member: founder.id,
+                    pledge_bytes: PLEDGE + round,
+                },
+                &founder.secret,
+            ),
+            follower.node.propose(
+                MembershipEvent::PledgeChanged {
+                    member: follower.id,
+                    pledge_bytes: pledge,
+                },
+                &follower.secret,
+            )
+        );
+        founders.unwrap();
+        followers.unwrap();
+        let now = follower
+            .node
+            .membership()
+            .member(&follower.id)
+            .map(|record| record.pledge_bytes);
+        assert_eq!(
+            now,
+            Some(pledge),
+            "round {round}: answered Ok, not in effect"
+        );
+    }
+    assert!(
+        applied() - before > 2 * ROUNDS,
+        "no proposal was refused as stale, so nothing raced"
+    );
+    follower.shutdown().await;
+    founder.shutdown().await;
+}

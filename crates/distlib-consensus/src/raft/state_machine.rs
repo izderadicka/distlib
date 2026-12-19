@@ -610,10 +610,10 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
                             // The refused entry stays in the log until
                             // compaction, which is worth having: it records who
                             // proposed what and when the group disagreed with
-                            // them. Logged at `error` for the same reason —
-                            // one is routine, a stream of them means something
-                            // is wrong.
-                            tracing::error!(
+                            // them. A `warn`, not an `error`: the proposer is
+                            // told, nothing here stays broken, and the commonest
+                            // case, a stale proposal, is sent again at once.
+                            tracing::warn!(
                                 %error,
                                 log_id = %entry.log_id,
                                 "committed membership event rejected; skipping it"
