@@ -266,6 +266,32 @@ fn a_starter_file_without_group_settings_shows_them_commented_out() {
     });
 }
 
+/// Kubernetes sets these for a service called `distlib`; they name no section,
+/// so they are ignored rather than stopping the node (#282 item 10).
+#[test]
+fn a_variable_naming_no_section_is_ignored() {
+    Jail::expect_with(|jail| {
+        jail.set_env("DISTLIB_PORT", "tcp://10.0.0.1:4433");
+        jail.set_env("DISTLIB_SERVICE_HOST", "10.0.0.1");
+        let config = Config::load(Path::new(CONFIG)).unwrap();
+        assert_eq!(config, Config::default());
+        Ok(())
+    });
+}
+
+/// Inside a section a typo is still a typo.
+#[test]
+fn an_unknown_key_in_a_section_from_the_environment_is_rejected() {
+    Jail::expect_with(|jail| {
+        jail.set_env("DISTLIB_NET__BNID_ADDR_V4", "127.0.0.1:1");
+        assert!(
+            Config::load(Path::new(CONFIG)).is_err(),
+            "typo went unnoticed"
+        );
+        Ok(())
+    });
+}
+
 #[test]
 fn the_log_filter_is_not_configuration() {
     // `DISTLIB_LOG` is documented as the log filter and read by the binary

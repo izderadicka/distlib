@@ -14,7 +14,7 @@ use std::{
 };
 
 use figment::{
-    Figment,
+    Figment, Provider as _,
     providers::{Env, Format, Serialized, Toml},
 };
 use serde::{Deserialize, Serialize};
@@ -351,9 +351,35 @@ impl Config {
     /// The data directory is a legitimate environment override, but it is
     /// consumed before configuration is loaded. Leaving it in would make
     /// `deny_unknown_fields` reject a variable that is documented to work.
+    ///
+    /// A variable that names no section is ignored with a warning (#282 item
+    /// 10): the prefix is not ours alone, and Kubernetes sets `DISTLIB_PORT`
+    /// and `DISTLIB_SERVICE_HOST` for a service called `distlib`. A typo
+    /// inside a section, `DISTLIB_NET__BNID_ADDR_V4`, is still refused.
     fn env() -> Env {
+        let sections: Vec<String> = Serialized::defaults(Self::default())
+            .data()
+            .expect("the defaults serialise")
+            .into_values()
+            .flat_map(|dict| dict.into_keys())
+            .collect();
         Env::prefixed(ENV_PREFIX)
             .ignore(&[DATA_DIR_KEY, LOG_KEY])
+            .filter(move |key| {
+                let section = key.as_str().split(ENV_NESTED_SEPARATOR).next();
+                let known = section.is_some_and(|section| {
+                    sections
+                        .iter()
+                        .any(|known| known.eq_ignore_ascii_case(section))
+                });
+                if !known {
+                    tracing::warn!(
+                        variable = %format_args!("{ENV_PREFIX}{key}"),
+                        "ignoring an environment variable that names no configuration section"
+                    );
+                }
+                known
+            })
             .split(ENV_NESTED_SEPARATOR)
     }
 
