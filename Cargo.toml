@@ -144,6 +144,8 @@ tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
 serde_json = "=1.0.157"
 getrandom = "=0.3.4"
+# The version iroh already brings in, with the features it already turns on.
+rand = "=0.9.5"
 data-encoding = "=2.11.1"
 secrecy = "=0.10.3"
 # The client for the local API. hyper rather than reqwest: this only ever talks
