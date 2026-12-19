@@ -870,8 +870,10 @@ const FAILED_CHECKS_TO_STOP: u32 = 3;
 /// with large writes is slow, not failed: the documents' store answered in
 /// 4.7 s at 6e-4's worst.
 const STORE_SLOW_AFTER: Duration = Duration::from_secs(10);
-/// How long a store gives no answer before it counts as failed for good:
-/// iroh-docs' store, stopped, keeps a request without ever answering it.
+/// How long a store gives no answer, and shows no progress, before it counts
+/// as failed for good: iroh-docs' store, stopped, keeps a request without
+/// ever answering it. Busy with a newcomer's first syncs it answered after
+/// 176 s, inserting entries all the while (6g-8g3).
 const STORE_SILENT_FOR: Duration = Duration::from_secs(120);
 
 /// A store the node cannot run without stopped answering, so the node stops
@@ -891,21 +893,28 @@ pub enum StoreFailed {
 }
 
 async fn check_stores(blobs: &Blobs, catalogue: &Catalogue) -> Result<(), StoreFailed> {
-    answered_in_time("blob store", async {
-        blobs.check().await.map_err(StoreFailed::Blobs)
-    })
+    answered_in_time(
+        "blob store",
+        async { blobs.check().await.map_err(StoreFailed::Blobs) },
+        None::<fn() -> u64>,
+    )
     .await?;
-    answered_in_time("catalogue's store", async {
-        catalogue.check().await.map_err(StoreFailed::Catalogue)
-    })
+    answered_in_time(
+        "catalogue's store",
+        async { catalogue.check().await.map_err(StoreFailed::Catalogue) },
+        Some(|| catalogue.store_requests_taken()),
+    )
     .await
 }
 
 /// `store`'s answer, warned of once it takes [`STORE_SLOW_AFTER`], and
-/// [`StoreFailed::Silent`] once none came for [`STORE_SILENT_FOR`].
+/// [`StoreFailed::Silent`] once a [`STORE_SILENT_FOR`] passes with no answer
+/// and, for a store that counts them, no more `requests_taken`. They are
+/// looked at once each period, so a store that stops is failed within two.
 async fn answered_in_time(
     store: &'static str,
     answer: impl Future<Output = Result<(), StoreFailed>>,
+    requests_taken: Option<impl Fn() -> u64>,
 ) -> Result<(), StoreFailed> {
     let started = tokio::time::Instant::now();
     tokio::pin!(answer);
@@ -913,14 +922,26 @@ async fn answered_in_time(
         return answered;
     }
     tracing::warn!(store, after = ?STORE_SLOW_AFTER, "a store is slow to answer; still waiting");
-    let answered = tokio::time::timeout_at(started + STORE_SILENT_FOR, answer)
-        .await
-        .map_err(|_| StoreFailed::Silent {
-            store,
-            silent_for: STORE_SILENT_FOR,
-        })?;
-    tracing::info!(store, took = ?started.elapsed(), "a slow store answered");
-    answered
+    let taken = || requests_taken.as_ref().map(|count| count());
+    let mut taken_before = taken();
+    let mut period_started = started;
+    loop {
+        let period_ends = period_started + STORE_SILENT_FOR;
+        if let Ok(answered) = tokio::time::timeout_at(period_ends, &mut answer).await {
+            tracing::info!(store, took = ?started.elapsed(), "a slow store answered");
+            return answered;
+        }
+        let taken_now = taken();
+        if taken_now.is_none() || taken_now == taken_before {
+            return Err(StoreFailed::Silent {
+                store,
+                silent_for: STORE_SILENT_FOR,
+            });
+        }
+        tracing::info!(store, waited = ?started.elapsed(), "a slow store is still working; waiting on");
+        taken_before = taken_now;
+        period_started = period_ends;
+    }
 }
 
 /// Runs `check` every `every` until it fails [`FAILED_CHECKS_TO_STOP`] times
@@ -1033,7 +1054,10 @@ fn core_group(config: &Config) -> Vec<(MemberId, NodeAddr)> {
 mod tests {
     #![allow(clippy::unwrap_used)] // test code: a panic on a broken invariant is the point
 
-    use std::collections::HashSet;
+    use std::{
+        collections::HashSet,
+        sync::atomic::{AtomicU64, Ordering},
+    };
 
     use iroh_blobs::{Hash, store::ProtectOutcome};
 
@@ -1098,7 +1122,7 @@ mod tests {
             }))
         };
 
-        let answer = answered_in_time("test store", slow_failure).await;
+        let answer = answered_in_time("test store", slow_failure, None::<fn() -> u64>).await;
 
         assert!(matches!(answer, Err(StoreFailed::Blobs(_))), "{answer:?}");
     }
@@ -1112,13 +1136,72 @@ mod tests {
 
         let failure = until_a_store_fails(Duration::from_secs(10), || {
             asked += 1;
-            answered_in_time("test store", std::future::pending())
+            answered_in_time("test store", std::future::pending(), None::<fn() -> u64>)
         })
         .await;
 
         assert!(matches!(failure, StoreFailed::Silent { .. }), "{failure}");
         assert_eq!(asked, 1);
         assert_eq!(started.elapsed(), STORE_SILENT_FOR);
+    }
+
+    /// A store that answers late but keeps taking requests all the while is
+    /// waited for, however long past [`STORE_SILENT_FOR`] (6g-8g3).
+    #[tokio::test(start_paused = true)]
+    async fn a_store_that_keeps_working_is_waited_for() {
+        let taken = Arc::new(AtomicU64::new(0));
+        let working = tokio::spawn({
+            let taken = Arc::clone(&taken);
+            async move {
+                loop {
+                    tokio::time::sleep(STORE_SILENT_FOR / 2).await;
+                    taken.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+        let late_answer = async {
+            tokio::time::sleep(STORE_SILENT_FOR * 4).await;
+            Ok(())
+        };
+
+        let answer = answered_in_time(
+            "test store",
+            late_answer,
+            Some(|| taken.load(Ordering::Relaxed)),
+        )
+        .await;
+
+        assert!(answer.is_ok(), "{answer:?}");
+        working.abort();
+    }
+
+    /// A store that stops taking requests, and never answers, is silent once
+    /// a whole [`STORE_SILENT_FOR`] passes without one.
+    #[tokio::test(start_paused = true)]
+    async fn a_store_that_stops_working_is_silent() {
+        let started = tokio::time::Instant::now();
+        let taken = Arc::new(AtomicU64::new(0));
+        let working = tokio::spawn({
+            let taken = Arc::clone(&taken);
+            async move {
+                tokio::time::sleep(STORE_SILENT_FOR / 2).await;
+                taken.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        let answer = answered_in_time(
+            "test store",
+            std::future::pending(),
+            Some(|| taken.load(Ordering::Relaxed)),
+        )
+        .await;
+
+        assert!(
+            matches!(answer, Err(StoreFailed::Silent { .. })),
+            "{answer:?}"
+        );
+        assert_eq!(started.elapsed(), STORE_SILENT_FOR * 2);
+        working.abort();
     }
 
     /// Passes on time are quiet; none for two intervals is reported.

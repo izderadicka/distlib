@@ -1,8 +1,8 @@
 # iroh-docs 0.101.0, patched
 
 The crates.io release, with its `[[example]]` and `[[test]]` targets removed from
-`Cargo.toml`. Everything else is upstream, except two changes, in `src/engine/live.rs` and
-`src/store/fs.rs`, each marked `distlib patch`.
+`Cargo.toml`. Everything else is upstream, except three changes, in `src/engine/live.rs`,
+`src/store/fs.rs` and `src/ranger.rs`, each marked `distlib patch`.
 
 **The live actor's queue of replica events is unbounded.** Upstream bounds it at 1,024.
 The sync actor puts one event in it for every entry it inserts and waits when it is full.
@@ -21,9 +21,18 @@ Pinned by `distlib-sync/tests/iroh_docs.rs`,
 `a_catch_up_while_peers_are_offered_again_does_not_freeze_the_store`. Against the
 upstream crate it fails within seconds.
 
+**A peer's values are looked up, not searched.** A peer whose view of a range is empty
+sends every value it holds there and asks for ours back. Upstream works out which of ours
+to send by searching all of the peer's values for each of its own entries. A newcomer gets
+such a message from every member that saw it empty; once the first round has filled it,
+each of the others is quadratic. At 300,000 entries one message held the sync actor for
+over six minutes, and the store watchdog stopped the node. The patch looks the peer's
+values up by key: the same answer, pinned by `distlib-sync/tests/iroh_docs.rs`,
+`a_peers_values_are_answered_with_only_what_it_lacks_or_holds_older`.
+
 **redb's page cache is capped at 64 MiB.** Upstream opens the database with redb's default
 of 1 GiB, which a node fills as its catalogue grows; see `vendor/iroh-blobs/PATCHED.md`.
 
 To drop the patches: remove the `[patch.crates-io]` entry and this directory, once an
 iroh-docs release no longer lets the two actors wait on each other (that test says
-whether it does) and lets its caller size the cache.
+whether it does), lets its caller size the cache, and no longer searches a peer's values.

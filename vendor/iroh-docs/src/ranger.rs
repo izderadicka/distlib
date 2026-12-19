@@ -361,6 +361,12 @@ pub trait Store<E: RangeEntry>: Sized {
                 None
             } else {
                 Some({
+                    // distlib patch: the peer's value of each key, looked up for each of our
+                    // entries rather than searched for: the search made this quadratic.
+                    let theirs: std::collections::BTreeMap<&E::Key, &E::Value> = values
+                        .iter()
+                        .map(|(their_entry, _)| (their_entry.key(), their_entry.value()))
+                        .collect();
                     // we get the range of the item form our store. from this set, we remove all
                     // entries that whose key is contained in the peer's set and where our value is
                     // lower than the peer entry's value.
@@ -368,10 +374,10 @@ pub trait Store<E: RangeEntry>: Sized {
                         .get_range(range.clone())?
                         .filter_map(|our_entry| match our_entry {
                             Ok(our_entry) => {
-                                if !values.iter().any(|(their_entry, _)| {
-                                    our_entry.key() == their_entry.key()
-                                        && their_entry.value() >= our_entry.value()
-                                }) {
+                                if !theirs
+                                    .get(our_entry.key())
+                                    .is_some_and(|their_value| *their_value >= our_entry.value())
+                                {
                                     Some(Ok(our_entry))
                                 } else {
                                     None
