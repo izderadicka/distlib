@@ -426,7 +426,7 @@ impl Storage {
         let plan = sources
             .blobs
             .read_kept(|kept| {
-                kept.evictions(item, kept.uncounted_bytes(arriving), limit.get(), |item| {
+                kept.evictions(item, &arriving, limit.get(), |item| {
                     eviction_order(
                         copies_elsewhere(&sources.availability, item, &online),
                         replicas,
