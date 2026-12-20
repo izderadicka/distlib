@@ -95,7 +95,9 @@ gone.** Replace the member instead, while a majority of the core is up:
    follow.
 2. **Add it to the core:** `distlib core set <new member> --addr <host:port>`, approved by a
    majority of the current core (`distlib pending`, `distlib approve <proposal>`).
-3. **Drop the lost node:** `distlib core remove <lost member>`, approved the same way.
+3. **Drop the lost node:** `distlib core remove <lost member>`, approved by a majority of the
+   core, which now counts the replacement and the lost node: with three core members before,
+   that is every voter still up.
 4. **Expel it:** `distlib expel <lost member> --reason ...`. Until then the group counts it as
    keeping its copies, offline or not; once it is expelled, they are placed on other members.
 
@@ -148,8 +150,9 @@ is gone, or while the node shuts down. One task inside the blob store stops, and
 that reached it fails and is tried again later. The node keeps running, and nothing on disk is
 lost. A copy whose file is gone is found by the checks and repaired.
 
-## Not drilled yet
+## Drilled
 
-Phase 6's last step (6h-2) runs this runbook on a new host, along with a lost voter, catalogue
-loss with and without peers, and a rollback from backup. Until then, every step here follows the
-code and the tests, not a drill.
+On `v0.1.0-rc.2`, in a 10-member Docker group (`bench/harness.py --drill`, 6h-2): restoring a
+member that does not vote from a backup, after its start was refused for a newer and an
+unreadable format; a core node replaced, after one was started on an older `raft.redb`;
+catalogue loss with and without peers. Not yet run by hand on a new host.

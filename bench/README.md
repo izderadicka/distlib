@@ -81,9 +81,10 @@ It exits with 1 unless the catalogues agree and every item has `replicas` holder
 | Drill | What happens |
 |---|---|
 | `lost-voter` | A core node is started on a copy of its `raft.redb` from before every member changed its pledge (C70): does the leader survive, and does the node rejoin or exit with 75? Then it is lost for good and replaced as [the runbook](../docs/runbook.md#a-core-node-lost-or-damaged) says: the spare admitted, made core, the lost one removed from the core and expelled, its copies placed again. |
-| `catalogue-loss` | [Catalogue loss](../docs/runbook.md#catalogue-loss): one member's `docs/`, `db/` and `index/` deleted with its peers reachable; another's with every peer dropping its packets until a garbage collection has run, then healed. Counts its media files before, while alone, and after. |
+| `catalogue-loss` | [Catalogue loss](../docs/runbook.md#catalogue-loss), on the two members keeping the most media files: one member's `docs/`, `db/` and `index/` deleted with its peers reachable; another's with every peer dropping its packets until a garbage collection has run, then healed. Counts its media files before, while alone, and after. |
 | `pressure-partition` | A third of the members, none of the founders, given `min_free_percent = 99`, so short of disk, and cut off for `--split` seconds, with a book added on each side. Healed, the pressure lifted `--split` seconds later. |
 | `observer-restarts` | A member that does not vote restarted `--restarts` times, killed every other time, with a book added while it is down. |
+| `format-rollback` | A member that does not vote backed up while stopped, as [the runbook](../docs/runbook.md#back-up) says, then its `format` file set to `2` (what a newer build's migration would leave) and to `0`: each start must exit with its message. Then rolled back from the backup, it must catch up with the book added meanwhile (D3). |
 | `soak` | For `--soak` seconds, every `--damage-every` seconds a book added and one kept media file overwritten with zeros, then every damaged copy must be put right. Counts each node's garbage collections. |
 
 ```sh

@@ -796,7 +796,8 @@ def catalogue_loss(group: Group, running: list[Node], items: int, replicas: int)
     with its peers reachable and once with none until a garbage collection has
     run."""
     founder = running[0]
-    with_peers, alone = running[FOUNDERS], running[FOUNDERS + 1]
+    # The two members keeping the most media files, so losing one would show.
+    with_peers, alone = sorted(running[FOUNDERS:], key=lambda node: media_files(group, node))[-2:]
     wipe = "rm -rf /data/docs /data/db /data/index"
     report = {}
 
@@ -923,6 +924,43 @@ def observer_restarts(
     return {"observer": observer.service, "catch_up_seconds": catch_up, "worst": max(catch_up)}, running, items
 
 
+def format_rollback(group: Group, running: list[Node], items: int, replicas: int) -> tuple[dict, list[Node], int]:
+    """A member that does not vote backed up stopped, as the runbook says; its
+    data format then set newer (a failed upgrade's migration) and older, each
+    start refused with a clear message; then rolled back from the backup."""
+    observer = running[FOUNDERS]
+    stop(group, observer)
+    shell(group, observer, "tar czf /tmp/backup.tgz -C /data . && mv /tmp/backup.tgz /data/backup.tgz", running=False)
+    book(group, running[0], items)
+    items += 1
+    refusals = {}
+    for found, message in (("2", "written by a newer distlib"), ("0", "which is not a data format")):
+        shell(group, observer, f"echo {found} > /data/format", running=False)
+        group.compose("up", "-d", observer.service)
+        until(f"format {found} refused", lambda: container_state(observer) != "running", within=60)
+        logs = group.compose("logs", "--no-color", observer.service)
+        refusals[found] = {"state": container_state(observer), "message_seen": message in logs}
+    shell(
+        group,
+        observer,
+        "cd /data && find . -mindepth 1 -maxdepth 1 ! -name backup.tgz -exec rm -rf {} + && tar xzf backup.tgz",
+        running=False,
+    )
+    started = start(group, observer)
+    until(
+        "the restored member catches up",
+        lambda: library_total(group, observer) == items and members_seen(group, observer) == len(running),
+        within=900,
+    )
+    recovery = time.monotonic() - started
+    every_copy_placed(group, running[0], replicas)
+    return {
+        "member": observer.service,
+        "refused": refusals,
+        "recovery_seconds": round(recovery, 1),
+    }, running, items
+
+
 def soak(
     group: Group, running: list[Node], items: int, replicas: int, seconds: float, every: float, rng: random.Random
 ) -> tuple[dict, list[Node], int]:
@@ -973,7 +1011,7 @@ def soak(
     }, running, items
 
 
-DRILLS = ("lost-voter", "catalogue-loss", "pressure-partition", "observer-restarts", "soak")
+DRILLS = ("lost-voter", "catalogue-loss", "pressure-partition", "observer-restarts", "format-rollback", "soak")
 
 
 def main() -> int:
@@ -1054,6 +1092,8 @@ def main() -> int:
                 report, running, items = pressure_partition(group, running, items, replicas, args.split)
             elif args.drill == "observer-restarts":
                 report, running, items = observer_restarts(group, running, items, replicas, args.restarts, rng)
+            elif args.drill == "format-rollback":
+                report, running, items = format_rollback(group, running, items, replicas)
             else:
                 report, running, items = soak(group, running, items, replicas, args.soak, args.damage_every, rng)
             report = {"drill": args.drill, **report, "after": check_after_churn(group, running, items, replicas)}
