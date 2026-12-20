@@ -43,6 +43,7 @@ use iroh_blobs::{
 };
 use iroh_docs::{
     Author, AuthorId, Capability, Entry, NamespaceSecret,
+    actor::SyncHandle,
     api::Doc,
     engine::{DefaultAuthorStorage, Engine},
     protocol::Docs,
@@ -266,6 +267,9 @@ pub struct Catalogue {
 #[derive(Debug)]
 struct Inner {
     docs: Docs,
+    /// The document store's actor, to put its writes on disk before a write
+    /// returns: it commits them up to half a second later otherwise.
+    document_store: SyncHandle,
     /// The document store's counts, of which [`Catalogue::store_requests_taken`].
     store_metrics: Arc<iroh_docs::metrics::Metrics>,
     blobs: BlobsProtocol,
@@ -358,6 +362,7 @@ impl Catalogue {
         .await
         .map_err(SyncError::docs("started"))?;
         let store_metrics = Arc::clone(engine.metrics());
+        let document_store = engine.sync.clone();
         let docs = Docs::new(engine);
 
         let author = Author::from(key.clone());
@@ -393,6 +398,7 @@ impl Catalogue {
                 blobs: BlobsProtocol::new(&blobs, serving_events),
                 holdings: Holdings::new(blobs),
                 docs,
+                document_store,
                 store_metrics,
                 author: author_id,
                 me,
@@ -469,11 +475,40 @@ impl Catalogue {
         }
     }
 
-    /// Writes one entry, replacing whatever this node wrote there before.
+    /// Writes one entry, replacing whatever this node wrote there before, and
+    /// returns once it is on disk.
+    pub async fn put(&self, key: impl AsRef<[u8]>, value: impl Into<bytes::Bytes>) -> Result<()> {
+        self.put_unflushed(key, value).await?;
+        self.flush().await
+    }
+
+    /// Puts what this node has written and kept so far on disk. Both stores
+    /// commit their writes up to half a second later by themselves, and a
+    /// node killed in between loses them (#310). The blob store first, so the
+    /// document never names a value the disk does not have.
+    pub async fn flush(&self) -> Result<()> {
+        self.inner
+            .blobs
+            .store()
+            .sync_db()
+            .await
+            .map_err(SyncError::content("put on disk"))?;
+        self.inner
+            .document_store
+            .flush_store()
+            .await
+            .map_err(SyncError::docs("put on disk"))
+    }
+
+    /// [`Self::put`], left for the stores to put on disk.
     ///
     /// Its value is kept until the next collection pass begins: see
     /// [`CatalogueProtection`].
-    pub async fn put(&self, key: impl AsRef<[u8]>, value: impl Into<bytes::Bytes>) -> Result<()> {
+    async fn put_unflushed(
+        &self,
+        key: impl AsRef<[u8]>,
+        value: impl Into<bytes::Bytes>,
+    ) -> Result<()> {
         let doc = self.document()?;
         let value = value.into();
         let size = value.len() as u64;
@@ -615,9 +650,9 @@ impl Catalogue {
     /// [`Item::entries`].
     pub async fn write(&self, item: &Item) -> Result<()> {
         for (key, value) in item.entries() {
-            self.put(key, value).await?;
+            self.put_unflushed(key, value).await?;
         }
-        Ok(())
+        self.flush().await
     }
 
     /// Reads one item back out of the entries that make it up.

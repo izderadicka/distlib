@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed (#263), 6f-1b (#264), 6f-2 (#265), 6f-3 (#267), 6g-1 (#268), 6g-2 (#269), 6g-3 (#270), 6g-4 (#271), 6g-5 (#272), 6g-6a (#275), 6g-6b (#276), 6h-1 and 6g-7a (#281), 6g-7b (#285), 6g-7c (#286, #287), 6g-7d (#288), 6g-8a (#289), 6g-8b1 (#290), 6g-8b2 (#291), 6g-8c (#292), 6g-8d (#293), 6g-8e (#294), 6g-8f (#295), 6g-8g1 (#296), 6g-8g2 (#297), 6g-8g3 (#298), 6g-8h (#299), the memory target relaxed (#300), 6g-8i1 (#301), 6g-8i2 (#302), 6g-8i3 (#303), 6g-8j (#304), 6g-8k (#305), rc.2, 6h-2's drills (#307), 6h-2b (#308), 6h-2c.** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed (#263), 6f-1b (#264), 6f-2 (#265), 6f-3 (#267), 6g-1 (#268), 6g-2 (#269), 6g-3 (#270), 6g-4 (#271), 6g-5 (#272), 6g-6a (#275), 6g-6b (#276), 6h-1 and 6g-7a (#281), 6g-7b (#285), 6g-7c (#286, #287), 6g-7d (#288), 6g-8a (#289), 6g-8b1 (#290), 6g-8b2 (#291), 6g-8c (#292), 6g-8d (#293), 6g-8e (#294), 6g-8f (#295), 6g-8g1 (#296), 6g-8g2 (#297), 6g-8g3 (#298), 6g-8h (#299), the memory target relaxed (#300), 6g-8i1 (#301), 6g-8i2 (#302), 6g-8i3 (#303), 6g-8j (#304), 6g-8k (#305), rc.2, 6h-2's drills (#307), 6h-2b (#308), 6h-2c (#309), 6g-9a.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -548,6 +548,20 @@ Ivan's review of `v0.1.0-rc.1` (#280), before 6h-2's drills (P6-26):
   once. On start it is withheld from the catalogue before the first heartbeat, and the repairs
   begin with it.
 
+### 6g-9 — #310's findings on rc.2 (3 PRs)
+
+Astra's review of `v0.1.0-rc.2` (#310, P6-48); its finding 4 is C72:
+- **6g-9a** — a write is on disk before it is answered (findings 2 and 7).
+
+  *Done:* every catalogue write, `library.add`'s tags among them, waits for the blob store's and
+  the document store's commits, which each otherwise make up to 500 ms later. Through the
+  binary, each killed right after its answer: an add is there on restart, its book's bytes
+  exported whole; a wish is there; a member's add of a book already in the catalogue still keeps
+  it as its own. Seeding 3,000 books through the API ran at 126 a second, as before.
+- **6g-9b** — a copy whose file is gone is not counted (findings 1 and 6).
+- **6g-9c** — adds admitted one at a time against the storage limit and the pledge, with a
+  running count instead of a scan of every tag (findings 3 and 5).
+
 ### 6g-8 — a 100k-item catalogue (10 PRs)
 
 v1 supports hundreds of members and 100k+ items (Ivan, P6-29). Measured on master after 6g-7, 5
@@ -781,6 +795,7 @@ to what the numbers show (P6-41): restarted on 100k items with `MALLOC_ARENA_MAX
 | **C69** | **A member can miss every broadcast until the ten-minute backstop.** When a membership change makes every node offer all its peers at once, a gossip neighbour can end up one-sided: the member keeps a neighbour that has dropped it, hears nothing, and catches up only when a backstop offer joins it again. At 24 members a 200-book import reached every node after 574 s in three runs of nine, 13–15 s in the rest (6f-3; explained with debug logs after 6g-6). | **A later version** (Ivan, P6-24): ten minutes stands for v1. The candidate: each node syncs with one random member about once a minute, which also joins it to that member's gossip. |
 | **C70** | **A core node restored from a backup may break Raft.** Its `raft.redb` holds its log and vote; an older copy can let it vote twice in one term, and a log shorter than the leader knows it acknowledged tripped openraft's log-reversion assertion, panicking the leader's Raft while its node ran on (reproduced 3 of 3 after 6g-6b). | **Half done** (Ivan, P6-25): `loosen-follower-log-revert` makes the leader send the log again, and a node whose Raft stops exits with status 75 to be restarted. The double vote stays open past v1; the runbook forbids restoring a core node, and 6h-2's lost-voter drill tries it. |
 | **C71** | **`distlib ping` cannot run beside its own node on a pinned port.** It opens an endpoint from the node's config, binds the same port, and fails with `Address already in use`; founding.md pins the port on every core node (6h-2b). | **A later version** (Ivan): ping binds a port the OS chooses. The runbook does not use it. |
+| **C72** | **A collection pass slower than two intervals can delete a new catalogue value** (#310's finding 4). A write's value is held until the next pass begins, unless collection counts as stopped: no pass seen for two intervals, 20 minutes by default. A pass still sweeping by then lets go of what a write made meanwhile needs. | **A later version** (Ivan). The vendored collector says when it stops, which replaces the timer. |
 
 ## Verification
 

@@ -1116,11 +1116,15 @@ impl Api {
                 .map_err(net_error)?;
         }
         let mut answer = match existing {
-            Some(existing) => json!({
-                "item_id": id,
-                "created": false,
-                "title": existing.title,
-            }),
+            Some(existing) => {
+                // Nothing written, so the tags above go on disk here.
+                self.catalogue.flush().await.map_err(sync_error)?;
+                json!({
+                    "item_id": id,
+                    "created": false,
+                    "title": existing.title,
+                })
+            }
             None => self.write_new_item(item, params).await?,
         };
         answer["under_pledged"] = requirement.under_pledged();
