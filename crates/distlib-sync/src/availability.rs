@@ -16,7 +16,7 @@
 //! replay at every start fills it again.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
@@ -150,6 +150,32 @@ impl Holdings {
             }
         }
         Ok(kept)
+    }
+
+    /// Whether every one of `items` still has a file kept for it: what a
+    /// clean stop left held, against a blob store that may have been lost,
+    /// or put back from an older copy, since (#310). One listing of the tags.
+    pub async fn all_still_kept(&self, items: &BTreeSet<ItemId>) -> Result<bool> {
+        const DOING: &str = "listed what is kept";
+        let mut kept = HashSet::new();
+        for reason in KeepReason::ALL {
+            let mut tags = self
+                .blobs
+                .tags()
+                .list_prefix(reason.prefix())
+                .await
+                .map_err(SyncError::content(DOING))?;
+            while let Some(tag) = tags.next().await {
+                let tag = tag.map_err(SyncError::content(DOING))?;
+                if let Some((item, _)) = std::str::from_utf8(tag.name.as_ref())
+                    .ok()
+                    .and_then(|name| reason.parse(name))
+                {
+                    kept.insert(item);
+                }
+            }
+        }
+        Ok(items.iter().all(|item| kept.contains(item)))
     }
 
     /// Takes `items` as held without checking them: what a clean stop left

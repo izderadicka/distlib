@@ -680,6 +680,57 @@ async fn an_export_of_a_damaged_copy_fails_and_leaves_no_file() {
     store.shutdown().await.unwrap();
 }
 
+/// An export whose store file is gone fails as a damaged copy (#310), so the
+/// download hands it to repairs; the export's own error said nothing of the
+/// copy.
+///
+/// **Mutation check:** without the look at the file, the export's own error
+/// is answered.
+#[tokio::test]
+async fn an_export_of_a_copy_whose_file_is_gone_fails_as_a_damaged_copy() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().join("blobs");
+    let store = FsStore::load(&root).await.unwrap();
+    let blobs =
+        Blobs::new(&store, &endpoint(SecretKey::generate(), Vec::new()).await).with_files_in(&root);
+    let hash = store.add_bytes(book()).await.unwrap().hash;
+    std::fs::remove_file(root.join("data").join(format!("{}.data", hash.to_hex()))).unwrap();
+    let hash = ContentHash::from_bytes(*hash.as_bytes());
+    assert!(!blobs.has_its_file(hash).await.unwrap());
+
+    let refused = blobs
+        .export(hash, &dir.path().join("dune.epub"))
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(refused, NetError::DamagedCopy { hash: damaged } if damaged == hash),
+        "{refused:?}"
+    );
+    store.shutdown().await.unwrap();
+}
+
+/// A store file cut short is not the copy's file (#310), though it is there:
+/// a look at its size says so without reading it.
+#[tokio::test]
+async fn a_store_file_cut_short_is_not_its_copys_file() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().join("blobs");
+    let store = FsStore::load(&root).await.unwrap();
+    let blobs =
+        Blobs::new(&store, &endpoint(SecretKey::generate(), Vec::new()).await).with_files_in(&root);
+    let bytes = book();
+    let hash = store.add_bytes(bytes.clone()).await.unwrap().hash;
+    let data = root.join("data").join(format!("{}.data", hash.to_hex()));
+    let hash = ContentHash::from_bytes(*hash.as_bytes());
+    assert!(blobs.has_its_file(hash).await.unwrap());
+
+    std::fs::write(&data, &bytes[..bytes.len() / 2]).unwrap();
+
+    assert!(!blobs.has_its_file(hash).await.unwrap());
+    store.shutdown().await.unwrap();
+}
+
 /// A hash the store has never seen is `has() == false` rather than an error,
 /// and exporting it fails rather than writing an empty file.
 ///

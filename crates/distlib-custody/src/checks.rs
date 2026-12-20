@@ -187,7 +187,9 @@ fn paced(bytes: u64, kept_bytes: u64, percent_per_week: u32) -> Duration {
 
 /// Checks one kept blob after another, for as long as the node runs: the
 /// rest of a pass from one listing, so a blob kept since waits for the next.
+/// First, every kept blob's file is looked at.
 async fn run(sources: CheckSources, mut progress: Progress, status: watch::Sender<CheckStatus>) {
+    look_at_every_file(&sources).await;
     loop {
         let mut kept: Vec<(ContentHash, u64)> = match sources.blobs.kept_blobs().await {
             Ok(kept) => kept.blobs().collect(),
@@ -211,6 +213,32 @@ async fn run(sources: CheckSources, mut progress: Progress, status: watch::Sende
             }
             status.send_replace(progress.status());
             tokio::time::sleep(paced(bytes, kept_bytes, sources.percent_per_week)).await;
+        }
+    }
+}
+
+/// Hands to repairs every kept copy whose file is gone or cut short (#310):
+/// a look at each file's size, not a read, so a file lost while the node was
+/// stopped is found at the start rather than weeks later, when its paced
+/// check comes round.
+async fn look_at_every_file(sources: &CheckSources) {
+    let kept = match sources.blobs.kept_blobs().await {
+        Ok(kept) => kept,
+        Err(error) => {
+            tracing::warn!(%error, "could not list the kept blobs to look at their files; the paced checks find what is gone");
+            return;
+        }
+    };
+    for (hash, _) in kept.blobs() {
+        match sources.blobs.has_its_file(hash).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!(%hash, "a kept copy's file is gone or cut short; it is withheld and repaired");
+                sources.repairs.damaged(hash).await;
+            }
+            Err(error) => {
+                tracing::warn!(%hash, %error, "could not look at a kept copy's file; its paced check finds it");
+            }
         }
     }
 }

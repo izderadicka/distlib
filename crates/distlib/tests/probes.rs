@@ -640,6 +640,93 @@ async fn a_copy_deleted_while_its_node_was_stopped_is_repaired_once_it_starts() 
     }
 }
 
+/// **A copy deleted while its node was stopped is found at the start, not
+/// when the paced checks reach it** (#310's finding 6): at the default pace,
+/// two books' checks are weeks apart, and the start looks at every kept
+/// copy's file.
+///
+/// **Mutation check:** without the look at the start, the copy checked
+/// second waits weeks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_deleted_while_its_node_was_stopped_is_found_at_the_start_at_any_pace() {
+    init_logging();
+    let dir = TempDir::new().unwrap();
+    let probes_off = GroupSettings {
+        probes: false,
+        ..settings()
+    };
+    let default_pace = distlib_core::StorageConfig::default().check_percent_per_week;
+    let [founder, second, third] =
+        three_nodes_checking(dir.path(), &probes_off, PLEDGES, default_pace).await;
+    let core = [founder.id, second.id, third.id];
+    let (dune, dune_blob) = add_a_book_called("Dune", &founder, &second, dir.path()).await;
+    let (ubik, ubik_blob) = add_a_book_called("Ubik", &founder, &second, dir.path()).await;
+    until(
+        "the custodian holds both books",
+        || async {
+            let holdings = second.runtime.catalogue().holdings();
+            holdings.holds(dune) && holdings.holds(ubik)
+        },
+        |held| *held,
+    )
+    .await;
+    // A pass goes in hash order: this one is checked second.
+    let bytes = second.bytes_of(dune_blob.max(ubik_blob));
+    let book_bytes = std::fs::read(&bytes).unwrap();
+    let checks_file = second.dir.checks_file();
+    let (key, seconds_dir) = second.stop().await;
+    std::fs::remove_file(&bytes).unwrap();
+    // A pass begun afresh, at the copy that is still there; none may have
+    // been saved yet.
+    let _ = std::fs::remove_file(checks_file);
+
+    let second = Node::start_checking(key, &core, seconds_dir, default_pace).await;
+    until(
+        "the custodian's copy is put right",
+        || async { second.runtime.repairs().counts() },
+        |counts| counts.repaired == 1,
+    )
+    .await;
+    assert_eq!(std::fs::read(&bytes).unwrap(), book_bytes);
+
+    for node in [founder, second, third] {
+        node.runtime.shutdown().await;
+    }
+}
+
+/// **A node started without its blob store does not hold what it held at its
+/// clean stop** (#310's finding 1): the start checks what the clean stop
+/// says is held against what the store keeps, and replays when they differ.
+/// Nobody else runs, so nothing is fetched back meanwhile.
+///
+/// **Mutation check:** taking the clean stop's holdings as they were, the
+/// book is held with no file of it here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_started_without_its_blob_store_does_not_hold_what_it_held() {
+    init_logging();
+    let dir = TempDir::new().unwrap();
+    let ([founder, second, third], book, _blob) = a_book_kept_and_checked(dir.path()).await;
+    let core = [founder.id, second.id, third.id];
+    founder.stop().await;
+    third.stop().await;
+    let (key, seconds_dir) = second.stop().await;
+    let blobs = seconds_dir.blobs_dir();
+    std::fs::rename(&blobs, blobs.with_extension("aside")).unwrap();
+
+    let second = Node::start(key, &core, seconds_dir).await;
+    // Changes once what the start does is done, replay or not.
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        second.runtime.projection().replays().changed(),
+    )
+    .await
+    .expect("the start's projection finishes")
+    .unwrap();
+    assert!(!second.runtime.catalogue().holdings().holds(book));
+
+    second.runtime.shutdown().await;
+}
+
 /// **A repair waits for room on the volume** (#280): it writes the copy it
 /// fetches beside the store's file, and here the file again, so a copy
 /// deleted while its node was stopped, started again with all of its volume

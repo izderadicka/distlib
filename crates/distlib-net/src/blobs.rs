@@ -690,11 +690,14 @@ impl Blobs {
         let staged = staging.path().join(name);
         // The byte count it answers with is the size of a file this caller is
         // about to be told the path of, so it is not worth a return type.
-        self.store
-            .blobs()
-            .export(to_blobs(hash), &staged)
-            .await
-            .map_err(|error| failed(Box::new(error)))?;
+        if let Err(error) = self.store.blobs().export(to_blobs(hash), &staged).await {
+            // A store file gone or cut short is the copy's damage, not the
+            // export's (#310); anything else leaves the copy as it was.
+            if matches!(self.has_its_file(hash).await, Ok(false)) {
+                return Err(NetError::DamagedCopy { hash });
+            }
+            return Err(failed(Box::new(error)));
+        }
         if hash_of_file(&staged).await.map_err(failed)? != hash {
             return Err(NetError::DamagedCopy { hash });
         }
@@ -708,6 +711,18 @@ impl Blobs {
                 _ => failed(Box::new(refused.error)),
             })
     }
+}
+
+/// What a store's file of a blob looks like, without reading it.
+#[derive(Debug)]
+enum StoredFile {
+    /// There at the blob's full size.
+    Whole(PathBuf),
+    /// None to look at: the blob is not here in full, or small enough to be
+    /// kept inline.
+    NoFile,
+    /// Gone, or of another size than the blob's.
+    GoneOrCut,
 }
 
 impl Blobs {
@@ -768,27 +783,49 @@ impl Blobs {
         Ok(size.saturating_add(size.saturating_sub(on_disk)))
     }
 
-    /// Whether this store's copy of `hash` is sound (6b-3): its file hashes
-    /// to it. A blob not here in full has nothing to check, and one small
-    /// enough to be kept inline has no file; a larger one whose file is gone
-    /// is damaged.
+    /// Whether this store's copy of `hash` is sound (6b-3): its file is
+    /// whole and hashes to it.
     pub async fn verify(&self, hash: ContentHash) -> Result<bool> {
+        let data = match self.stored_file(hash).await? {
+            StoredFile::Whole(data) => data,
+            StoredFile::NoFile => return Ok(true),
+            StoredFile::GoneOrCut => return Ok(false),
+        };
+        let hashed = hash_of_file(&data)
+            .await
+            .map_err(|source| NetError::Blob { hash, source })?;
+        Ok(hashed == hash)
+    }
+
+    /// Whether this store's file of `hash` is there at its full size (#310):
+    /// a look at the file, not a read of it.
+    pub async fn has_its_file(&self, hash: ContentHash) -> Result<bool> {
+        Ok(!matches!(
+            self.stored_file(hash).await?,
+            StoredFile::GoneOrCut
+        ))
+    }
+
+    /// What this store's file of `hash` looks like, without reading it.
+    async fn stored_file(&self, hash: ContentHash) -> Result<StoredFile> {
         let failed = |source| NetError::Blob { hash, source };
         let root = self
             .files
             .as_ref()
             .ok_or_else(|| failed("this store keeps no files".into()))?;
         let BlobStatus::Complete { size } = self.status(hash).await? else {
-            return Ok(true);
+            return Ok(StoredFile::NoFile);
         };
-        let data = PathOptions::new(root).data_path(&to_blobs(hash));
-        if !tokio::fs::try_exists(&data)
-            .await
-            .map_err(|error| failed(Box::new(error)))?
-        {
-            return Ok(size <= InlineOptions::default().max_data_inlined);
+        if size <= InlineOptions::default().max_data_inlined {
+            return Ok(StoredFile::NoFile);
         }
-        Ok(hash_of_file(&data).await.map_err(failed)? == hash)
+        let data = PathOptions::new(root).data_path(&to_blobs(hash));
+        match tokio::fs::metadata(&data).await {
+            Ok(metadata) if metadata.len() == size => Ok(StoredFile::Whole(data)),
+            Ok(_) => Ok(StoredFile::GoneOrCut),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(StoredFile::GoneOrCut),
+            Err(error) => Err(failed(Box::new(error))),
+        }
     }
 
     /// Fetches `hash` into `staged` from the first of `providers` whose copy
