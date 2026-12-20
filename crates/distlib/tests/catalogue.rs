@@ -947,6 +947,28 @@ async fn an_expelled_members_ratings_reviews_and_bookmarks_stop_counting() {
         "a rating alone is still not an item"
     );
 
+    // Admitted again, bob has written before: his rating counts again, which
+    // only a replay does (6g-8k).
+    group
+        .alice
+        .node()
+        .propose(
+            MembershipEvent::MemberAdded {
+                member: profile(bob_id, "bob"),
+            },
+            &group.alice_key,
+        )
+        .await
+        .unwrap();
+    let again = stored_when(store, id, "bob's rating again", |stored| {
+        stored.ratings.len() == 2
+    })
+    .await;
+    assert_eq!(
+        again.ratings,
+        BTreeMap::from([(bob_id, rating(2)), (carol_id, rating(5))])
+    );
+
     group.carol.shutdown().await;
     group.bob.shutdown().await;
     group.alice.shutdown().await;

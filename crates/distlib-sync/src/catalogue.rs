@@ -990,6 +990,17 @@ impl Catalogue {
         })
     }
 
+    /// Whether `member` has written anything to the document: one lookup in
+    /// its own author's range, not a pass over the document.
+    pub async fn has_written(&self, member: MemberId) -> Result<bool> {
+        let written = self
+            .document()?
+            .get_one(Query::author(AuthorId::from(member.as_bytes())))
+            .await
+            .map_err(SyncError::docs("read from"))?;
+        Ok(written.is_some())
+    }
+
     /// Every wish somebody has an entry for, for a reader replaying the
     /// document. A wish with comments and no entry is not one yet.
     pub async fn wish_ids(&self) -> Result<BTreeSet<WishId>> {
