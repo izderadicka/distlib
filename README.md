@@ -405,7 +405,7 @@ curl -s http://127.0.0.1:11280/rpc \
 | `group.propose_core` | Move a core node, or add or drop one. |
 | `group.pending` / `group.approve` / `group.withdraw` | Changes waiting for approvals, and acting on them. |
 | `group.raise_protocol` | Propose raising the group one protocol up, which a majority of the core decides. Refused while a core member's build does not speak it. |
-| `group.pledge_set` | `{bytes}` — set *this* node's storage pledge. A pledge belongs to whoever makes it, so there is no `member` parameter. Refused below the group's minimum or below half of what this node is required to pledge; `under_pledged` says so when it is below that requirement. |
+| `group.pledge_set` | `{bytes}` — set *this* node's storage pledge. A pledge belongs to whoever makes it, so there is no `member` parameter. Refused below the group's minimum or below half of what this node is required to pledge; `under_pledged` says so when it is below that requirement; `weight_bytes` is what it counts for in custody, 0 below one `weight_step_bytes`. |
 | `group.ticket` | A join ticket for this group. |
 | `library.list` / `library.search` | `{offset?, limit?}` / `{query, offset?, limit?}` — a page of items, and the total. Each hit says whether it is `held` here, and how many online members hold it (`providers`, `null` while what an online member holds is not yet known). |
 | `library.item` | `{item_id}` — one item's full record; its `availability`: `held`, `providers`, the online `holders` and `unknown` members behind them, and who is `online` (this node left out); its `custodians`, `null` until custody is computed; its `ratings` (`average`, `count`, and this member's as `mine`), `reviews` and `bookmarks`. |

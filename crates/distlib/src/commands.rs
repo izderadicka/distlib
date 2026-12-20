@@ -17,8 +17,8 @@ use distlib_consensus::{
     MemberProfile, MemberRecord, MembershipNode, MembershipState, RaftStopped, StateMachineStore,
 };
 use distlib_core::{
-    BookmarkId, Config, CoreMember, DataDir, ItemId, MemberId, NodeAddr, RelayMode, TaskId, Ticket,
-    WishId,
+    BookmarkId, Config, CoreMember, DataDir, GroupSettings, ItemId, MemberId, NodeAddr, RelayMode,
+    TaskId, Ticket, WishId,
     identity::{create_secret_key, load_or_create_secret_key, load_secret_key, member_id},
     token,
 };
@@ -107,6 +107,9 @@ pub async fn run(paths: &Paths, found_group: bool) -> Result<()> {
     // Refuses an empty data directory rather than minting an identity in it:
     // `init` and `whoami` make one, `run` only uses it.
     let secret = load_secret_key(&paths.secret_key_file())?;
+    if found_group && let Some(settings) = &config.group {
+        check_founding_settings(settings)?;
+    }
     let runtime = Runtime::start(&secret, &config, &paths.data_dir).await?;
     let started = async {
         found_or_say_there_is_no_group(&runtime, &config, &secret, found_group).await?;
@@ -146,6 +149,22 @@ pub async fn run(paths: &Paths, found_group: bool) -> Result<()> {
         Stopped::RaftGone(stopped) => Err(anyhow::Error::new(*stopped)
             .context("the node stopped: restart it, and its raft is built again from its log")),
     }
+}
+
+/// Refuses settings to found with that are fixed for good and wrong: a
+/// minimum pledge that weighs nothing lets a member add and keep no copies
+/// for the group.
+fn check_founding_settings(settings: &GroupSettings) -> Result<()> {
+    if settings.weight_rule().weight(settings.min_pledge_bytes) == 0 {
+        bail!(
+            "[group] min_pledge_bytes ({}) weighs nothing against weight_step_bytes ({}): a \
+             member pledging it would keep no copies for the group; raise min_pledge_bytes to \
+             at least weight_step_bytes",
+            settings.min_pledge_bytes,
+            settings.weight_step_bytes
+        );
+    }
+    Ok(())
 }
 
 /// Founds a group if asked to; otherwise warns when this node is in none, or
@@ -703,7 +722,20 @@ pub async fn pledge(paths: &Paths, bytes: u64) -> Result<()> {
     let answer = ask(paths, "group.pledge_set", json!({ "bytes": bytes })).await?;
     println!("pledged     {bytes} bytes");
     print_under_pledged(&answer["under_pledged"]);
+    if let Some(warning) = weighs_nothing_warning(bytes, &answer["weight_bytes"]) {
+        println!("{warning}");
+    }
     Ok(())
+}
+
+/// The warning for a pledge below one of the group's weight steps: it counts
+/// as nothing, so the group places no copies on this node.
+fn weighs_nothing_warning(bytes: u64, weight_bytes: &Value) -> Option<String> {
+    (bytes > 0 && weight_bytes.as_u64() == Some(0)).then(|| {
+        "            this pledge weighs nothing: it is below the group's weight_step_bytes \
+         (`distlib status` shows it), so this node keeps no copies for the group"
+            .to_owned()
+    })
 }
 
 /// `distlib raise-protocol`
@@ -2315,6 +2347,16 @@ mod tests {
         );
         assert!(warning.contains("`distlib pledge 120`"), "{warning}");
         assert_eq!(under_pledged_warning(&Value::Null), None);
+    }
+
+    #[test]
+    fn a_pledge_that_weighs_nothing_warns_and_one_that_weighs_or_withdraws_does_not() {
+        let warning =
+            weighs_nothing_warning(5, &json!(0)).expect("a pledge weighing nothing warns");
+        assert!(warning.contains("weighs nothing"), "{warning}");
+        assert!(warning.contains("weight_step_bytes"), "{warning}");
+        assert_eq!(weighs_nothing_warning(5, &json!(5)), None);
+        assert_eq!(weighs_nothing_warning(0, &json!(0)), None);
     }
 
     #[test]

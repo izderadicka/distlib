@@ -1663,6 +1663,31 @@ async fn a_pledge_is_set_for_this_node_and_no_other() {
     harness.shutdown().await;
 }
 
+/// A pledge's answer says what it weighs, so a pledge under one weight step,
+/// which keeps no copies for the group, can be told apart (6h-2c); the answer
+/// is pinned as its golden encoding.
+#[tokio::test]
+async fn a_pledge_answers_with_its_weight_none_below_one_step() {
+    let harness = Harness::start().await;
+    let step = GroupSettings::default().weight_step_bytes.get();
+
+    let below = harness
+        .call("group.pledge_set", json!({ "bytes": step - 1 }))
+        .await;
+    let above = harness
+        .call("group.pledge_set", json!({ "bytes": step + 1 }))
+        .await;
+
+    // The answer's golden encoding, `weight_bytes` new in 6h-2c.
+    assert_eq!(
+        below.to_string(),
+        r#"{"applied":true,"changed_at":4,"proposal":4,"under_pledged":null,"waiting":null,"weight_bytes":0}"#
+    );
+    assert_eq!(above["weight_bytes"], json!(step));
+
+    harness.shutdown().await;
+}
+
 /// A pledge below the group's minimum is refused before it is proposed: a
 /// refused proposal is still an entry in the log (found by hand before 5c-5b).
 #[tokio::test]
