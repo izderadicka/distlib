@@ -627,10 +627,12 @@ async fn a_copy_deleted_while_its_node_was_stopped_is_repaired_once_it_starts() 
     std::fs::remove_file(&bytes).unwrap();
 
     let second = Node::start_checking(key, &core, seconds_dir, CHECKING).await;
+    // At least once: the start's look at its file and its first check can
+    // each find it gone before it is put right.
     until(
         "the custodian's copy is put right",
         || async { second.runtime.repairs().counts() },
-        |counts| counts.repaired == 1,
+        |counts| counts.repaired >= 1,
     )
     .await;
     assert_eq!(std::fs::read(&bytes).unwrap(), book_bytes);
