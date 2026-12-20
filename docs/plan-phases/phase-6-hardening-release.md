@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed (#263), 6f-1b (#264), 6f-2 (#265), 6f-3 (#267), 6g-1 (#268), 6g-2 (#269), 6g-3 (#270), 6g-4 (#271), 6g-5 (#272), 6g-6a (#275), 6g-6b (#276), 6h-1 and 6g-7a (#281), 6g-7b (#285), 6g-7c (#286, #287), 6g-7d (#288), 6g-8a (#289), 6g-8b1 (#290), 6g-8b2 (#291), 6g-8c (#292), 6g-8d (#293), 6g-8e (#294), 6g-8f (#295), 6g-8g1 (#296), 6g-8g2 (#297), 6g-8g3 (#298), 6g-8h (#299), the memory target relaxed (#300), 6g-8i1 (#301), 6g-8i2 (#302), 6g-8i3 (#303), 6g-8j (#304), 6g-8k (#305), rc.2.** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed (#263), 6f-1b (#264), 6f-2 (#265), 6f-3 (#267), 6g-1 (#268), 6g-2 (#269), 6g-3 (#270), 6g-4 (#271), 6g-5 (#272), 6g-6a (#275), 6g-6b (#276), 6h-1 and 6g-7a (#281), 6g-7b (#285), 6g-7c (#286, #287), 6g-7d (#288), 6g-8a (#289), 6g-8b1 (#290), 6g-8b2 (#291), 6g-8c (#292), 6g-8d (#293), 6g-8e (#294), 6g-8f (#295), 6g-8g1 (#296), 6g-8g2 (#297), 6g-8g3 (#298), 6g-8h (#299), the memory target relaxed (#300), 6g-8i1 (#301), 6g-8i2 (#302), 6g-8i3 (#303), 6g-8j (#304), 6g-8k (#305), rc.2, 6h-2's drills.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -732,6 +732,27 @@ to what the numbers show (P6-41): restarted on 100k items with `MALLOC_ARENA_MAX
   with quorum surviving; catalogue loss with and without peers; a partition with disk pressure;
   repeated observer restarts; a soak across several GC and repair cycles. Recovery time and data
   loss stated, results attached to #242 as its sign-off evidence.
+
+  *Drills done* (`bench/harness.py --drill`, bench/README.md), on the `v0.1.0-rc.2` image, 10
+  members (one held back as a spare), 500 books and five 256 KiB media files, on one 12-core
+  WSL2 machine (Core Ultra 7 265H, 19 GB). After each, every catalogue hashed alike and every
+  item had `replicas` holders; no item and no media file was lost.
+  - *lost-voter:* a core node started on an older `raft.redb`: the leader logged the reverted
+    log, sent it again and kept committing, and the node rejoined. Then lost for good and
+    replaced as the runbook says; copies placed again 25.7 s after it stopped.
+  - *catalogue-loss:* `docs/`, `db/` and `index/` deleted: with peers, back in 2.0 s; with none
+    until a garbage collection ran, the node listed no items and kept its 3 media files, and
+    was back 0.5 s after the heal.
+  - *pressure-partition:* a third short of disk and cut off for 60 s: an upload there refused
+    with 507, one item short of a copy until the pressure lifted, placed 10 s after.
+  - *observer-restarts:* 10 restarts, every other one killed: caught up in 0.4–1.1 s.
+  - *format-rollback* (D3): format `2` and `0` each refused at start with its message, exit 1;
+    restored from the backup taken stopped, caught up with the book added meanwhile in 0.5 s.
+  - *soak:* an hour, a book a minute, each of the 15 kept media copies overwritten with zeros in
+    turn (all three of one file, one after another): all 15 repaired before the hour ended,
+    12 garbage collections on every node, 565 items.
+
+  Still to do: the runbook on a new host, and the results attached to #242.
 
 ---
 
