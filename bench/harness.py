@@ -940,6 +940,8 @@ def format_rollback(group: Group, running: list[Node], items: int, replicas: int
         until(f"format {found} refused", lambda: container_state(observer) != "running", within=60)
         logs = group.compose("logs", "--no-color", observer.service)
         refusals[found] = {"state": container_state(observer), "message_seen": message in logs}
+        if refusals[found] != {"state": "exited 1", "message_seen": True}:
+            raise RuntimeError(f"format {found} was not refused as expected: {refusals[found]}")
     shell(
         group,
         observer,
