@@ -1664,7 +1664,8 @@ async fn a_pledge_is_set_for_this_node_and_no_other() {
 }
 
 /// A pledge's answer says what it weighs, so a pledge under one weight step,
-/// which keeps no copies for the group, can be told apart (6h-2c).
+/// which keeps no copies for the group, can be told apart (6h-2c); the answer
+/// is pinned as its golden encoding.
 #[tokio::test]
 async fn a_pledge_answers_with_its_weight_none_below_one_step() {
     let harness = Harness::start().await;
@@ -1677,7 +1678,11 @@ async fn a_pledge_answers_with_its_weight_none_below_one_step() {
         .call("group.pledge_set", json!({ "bytes": step + 1 }))
         .await;
 
-    assert_eq!(below["weight_bytes"], json!(0));
+    // The answer's golden encoding, `weight_bytes` new in 6h-2c.
+    assert_eq!(
+        below.to_string(),
+        r#"{"applied":true,"changed_at":4,"proposal":4,"under_pledged":null,"waiting":null,"weight_bytes":0}"#
+    );
     assert_eq!(above["weight_bytes"], json!(step));
 
     harness.shutdown().await;
