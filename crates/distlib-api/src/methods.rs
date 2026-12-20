@@ -651,6 +651,12 @@ impl Api {
         if requirement.standing() == PledgeStanding::FarUnder {
             return Err(Error::invalid_params(requirement.far_under("this pledge")));
         }
+        let weight = self
+            .node
+            .membership()
+            .settings()
+            .weight_rule()
+            .weight(params.bytes);
         let mut answer = self
             .propose(MembershipEvent::PledgeChanged {
                 member: self.node.id(),
@@ -658,6 +664,7 @@ impl Api {
             })
             .await?;
         answer["under_pledged"] = requirement.under_pledged();
+        answer["weight_bytes"] = weight.into();
         Ok(answer)
     }
 

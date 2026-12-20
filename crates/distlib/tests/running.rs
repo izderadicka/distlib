@@ -88,6 +88,30 @@ fn a_node_in_no_group_says_how_to_get_into_one_and_keeps_running() {
     assert_eq!(node.exited(), None, "it waits to be admitted");
 }
 
+/// A minimum pledge that weighs nothing would let members add and keep no
+/// copies for the group, settings fixed for good (6h-2c).
+#[test]
+fn founding_with_a_minimum_pledge_that_weighs_nothing_is_refused() {
+    let founder = Friend::introduce();
+    founder.agree_on(&[(founder.id.clone(), founder.port)]);
+    let config = founder.dir.path().join("config.toml");
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    text.push_str("\n[group]\nmin_pledge_bytes = 1000\nweight_step_bytes = 1001\n");
+    std::fs::write(&config, text).unwrap();
+
+    let mut node = founder.run(true);
+    let status = node
+        .wait_until_gone()
+        .expect("a refused founding stops the node");
+
+    let log = node.log_contents();
+    assert!(!status.success(), "log:\n{log}");
+    assert!(
+        log.contains("min_pledge_bytes (1000) weighs nothing against weight_step_bytes (1001)"),
+        "it says why; log:\n{log}"
+    );
+}
+
 #[test]
 fn founding_a_second_time_is_refused_and_the_node_shut_down() {
     let (founder, node) = a_founder();
