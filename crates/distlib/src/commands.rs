@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use distlib_api::{
-    Api, Client, ClientError, Server, UnpublishedOwn,
+    Api, Client, ClientError, Server, UnprojectedAdds, UnpublishedOwn,
     tasks::{Downloaded, Outcome, Source},
 };
 use distlib_consensus::{
@@ -232,6 +232,7 @@ async fn start_local_api(
         storage: runtime.storage().clone(),
         collections: runtime.collections(),
         unpublished_own: UnpublishedOwn::default(),
+        unprojected_adds: UnprojectedAdds::default(),
     };
     Ok(Some(serve_api(paths, config, api).await?))
 }

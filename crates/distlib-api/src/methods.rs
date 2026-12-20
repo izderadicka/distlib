@@ -117,7 +117,17 @@ pub struct Api {
     pub collections: watch::Receiver<Option<SystemTime>>,
     /// Own items the catalogue lacked when the API started, once checked.
     pub unpublished_own: UnpublishedOwn,
+    /// This node's adds the read model does not have yet.
+    pub unprojected_adds: UnprojectedAdds,
 }
+
+/// This node's adds written to the catalogue and not in the read model yet,
+/// with the bytes each adds to what this node added: counted against its
+/// pledge beside what the read model has (#310). Held by one add at a time,
+/// from its pledge check until it is written, so adds at once count each
+/// other.
+#[derive(Debug, Clone, Default)]
+pub struct UnprojectedAdds(Arc<tokio::sync::Mutex<BTreeMap<ItemId, u64>>>);
 
 /// Own items the catalogue lacked when the API started: an add that stopped
 /// before it was written, or a catalogue lost or restored in part. Nothing
@@ -646,7 +656,9 @@ impl Api {
             .map_err(|error| Error::invalid_params(error.to_string()))?;
         let requirement = Requirement {
             pledge_bytes: params.bytes,
-            ..self.requirement(0).await?
+            ..self
+                .requirement(0, &mut *self.unprojected_adds.0.lock().await)
+                .await?
         };
         if requirement.standing() == PledgeStanding::FarUnder {
             return Err(Error::invalid_params(requirement.far_under("this pledge")));
@@ -669,11 +681,29 @@ impl Api {
     }
 
     /// This node's pledge, and what it would be required to pledge with
-    /// `more_bytes` of content added (D8).
-    async fn requirement(&self, more_bytes: u64) -> Result<Requirement, Error> {
+    /// `more_bytes` of content added (D8), on top of what the read model
+    /// says it added and its `unprojected` adds, those the read model has
+    /// now let go of.
+    async fn requirement(
+        &self,
+        more_bytes: u64,
+        unprojected: &mut BTreeMap<ItemId, u64>,
+    ) -> Result<Requirement, Error> {
+        let projected = self
+            .store
+            .projected(unprojected.keys().copied().collect())
+            .await
+            .map_err(query_error)?;
+        unprojected.retain(|item, _| !projected.contains(item));
+        // Read after: an add projected between the two counts twice, which
+        // asks too much for a moment rather than too little.
         let me = self.node.id();
         let added = self.store.added_bytes().await.map_err(query_error)?;
-        let added = added.get(&me).copied().unwrap_or(0);
+        let added = added
+            .get(&me)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(unprojected.values().sum());
         let membership = self.node.membership();
         Ok(Requirement {
             pledge_bytes: membership
@@ -1093,82 +1123,77 @@ impl Api {
         let (item, imported) = self
             .item_from_files(files_or_uploads(&params.files, &uploaded)?)
             .await?;
-        self.check_room_for(&item).await?;
         let id = item.id;
+        // One add at a time through its checks: each counts the ones before
+        // it, against the pledge and the storage limit (#310).
         let existing = self.catalogue.item(id).await.map_err(sync_error)?;
-        let growth: u64 = if existing.is_some() {
-            0
-        } else {
-            item.blob_sizes().into_values().fold(0, u64::saturating_add)
+        let (growth, requirement, _admitted) = {
+            let mut unprojected = self.unprojected_adds.0.lock().await;
+            // An add of the same files at once is written but not read yet.
+            let growth: u64 = if existing.is_some() || unprojected.contains_key(&id) {
+                0
+            } else {
+                item.blob_sizes().into_values().fold(0, u64::saturating_add)
+            };
+            let requirement = self.requirement(growth, &mut unprojected).await?;
+            if growth > 0 && requirement.standing() == PledgeStanding::FarUnder {
+                return Err(Error::failed(requirement.far_under("adding these files")));
+            }
+            // Held until the files are kept, which counts them from then on.
+            let (room, admitted) = self
+                .storage
+                .admit_own(id, item.blob_sizes())
+                .await
+                .map_err(storage_error)?;
+            if let Room::Short(short_by) = room {
+                tracing::warn!(item = %id, short_by, "over the storage limit with the whole cache evicted");
+            }
+            if growth > 0 {
+                unprojected.insert(id, growth);
+            }
+            (growth, requirement, admitted)
         };
-        let requirement = self.requirement(growth).await?;
-        if growth > 0 && requirement.standing() == PledgeStanding::FarUnder {
-            return Err(Error::failed(requirement.far_under("adding these files")));
+        let written = self.keep_and_write(item, &imported, existing, params).await;
+        if written.is_err() && growth > 0 {
+            self.unprojected_adds.0.lock().await.remove(&id);
         }
+        let mut answer = written?;
+        answer["under_pledged"] = requirement.under_pledged();
+        self.recheck_holdings(id).await;
+        Ok(answer)
+    }
+
+    /// Keeps `imported` as this node's own, then writes `item` unless it is
+    /// `existing` already, and answers `library.add` with what it did.
+    async fn keep_and_write(
+        &self,
+        item: Item,
+        imported: &[ImportedFile],
+        existing: Option<Item>,
+        params: Add,
+    ) -> Result<Value, Error> {
+        let id = item.id;
         // Kept before the item is written, so the catalogue never names files
         // nothing keeps (#185). An add that fails or stops in between leaves
         // tags of an item nobody can see, let go of at the next start, when no
         // other add can need them.
-        for file in &imported {
+        for file in imported {
             self.blobs
                 .keep(KeepReason::Own, id, file.hash)
                 .await
                 .map_err(net_error)?;
         }
-        let mut answer = match existing {
+        match existing {
             Some(existing) => {
                 // Nothing written, so the tags above go on disk here.
                 self.catalogue.flush().await.map_err(sync_error)?;
-                json!({
+                Ok(json!({
                     "item_id": id,
                     "created": false,
                     "title": existing.title,
-                })
+                }))
             }
-            None => self.write_new_item(item, params).await?,
-        };
-        answer["under_pledged"] = requirement.under_pledged();
-        self.recheck_holdings(id).await;
-        self.make_room_for_add(id, &imported).await;
-        Ok(answer)
-    }
-
-    /// Refuses `item` when keeping its files as own would grow what is not cache
-    /// past the storage limit. An add that grows them by nothing goes through,
-    /// even when they are over it already.
-    async fn check_room_for(&self, item: &Item) -> Result<(), Error> {
-        let Some(limit) = self.storage.limit() else {
-            return Ok(());
-        };
-        let kept = self.blobs.kept_blobs().await.map_err(net_error)?;
-        let growth = kept.mandatory_growth(item.blob_sizes());
-        let mandatory = kept.usage().mandatory_bytes() + growth;
-        if growth > 0 && mandatory > limit.get() {
-            return Err(Error::failed(format!(
-                "adding these files would keep {mandatory} bytes this node cannot free, own and \
-                 custody, over its storage limit of {limit} bytes"
-            )));
-        }
-        Ok(())
-    }
-
-    /// Evicts what is cached to bring everything kept back under the limit,
-    /// now that `imported` is kept as own. An add that would take own and
-    /// custody past the limit was refused before it was written
-    /// ([`Self::check_room_for`]), so this is short only when they were over
-    /// it already. The add has happened by now, so a failure is logged rather
-    /// than answered.
-    async fn make_room_for_add(&self, item_id: ItemId, imported: &[ImportedFile]) {
-        let files = imported.iter().map(|file| (file.hash, file.size));
-        // Imported already, so nothing is on its way to hold room for.
-        match self.storage.make_room(item_id, files).await {
-            Ok((Room::Made, _imported)) => {}
-            Ok((Room::Short(short_by), _imported)) => {
-                tracing::warn!(item = %item_id, short_by, "over the storage limit with the whole cache evicted");
-            }
-            Err(error) => {
-                tracing::error!(item = %item_id, %error, "added, but could not make room for it; this node may stay over its storage limit");
-            }
+            None => self.write_new_item(item, params).await,
         }
     }
 
@@ -1395,7 +1420,7 @@ impl Api {
             .collect();
         let (room, reserved) = self
             .storage
-            .make_room(item_id, files)
+            .make_room(item_id, KeepReason::Cache, files)
             .await
             .map_err(storage_error)?;
         if let Room::Short(short_by) = room {

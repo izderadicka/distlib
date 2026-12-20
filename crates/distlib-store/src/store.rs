@@ -543,6 +543,22 @@ impl Store {
         .await
     }
 
+    /// Which of `items` the read model has, in one read.
+    pub async fn projected(&self, items: Vec<ItemId>) -> Result<BTreeSet<ItemId>> {
+        self.read(move |conn| {
+            let mut statement =
+                conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM items WHERE id = ?1)")?;
+            let mut projected = BTreeSet::new();
+            for item in items {
+                if statement.query_row(params![item.to_string()], |row| row.get(0))? {
+                    projected.insert(item);
+                }
+            }
+            Ok(projected)
+        })
+        .await
+    }
+
     /// Every item as custody sees it, as [`StoredItem::custody_item`] would
     /// give it, without reading the rest of each item.
     pub async fn custody_items(&self) -> Result<Vec<CustodyItem>> {

@@ -66,7 +66,7 @@ use tokio::net::TcpListener;
 
 pub use client::{Client, ClientError, Events, Watched};
 use distlib_custody::StorageError;
-pub use methods::{Api, UnpublishedOwn};
+pub use methods::{Api, UnprojectedAdds, UnpublishedOwn};
 use rpc::{Error, Request, Response};
 use uploads::UploadError;
 

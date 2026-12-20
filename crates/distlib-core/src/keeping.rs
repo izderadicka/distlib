@@ -153,18 +153,20 @@ impl KeptBlobs {
         usage
     }
 
-    /// How many bytes keeping `blobs` as this node's own adds to what stays
-    /// when space is short: the blobs not kept for a mandatory reason already.
+    /// How many bytes keeping `blobs` for a mandatory reason adds to what
+    /// stays when space is short: the blobs not counted there yet, not kept
+    /// for a mandatory reason or kept before any of their bytes arrived.
     /// Each blob is named once, as in an item's files.
     pub fn mandatory_growth(&self, blobs: impl IntoIterator<Item = (ContentHash, u64)>) -> u64 {
         blobs
             .into_iter()
             .filter(|(blob, _)| {
-                !self
-                    .0
-                    .get(blob)
-                    .and_then(KeptBlob::strongest_reason)
-                    .is_some_and(KeepReason::is_mandatory)
+                !self.0.get(blob).is_some_and(|kept| {
+                    kept.bytes > 0
+                        && kept
+                            .strongest_reason()
+                            .is_some_and(KeepReason::is_mandatory)
+                })
             })
             .map(|(_, bytes)| bytes)
             .sum()
@@ -351,16 +353,22 @@ mod tests {
     }
 
     #[test]
-    fn only_blobs_not_yet_own_or_custody_grow_what_is_mandatory() {
+    fn only_blobs_not_yet_counted_as_own_or_custody_grow_what_is_mandatory() {
         let mut kept = KeptBlobs::default();
         kept.add(KeepReason::Own, item(1), blob(1), 100);
         kept.add(KeepReason::Custody, item(2), blob(2), 20);
         kept.add(KeepReason::Cache, item(3), blob(3), 3);
+        kept.add(KeepReason::Custody, item(5), blob(5), 0);
         assert_eq!(kept.mandatory_growth([(blob(1), 100), (blob(2), 20)]), 0);
         assert_eq!(
             kept.mandatory_growth([(blob(1), 100), (blob(3), 3), (blob(4), 4)]),
             7,
             "a cached blob becomes mandatory, a new one is new"
+        );
+        assert_eq!(
+            kept.mandatory_growth([(blob(5), 50)]),
+            50,
+            "custody still to arrive counts nothing yet"
         );
     }
 

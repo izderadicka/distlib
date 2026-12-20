@@ -786,7 +786,7 @@ impl Keeper {
         let (room, _reserved) = if reason == KeepReason::Custody {
             self.storage.make_room_if_it_fits(item_id, sizes).await?
         } else {
-            self.storage.make_room(item_id, sizes).await?
+            self.storage.make_room(item_id, reason, sizes).await?
         };
         if let Room::Short(short_by) = room {
             if reason == KeepReason::Custody {

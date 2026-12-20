@@ -118,6 +118,11 @@ pub enum StorageError {
         short_by: u64,
         min_free: Percent,
     },
+    #[error(
+        "adding these files would keep {mandatory} bytes this node cannot free, own and \
+         custody, over its storage limit of {limit} bytes"
+    )]
+    OverLimit { mandatory: u64, limit: NonZeroU64 },
     #[error("could not read the free space of {}", dir.display())]
     FreeSpace {
         dir: PathBuf,
@@ -161,6 +166,8 @@ struct InFlight {
 struct Reserved {
     /// Counted against the limit until they are counted as kept.
     blobs: Vec<(ContentHash, u64)>,
+    /// Whether they are kept for a reason that stays when space is short.
+    mandatory: bool,
     /// Counted against the volume's free space until the reservation goes:
     /// a blob part written counts whole.
     bytes_to_write: u64,
@@ -177,6 +184,13 @@ impl InFlight {
     fn blobs(&self) -> impl Iterator<Item = (ContentHash, u64)> + '_ {
         self.reserved
             .values()
+            .flat_map(|reserved| reserved.blobs.iter().copied())
+    }
+
+    fn mandatory_blobs(&self) -> impl Iterator<Item = (ContentHash, u64)> + '_ {
+        self.reserved
+            .values()
+            .filter(|reserved| reserved.mandatory)
             .flat_map(|reserved| reserved.blobs.iter().copied())
     }
 }
@@ -209,11 +223,11 @@ impl Storage {
         Arc::clone(&self.inner.room_made)
     }
 
-    /// Evicts cached items, in [`eviction_order`], until `files` of `item`
-    /// fit under the limit alongside everything kept. Never `item`
-    /// itself, nor anything kept for a mandatory reason. When even that is not
-    /// enough, all that can go is evicted anyway: whoever wanted the room is
-    /// likely to want it again.
+    /// Evicts cached items, in [`eviction_order`], until `files` of `item`,
+    /// to be kept for `reason`, fit under the limit alongside everything
+    /// kept. Never `item` itself, nor anything kept for a mandatory reason.
+    /// When even that is not enough, all that can go is evicted anyway:
+    /// whoever wanted the room is likely to want it again.
     ///
     /// Refused with [`StorageError::NoSpace`], evicting nothing, when writing
     /// the files not here yet would leave the volume short of its free space:
@@ -222,9 +236,31 @@ impl Storage {
     pub async fn make_room(
         &self,
         item: ItemId,
+        reason: KeepReason,
         files: impl IntoIterator<Item = (ContentHash, u64)>,
     ) -> Result<(Room, Reservation), StorageError> {
-        self.evict_for(item, files, WhenShort::EvictAnyway).await
+        self.evict_for(item, reason, files, WhenShort::EvictAnyway)
+            .await
+    }
+
+    /// [`Self::make_room`] for `files` of `item`, imported already, to be
+    /// kept as this node's own: refused with [`StorageError::OverLimit`] when
+    /// what is not cache would go over the limit, counting what is on its way
+    /// for a mandatory reason (#310). Files that grow it by nothing go
+    /// through even over it. The reservation counts them for the admissions
+    /// after it, and is to be held until they are kept.
+    pub async fn admit_own(
+        &self,
+        item: ItemId,
+        files: impl IntoIterator<Item = (ContentHash, u64)>,
+    ) -> Result<(Room, Reservation), StorageError> {
+        let files: Vec<(ContentHash, u64)> = files.into_iter().collect();
+        let _making_room = self.inner.making_room.lock().await;
+        self.ensure_mandatory_fits(&files).await?;
+        let room = self
+            .keep_under_limit(item, &files, WhenShort::EvictAnyway)
+            .await?;
+        Ok((room, self.reserve(files, 0, true)))
     }
 
     /// [`Self::make_room`], but when even the whole cache is not enough,
@@ -235,7 +271,8 @@ impl Storage {
         item: ItemId,
         files: impl IntoIterator<Item = (ContentHash, u64)>,
     ) -> Result<(Room, Reservation), StorageError> {
-        self.evict_for(item, files, WhenShort::EvictNothing).await
+        self.evict_for(item, KeepReason::Custody, files, WhenShort::EvictNothing)
+            .await
     }
 
     /// Holds `bytes` of the volume's free space for a file written to it, an
@@ -244,7 +281,7 @@ impl Storage {
     pub async fn reserve_for_file(&self, bytes: u64) -> Result<Reservation, StorageError> {
         let _making_room = self.inner.making_room.lock().await;
         self.ensure_free_space(bytes)?;
-        Ok(self.reserve(Vec::new(), bytes))
+        Ok(self.reserve(Vec::new(), bytes, false))
     }
 
     /// Holds `bytes` of the free space of `dir`'s volume, a download's
@@ -257,12 +294,13 @@ impl Storage {
         let _making_room = self.inner.making_room.lock().await;
         let in_flight = self.inner.in_flight().bytes_to_write();
         ensure_free_space(dir, self.inner.free_space.min_free, bytes, in_flight)?;
-        Ok(self.reserve(Vec::new(), bytes))
+        Ok(self.reserve(Vec::new(), bytes, false))
     }
 
     async fn evict_for(
         &self,
         item: ItemId,
+        reason: KeepReason,
         files: impl IntoIterator<Item = (ContentHash, u64)>,
         when_short: WhenShort,
     ) -> Result<(Room, Reservation), StorageError> {
@@ -271,7 +309,43 @@ impl Storage {
         let bytes_to_write = self.bytes_not_here(&files).await?;
         self.ensure_free_space(bytes_to_write)?;
         let room = self.keep_under_limit(item, &files, when_short).await?;
-        Ok((room, self.reserve(files, bytes_to_write)))
+        Ok((
+            room,
+            self.reserve(files, bytes_to_write, reason.is_mandatory()),
+        ))
+    }
+
+    /// Refuses keeping `files` for a mandatory reason when that, with what is
+    /// counted and what is on its way for one, would take what is not cache
+    /// over the limit; files that grow it by nothing are never refused.
+    async fn ensure_mandatory_fits(
+        &self,
+        files: &[(ContentHash, u64)],
+    ) -> Result<(), StorageError> {
+        let Some(limit) = self.inner.limit else {
+            return Ok(());
+        };
+        // Each blob once: one these files share with a fetch counts as theirs.
+        let mut on_its_way: BTreeMap<ContentHash, u64> =
+            self.inner.in_flight().mandatory_blobs().collect();
+        for (blob, _) in files {
+            on_its_way.remove(blob);
+        }
+        let (growth, mandatory) = self
+            .inner
+            .sources
+            .blobs
+            .read_kept(|kept| {
+                let growth = kept.mandatory_growth(files.iter().copied());
+                let mandatory =
+                    kept.usage().mandatory_bytes() + kept.mandatory_growth(on_its_way) + growth;
+                (growth, mandatory)
+            })
+            .await?;
+        if growth > 0 && mandatory > limit.get() {
+            return Err(StorageError::OverLimit { mandatory, limit });
+        }
+        Ok(())
     }
 
     /// Refuses writing `bytes` to the blob store's volume, on top of what the
@@ -295,7 +369,12 @@ impl Storage {
         Ok(missing)
     }
 
-    fn reserve(&self, blobs: Vec<(ContentHash, u64)>, bytes_to_write: u64) -> Reservation {
+    fn reserve(
+        &self,
+        blobs: Vec<(ContentHash, u64)>,
+        bytes_to_write: u64,
+        mandatory: bool,
+    ) -> Reservation {
         let mut in_flight = self.inner.in_flight();
         let id = in_flight.next_id;
         in_flight.next_id += 1;
@@ -303,6 +382,7 @@ impl Storage {
             id,
             Reserved {
                 blobs,
+                mandatory,
                 bytes_to_write,
             },
         );
@@ -313,7 +393,8 @@ impl Storage {
     }
 
     /// Evicts for `files` to fit under the limit, counting the blobs of the
-    /// admitted work not counted as kept yet.
+    /// admitted work not counted as kept yet. What is kept is read from its
+    /// count (#310), and the cache is ordered only when something has to go.
     async fn keep_under_limit(
         &self,
         item: ItemId,
@@ -324,23 +405,36 @@ impl Storage {
             return Ok(Room::Made);
         };
         let sources = &self.inner.sources;
-        let kept = sources.blobs.kept_blobs().await?;
-        let last_used = sources.store.last_used().await?;
-        let online = sources.availability.online().borrow().clone();
-        let replicas = usize::from(sources.membership.borrow().settings().replicas.get());
         // Each blob once, however many admissions want it.
         let (in_flight, arriving): (Vec<u64>, BTreeMap<ContentHash, u64>) = {
             let in_flight = self.inner.in_flight();
             let arriving = in_flight.blobs().chain(files.iter().copied()).collect();
             (in_flight.reserved.keys().copied().collect(), arriving)
         };
-        let plan = kept.evictions(item, kept.uncounted_bytes(arriving), limit.get(), |item| {
-            eviction_order(
-                copies_elsewhere(&sources.availability, item, &online),
-                replicas,
-                last_used.get(&item).copied(),
-            )
-        });
+        let fits = sources
+            .blobs
+            .read_kept(|kept| {
+                kept.usage().total_bytes() + kept.uncounted_bytes(arriving.clone()) <= limit.get()
+            })
+            .await?;
+        if fits {
+            return Ok(Room::Made);
+        }
+        let last_used = sources.store.last_used().await?;
+        let online = sources.availability.online().borrow().clone();
+        let replicas = usize::from(sources.membership.borrow().settings().replicas.get());
+        let plan = sources
+            .blobs
+            .read_kept(|kept| {
+                kept.evictions(item, kept.uncounted_bytes(arriving), limit.get(), |item| {
+                    eviction_order(
+                        copies_elsewhere(&sources.availability, item, &online),
+                        replicas,
+                        last_used.get(&item).copied(),
+                    )
+                })
+            })
+            .await?;
         if plan.short_by > 0 && when_short == WhenShort::EvictNothing {
             self.wake_custody_when_any_ends(&in_flight);
             return Ok(Room::Short(plan.short_by));

@@ -24,7 +24,7 @@ use std::{
 };
 
 use distlib::Runtime;
-use distlib_api::{Api, UnpublishedOwn};
+use distlib_api::{Api, UnprojectedAdds, UnpublishedOwn};
 use distlib_consensus::{MemberProfile, MembershipEvent};
 use distlib_core::{
     Config, ContentHash, CoreMember, DataDir, FileRecord, GroupSettings, Item, ItemId, MemberId,
@@ -235,6 +235,7 @@ pub fn api(runtime: &Runtime, key: &SecretKey) -> Api {
         storage: runtime.storage().clone(),
         collections: runtime.collections(),
         unpublished_own: UnpublishedOwn::default(),
+        unprojected_adds: UnprojectedAdds::default(),
     }
 }
 

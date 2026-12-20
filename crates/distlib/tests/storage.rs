@@ -131,6 +131,68 @@ async fn an_add_that_would_grow_own_past_the_limit_is_refused() {
     runtime.shutdown().await;
 }
 
+/// Adds admitted at once count each other (#310's finding 3): four of 400
+/// bytes under a limit of 1,000, and exactly two are kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn adds_at_once_count_each_other_against_the_limit() {
+    init_logging();
+    let dir = TempDir::new().unwrap();
+    let (runtime, api) = founded_alone(dir.path(), 1_000).await;
+
+    let mut adds = tokio::task::JoinSet::new();
+    for seed in 1..=4 {
+        let (api, dir) = (api.clone(), dir.path().to_owned());
+        adds.spawn(async move { add_a_file(&api, &dir, seed, 400).await });
+    }
+    let added = adds.join_all().await;
+
+    assert_eq!(
+        added.iter().filter(|added| added.is_ok()).count(),
+        2,
+        "{added:?}"
+    );
+    assert_eq!(storage(&api).await["own_bytes"], 800);
+    runtime.shutdown().await;
+}
+
+/// An add counts a custody fetch on its way (#310's finding 3): with 600
+/// bytes of custody admitted and none of it here yet, 600 more of own would
+/// go past a limit of 1,000.
+#[tokio::test]
+async fn an_add_counts_custody_on_its_way() {
+    init_logging();
+    let dir = TempDir::new().unwrap();
+    let (runtime, api) = founded_alone(dir.path(), 1_000).await;
+    let storage = storage_of(&runtime, dir.path(), 1_000, 0);
+    let api = Api {
+        storage: storage.clone(),
+        ..api
+    };
+    let blobs = runtime.blobs();
+    // Tagged before room is made, as custody does.
+    blobs
+        .keep(KeepReason::Custody, item(1), blob(1))
+        .await
+        .unwrap();
+    let (room, fetching) = storage
+        .make_room_if_it_fits(item(1), [(blob(1), 600)])
+        .await
+        .unwrap();
+    assert_eq!(room, Room::Made);
+
+    let refused = add_a_file(&api, dir.path(), 2, 600).await.unwrap_err();
+    assert!(refused.contains("storage limit of 1000 bytes"), "{refused}");
+
+    // The fetch fails and custody lets go: there is room again.
+    drop(fetching);
+    blobs
+        .release(KeepReason::Custody, item(1), blob(1))
+        .await
+        .unwrap();
+    add_a_file(&api, dir.path(), 2, 600).await.unwrap();
+    runtime.shutdown().await;
+}
+
 /// Fetches admitted together count each other before any of their bytes
 /// arrive (C51), a blob two of them want once, and one that has ended counts
 /// no more and wakes custody that came up short meanwhile.
@@ -192,9 +254,12 @@ async fn what_would_leave_the_volume_short_is_refused() {
     // writes to this volume meanwhile.
     let most = fs4::available_space(dir.path()).unwrap() / 5 * 3;
 
-    let (_, first) = storage.make_room(item(1), [(blob(1), most)]).await.unwrap();
+    let (_, first) = storage
+        .make_room(item(1), KeepReason::Cache, [(blob(1), most)])
+        .await
+        .unwrap();
     let refused = storage
-        .make_room(item(2), [(blob(2), most)])
+        .make_room(item(2), KeepReason::Cache, [(blob(2), most)])
         .await
         .unwrap_err();
     assert!(matches!(refused, StorageError::NoSpace { .. }), "{refused}");
@@ -203,7 +268,11 @@ async fn what_would_leave_the_volume_short_is_refused() {
     // Sizes that add up past what a u64 holds do not wrap around to fit.
     let half = u64::MAX / 2 + 1;
     let refused = storage
-        .make_room(item(3), [(blob(3), half), (blob(4), half)])
+        .make_room(
+            item(3),
+            KeepReason::Cache,
+            [(blob(3), half), (blob(4), half)],
+        )
         .await
         .unwrap_err();
     assert!(matches!(refused, StorageError::NoSpace { .. }), "{refused}");
@@ -213,7 +282,9 @@ async fn what_would_leave_the_volume_short_is_refused() {
         .kept_for(KeepReason::Own, own)
         .await
         .unwrap();
-    let admitted = storage.make_room(own, [(here[0], u64::MAX)]).await;
+    let admitted = storage
+        .make_room(own, KeepReason::Cache, [(here[0], u64::MAX)])
+        .await;
     assert!(
         admitted.is_ok(),
         "a file already here writes nothing: {admitted:?}"
@@ -221,9 +292,16 @@ async fn what_would_leave_the_volume_short_is_refused() {
 
     drop(first);
     let importing = storage.reserve_for_file(most).await.unwrap();
-    assert!(storage.make_room(item(2), [(blob(2), most)]).await.is_err());
+    assert!(
+        storage
+            .make_room(item(2), KeepReason::Cache, [(blob(2), most)])
+            .await
+            .is_err()
+    );
     drop(importing);
-    let admitted = storage.make_room(item(2), [(blob(2), most)]).await;
+    let admitted = storage
+        .make_room(item(2), KeepReason::Cache, [(blob(2), most)])
+        .await;
     assert!(admitted.is_ok(), "{admitted:?}");
 
     runtime.shutdown().await;
