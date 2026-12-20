@@ -45,7 +45,13 @@ from a backup: see [below](#a-core-node-lost-or-damaged).
 1. **Make sure the original is not running**, anywhere. Two nodes from one data directory are one
    member twice.
 2. Stop the node if it runs, and put the backup in place of its data directory, with the account
-   that runs distlib owning it.
+   that runs distlib owning it:
+
+   ```sh
+   mv /var/lib/distlib /var/lib/distlib.old   # if there is one; delete it once the node runs
+   mkdir /var/lib/distlib && tar xzf distlib-<date>.tgz -C /var/lib/distlib
+   chown -R distlib: /var/lib/distlib
+   ```
 3. Start it. `distlib status` shows the same member id.
 
 A backup is behind the group by however old it is. The node catches up on its own: the
@@ -155,4 +161,10 @@ lost. A copy whose file is gone is found by the checks and repaired.
 On `v0.1.0-rc.2`, in a 10-member Docker group (`bench/harness.py --drill`, 6h-2): restoring a
 member that does not vote from a backup, after its start was refused for a newer and an
 unreadable format; a core node replaced, after one was started on an older `raft.redb`;
-catalogue loss with and without peers. Not yet run by hand on a new host.
+catalogue loss with and without peers.
+
+By hand, with the commands above, on fresh Ubuntu 24.04 containers standing in for new hosts
+(6h-2): a group founded on `v0.1.0-rc.1` from the release archives; a member that does not vote
+backed up, upgraded to `v0.1.0-rc.2` and rolled back; every member upgraded one at a time; that
+member's backup restored on another host; catalogue loss with peers; a lost core node replaced.
+Not run: the systemd unit, Windows, and members behind NAT or reached through relays.

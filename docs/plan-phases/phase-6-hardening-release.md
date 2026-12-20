@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed (#263), 6f-1b (#264), 6f-2 (#265), 6f-3 (#267), 6g-1 (#268), 6g-2 (#269), 6g-3 (#270), 6g-4 (#271), 6g-5 (#272), 6g-6a (#275), 6g-6b (#276), 6h-1 and 6g-7a (#281), 6g-7b (#285), 6g-7c (#286, #287), 6g-7d (#288), 6g-8a (#289), 6g-8b1 (#290), 6g-8b2 (#291), 6g-8c (#292), 6g-8d (#293), 6g-8e (#294), 6g-8f (#295), 6g-8g1 (#296), 6g-8g2 (#297), 6g-8g3 (#298), 6g-8h (#299), the memory target relaxed (#300), 6g-8i1 (#301), 6g-8i2 (#302), 6g-8i3 (#303), 6g-8j (#304), 6g-8k (#305), rc.2, 6h-2's drills.** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed (#263), 6f-1b (#264), 6f-2 (#265), 6f-3 (#267), 6g-1 (#268), 6g-2 (#269), 6g-3 (#270), 6g-4 (#271), 6g-5 (#272), 6g-6a (#275), 6g-6b (#276), 6h-1 and 6g-7a (#281), 6g-7b (#285), 6g-7c (#286, #287), 6g-7d (#288), 6g-8a (#289), 6g-8b1 (#290), 6g-8b2 (#291), 6g-8c (#292), 6g-8d (#293), 6g-8e (#294), 6g-8f (#295), 6g-8g1 (#296), 6g-8g2 (#297), 6g-8g3 (#298), 6g-8h (#299), the memory target relaxed (#300), 6g-8i1 (#301), 6g-8i2 (#302), 6g-8i3 (#303), 6g-8j (#304), 6g-8k (#305), rc.2, 6h-2's drills (#307), 6h-2b.** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -752,7 +752,18 @@ to what the numbers show (P6-41): restarted on 100k items with `MALLOC_ARENA_MAX
     turn (all three of one file, one after another): all 15 repaired before the hour ended,
     12 garbage collections on every node, 565 items.
 
-  Still to do: the runbook on a new host, and the results attached to #242.
+  Results on #242. *The runbook by hand* (6h-2b, P6-46): on fresh Ubuntu 24.04 containers, no
+  checkout, the release archives from GitHub, every command as the docs give it. Three founders
+  founded on `v0.1.0-rc.1`; a fourth member backed up, upgraded to rc.2, rolled back from its
+  backup (same identity, caught up with an item added meanwhile), then every member upgraded one
+  at a time; its backup restored on another host (caught up in 4 s); catalogue loss with peers
+  (4 s, its media files kept); a core node lost for good and replaced (core set: 2 approvals;
+  core remove: 3, every voter still up; expel), its copies placed again in 15 s. What the docs
+  missed: `init`'s config has a `[net]` already, so founding.md's block is an edit, not an
+  addition; the restore had no command. Both fixed. A founding with `min_pledge_bytes` below
+  `weight_step_bytes` let every pledge under one step weigh nothing, nothing placed and no
+  warning: refused from 6h-2c (Ivan). `distlib ping` cannot run beside a node on a pinned port
+  (C71). Not run: the systemd unit, Windows, NAT and relays.
 
 ---
 
@@ -765,6 +776,7 @@ to what the numbers show (P6-41): restarted on 100k items with `MALLOC_ARENA_MAX
 | **C68** | **A healed partition can wait for the ten-minute backstop.** Each side's gossip neighbours are its own members, so nothing starts a round across the cut until the catalogue offers every peer again; 490 s at 9 members, 43 s at 24 (6f-1b). | **A later version** (Ivan): ten minutes stands for v1, a sync started when a member comes back online is the candidate. |
 | **C69** | **A member can miss every broadcast until the ten-minute backstop.** When a membership change makes every node offer all its peers at once, a gossip neighbour can end up one-sided: the member keeps a neighbour that has dropped it, hears nothing, and catches up only when a backstop offer joins it again. At 24 members a 200-book import reached every node after 574 s in three runs of nine, 13–15 s in the rest (6f-3; explained with debug logs after 6g-6). | **A later version** (Ivan, P6-24): ten minutes stands for v1. The candidate: each node syncs with one random member about once a minute, which also joins it to that member's gossip. |
 | **C70** | **A core node restored from a backup may break Raft.** Its `raft.redb` holds its log and vote; an older copy can let it vote twice in one term, and a log shorter than the leader knows it acknowledged tripped openraft's log-reversion assertion, panicking the leader's Raft while its node ran on (reproduced 3 of 3 after 6g-6b). | **Half done** (Ivan, P6-25): `loosen-follower-log-revert` makes the leader send the log again, and a node whose Raft stops exits with status 75 to be restarted. The double vote stays open past v1; the runbook forbids restoring a core node, and 6h-2's lost-voter drill tries it. |
+| **C71** | **`distlib ping` cannot run beside its own node on a pinned port.** It opens an endpoint from the node's config, binds the same port, and fails with `Address already in use`; founding.md pins the port on every core node (6h-2b). | **A later version** (Ivan): ping binds a port the OS chooses. The runbook does not use it. |
 
 ## Verification
 
