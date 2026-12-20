@@ -65,7 +65,8 @@ item's copies that one failure takes together. Give each member its own host and
    [README](../README.md#docker)).
 2. **Create the identity:** `distlib init`. The key is in `<data-dir>/keys/node.key`; anyone who
    has that file is this member. Back up the whole data directory, not just the key.
-3. **Pin the port** in `<data-dir>/config.toml`, and let it through the firewall as UDP:
+3. **Pin the port**: in `<data-dir>/config.toml`, change `bind_addr_v4` in the `[net]` section
+   `init` wrote (a second `[net]` is refused), and let it through the firewall as UDP:
 
    ```toml
    [net]
