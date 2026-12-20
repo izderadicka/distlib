@@ -48,6 +48,7 @@ from a backup: see [below](#a-core-node-lost-or-damaged).
    that runs distlib owning it:
 
    ```sh
+   mv /var/lib/distlib /var/lib/distlib.old   # if there is one; delete it once the node runs
    mkdir /var/lib/distlib && tar xzf distlib-<date>.tgz -C /var/lib/distlib
    chown -R distlib: /var/lib/distlib
    ```
