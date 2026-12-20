@@ -495,19 +495,33 @@ impl ReadModelWriter {
     }
 
     /// The last clean stop's record, if this start can go on from it: the
-    /// same build, members that change no row, and a search index that was
-    /// kept.
+    /// same build, members that change no row, a search index that was
+    /// kept, and a file still kept for every item it held.
     async fn can_go_on_from(&self, last_stop: Option<CleanStop>) -> Option<CleanStop> {
         let clean_stop = last_stop?;
         let kept = clean_stop.build == BUILD
             && !self.index.opened_empty()
-            && !self.rows_change_with_members(&clean_stop.members).await;
+            && !self.rows_change_with_members(&clean_stop.members).await
+            && self.still_holds(&clean_stop.held).await;
         if !kept {
             tracing::info!(
-                "the build, the members or the search index changed since the last clean stop; replaying"
+                "the build, the members, the search index or the blob store changed since the last clean stop; replaying"
             );
         }
         kept.then_some(clean_stop)
+    }
+
+    /// Whether the blob store still keeps a file for each of `held`. One
+    /// that cannot say is taken not to.
+    async fn still_holds(&self, held: &BTreeSet<ItemId>) -> bool {
+        self.catalogue
+            .holdings()
+            .all_still_kept(held)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not tell whether the blob store keeps what was held; replaying");
+                false
+            })
     }
 
     /// Takes `current` as the members, and replays if that changes a row.
