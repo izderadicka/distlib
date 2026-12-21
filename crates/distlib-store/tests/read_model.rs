@@ -20,7 +20,7 @@
 #![allow(clippy::too_many_lines)] // a test is a scenario, read top to bottom
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     time::{Duration, UNIX_EPOCH},
 };
 
@@ -256,6 +256,31 @@ proptest! {
             store.upsert_item(stored.clone()).await.expect("the item is written");
             let read = store.item(id).await.expect("the item is read");
             prop_assert_eq!(read, Some(stored));
+            Ok(())
+        })?;
+    }
+
+    /// Of the ids asked about, the projected ones are those written, and no
+    /// other (#310).
+    #[test]
+    fn the_projected_of_those_asked_about_are_those_written(
+        items in distinct_items(0..5),
+        others in prop::collection::vec(item_id(), 0..5),
+    ) {
+        runtime().block_on(async {
+            let store = empty().await;
+            let mut asked = others.clone();
+            let mut written = BTreeSet::new();
+            for (index, stored) in items.into_iter().enumerate() {
+                let id = stored.item.id;
+                asked.push(id);
+                // Every other one written, so some asked about are not.
+                if index % 2 == 0 {
+                    store.upsert_item(stored).await.expect("the item is written");
+                    written.insert(id);
+                }
+            }
+            prop_assert_eq!(store.projected(asked).await.expect("read"), written);
             Ok(())
         })?;
     }

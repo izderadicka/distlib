@@ -544,17 +544,19 @@ impl Store {
     }
 
     /// Which of `items` the read model has, in one read.
+    ///
+    /// One statement for any number of them: their ids go in as one JSON
+    /// array, which SQLite's limit on bound variables does not reach.
     pub async fn projected(&self, items: Vec<ItemId>) -> Result<BTreeSet<ItemId>> {
+        let ids = serde_json::to_string(&items.iter().map(ToString::to_string).collect::<Vec<_>>())
+            .expect("a list of strings is JSON");
         self.read(move |conn| {
-            let mut statement =
-                conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM items WHERE id = ?1)")?;
-            let mut projected = BTreeSet::new();
-            for item in items {
-                if statement.query_row(params![item.to_string()], |row| row.get(0))? {
-                    projected.insert(item);
-                }
-            }
-            Ok(projected)
+            let mut statement = conn.prepare_cached(
+                "SELECT id FROM items WHERE id IN (SELECT value FROM json_each(?1))",
+            )?;
+            statement
+                .query_map(params![ids], |row| identifier(row, 0, "id"))?
+                .collect()
         })
         .await
     }
