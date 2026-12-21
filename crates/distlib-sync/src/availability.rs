@@ -152,10 +152,14 @@ impl Holdings {
         Ok(kept)
     }
 
-    /// Whether every one of `items` still has a file kept for it: what a
-    /// clean stop left held, against a blob store that may have been lost,
-    /// or put back from an older copy, since (#310). One listing of the tags.
-    pub async fn all_still_kept(&self, items: &BTreeSet<ItemId>) -> Result<bool> {
+    /// Whether every one of `files`, each a file of an item, is still kept
+    /// for that item by a tag that points at it: what a clean stop left held,
+    /// against a blob store that may have been lost, or put back from an
+    /// older copy, since (#310). One listing of the tags.
+    pub async fn all_files_still_kept(
+        &self,
+        files: &BTreeSet<(ItemId, ContentHash)>,
+    ) -> Result<bool> {
         const DOING: &str = "listed what is kept";
         let mut kept = HashSet::new();
         for reason in KeepReason::ALL {
@@ -167,15 +171,17 @@ impl Holdings {
                 .map_err(SyncError::content(DOING))?;
             while let Some(tag) = tags.next().await {
                 let tag = tag.map_err(SyncError::content(DOING))?;
-                if let Some((item, _)) = std::str::from_utf8(tag.name.as_ref())
+                let named = std::str::from_utf8(tag.name.as_ref())
                     .ok()
-                    .and_then(|name| reason.parse(name))
+                    .and_then(|name| reason.parse(name));
+                if let Some((item, blob)) = named
+                    && blob.as_bytes() == tag.hash.as_bytes()
                 {
-                    kept.insert(item);
+                    kept.insert((item, blob));
                 }
             }
         }
-        Ok(items.iter().all(|item| kept.contains(item)))
+        Ok(files.iter().all(|file| kept.contains(file)))
     }
 
     /// Takes `items` as held without checking them: what a clean stop left
@@ -291,6 +297,50 @@ mod tests {
         changes.borrow_and_update();
         holdings.forget(item.id);
         assert!(!changes.has_changed().unwrap(), "forgotten again: none");
+    }
+
+    /// A clean stop's holdings are still kept only file by file (#310): a
+    /// file kept for another item does not count, nor does a tag whose name
+    /// says one file and points at another.
+    #[tokio::test]
+    async fn every_file_still_kept_is_each_file_kept_for_its_item() {
+        let store = MemStore::new();
+        let holdings = Holdings::new((*store).clone());
+        let [one, two, other] = [b"one".as_slice(), b"two", b"other"];
+        let mut hashes = Vec::new();
+        for content in [one, two, other] {
+            hashes.push(store.add_bytes(content.to_vec()).await.unwrap().hash);
+        }
+        let [one, two, other] = hashes[..] else {
+            unreachable!("three blobs")
+        };
+        let file = |hash: Hash| ContentHash::from_bytes(*hash.as_bytes());
+        let (item, elsewhere) = (ItemId::from_bytes([1; 32]), ItemId::from_bytes([2; 32]));
+        let files = BTreeSet::from([(item, file(one)), (item, file(two))]);
+        let tags = store.tags();
+        tags.set(KeepReason::Cache.tag(item, file(one)), one)
+            .await
+            .unwrap();
+        tags.set(KeepReason::Own.tag(elsewhere, file(two)), two)
+            .await
+            .unwrap();
+        assert!(
+            !holdings.all_files_still_kept(&files).await.unwrap(),
+            "two is kept for another item"
+        );
+
+        tags.set(KeepReason::Custody.tag(item, file(two)), other)
+            .await
+            .unwrap();
+        assert!(
+            !holdings.all_files_still_kept(&files).await.unwrap(),
+            "the tag points elsewhere"
+        );
+
+        tags.set(KeepReason::Custody.tag(item, file(two)), two)
+            .await
+            .unwrap();
+        assert!(holdings.all_files_still_kept(&files).await.unwrap());
     }
 
     /// An item with a file found damaged is held but not announced until

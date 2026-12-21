@@ -35,12 +35,13 @@ use distlib_core::{
 use distlib_custody::ProbeCounts;
 use distlib_sync::RecordedFailure;
 use iroh::SecretKey;
+use iroh_blobs::store::fs::FsStore;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
 mod common;
 use common::{
-    api, config, found_and_settled, init_logging, until, until_projected, until_released,
+    api, config, download, found_and_settled, init_logging, until, until_projected, until_released,
     until_within,
 };
 
@@ -727,6 +728,97 @@ async fn a_node_started_without_its_blob_store_does_not_hold_what_it_held() {
     assert!(!second.runtime.catalogue().holdings().holds(book));
 
     second.runtime.shutdown().await;
+}
+
+/// **A node whose blob store lost one of an item's files since its clean
+/// stop does not hold the item** (#310's finding 1, followed up): a store put
+/// back from an older copy that has the first track and not the second. The
+/// node keeps the item as a download only, so nothing fetches it again.
+///
+/// **Mutation check:** asking only whether each held item has some file
+/// kept, the first track passes for the whole item.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_whose_store_lost_one_file_of_a_held_item_does_not_hold_it() {
+    init_logging();
+    let dir = TempDir::new().unwrap();
+    let probes_off = GroupSettings {
+        probes: false,
+        ..settings()
+    };
+    let [founder, second, third] = three_nodes(dir.path(), &probes_off, PLEDGES).await;
+    let core = [founder.id, second.id, third.id];
+    founder.runtime.catalogue().ready().await;
+    let tracks: Vec<PathBuf> = ["one", "two"]
+        .into_iter()
+        .map(|track| {
+            let file = dir.path().join(format!("{track}.mp3"));
+            std::fs::write(&file, format!("{track}\n").repeat(BOOK / 4)).unwrap();
+            file
+        })
+        .collect();
+    let added = api(&founder.runtime, &founder.key)
+        .call(
+            "library.add",
+            Some(json!({ "kind": "audiobook", "files": tracks, "title": "Two Tracks" })),
+        )
+        .await
+        .unwrap();
+    let book: ItemId = serde_json::from_value(added["item_id"].clone()).unwrap();
+    until_projected(
+        &third.runtime,
+        book,
+        2,
+        "the member keeping it as a download",
+    )
+    .await;
+    let stored = third.runtime.store().item(book).await.unwrap().unwrap();
+    let track_two = stored.item.files["two.mp3"].blob;
+    let downloads = dir.path().join("downloads");
+    std::fs::create_dir_all(&downloads).unwrap();
+    download(&api(&third.runtime, &third.key), book, &downloads).await;
+    until(
+        "the member holds the book",
+        || async { third.runtime.catalogue().holdings().holds(book) },
+        |held| *held,
+    )
+    .await;
+    let (key, thirds_dir) = third.stop().await;
+    // The store as an older copy has it: the second track never kept.
+    let store = FsStore::load(thirds_dir.blobs_dir()).await.unwrap();
+    for reason in KeepReason::ALL {
+        store
+            .tags()
+            .delete(reason.tag(book, track_two))
+            .await
+            .unwrap();
+    }
+    store.shutdown().await.unwrap();
+
+    let third = Node::start(key, &core, thirds_dir).await;
+    // Changes once what the start does is done, replay or not.
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        third.runtime.projection().replays().changed(),
+    )
+    .await
+    .expect("the start's projection finishes")
+    .unwrap();
+    assert!(!third.runtime.catalogue().holdings().holds(book));
+
+    // Downloaded again, the second track is fetched and the book held.
+    let again = dir.path().join("again");
+    std::fs::create_dir_all(&again).unwrap();
+    download(&api(&third.runtime, &third.key), book, &again).await;
+    until(
+        "the member holds the book again",
+        || async { third.runtime.catalogue().holdings().holds(book) },
+        |held| *held,
+    )
+    .await;
+
+    for node in [founder, second, third] {
+        node.runtime.shutdown().await;
+    }
 }
 
 /// **A repair waits for room on the volume** (#280): it writes the copy it

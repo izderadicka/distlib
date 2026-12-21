@@ -82,6 +82,13 @@ use crate::{
     waiting::WaitingForContent,
 };
 
+/// Says so when a start cannot tell whether the blob store keeps what a
+/// clean stop held, which is taken as no.
+fn cannot_tell_what_is_kept(error: &dyn std::error::Error) -> bool {
+    tracing::warn!(%error, "could not tell whether the blob store keeps what was held; replaying");
+    false
+}
+
 /// The build a clean stop was kept by: a start of another one replays.
 const BUILD: &str = env!("CARGO_PKG_VERSION");
 
@@ -496,7 +503,7 @@ impl ReadModelWriter {
 
     /// The last clean stop's record, if this start can go on from it: the
     /// same build, members that change no row, a search index that was
-    /// kept, and a file still kept for every item it held.
+    /// kept, and every file of each item it held still kept.
     async fn can_go_on_from(&self, last_stop: Option<CleanStop>) -> Option<CleanStop> {
         let clean_stop = last_stop?;
         let kept = clean_stop.build == BUILD
@@ -511,17 +518,23 @@ impl ReadModelWriter {
         kept.then_some(clean_stop)
     }
 
-    /// Whether the blob store still keeps a file for each of `held`. One
-    /// that cannot say is taken not to.
+    /// Whether the blob store still keeps every file of each of `held`, as
+    /// the read model lists them. One that cannot say is taken not to.
     async fn still_holds(&self, held: &BTreeSet<ItemId>) -> bool {
+        let files = match self.store.files_of(held.iter().copied().collect()).await {
+            Ok(files) => files,
+            Err(error) => return cannot_tell_what_is_kept(&error),
+        };
+        // An item held with no file listed cannot be checked.
+        let listed: BTreeSet<ItemId> = files.iter().map(|(item, _)| *item).collect();
+        if listed != *held {
+            return false;
+        }
         self.catalogue
             .holdings()
-            .all_still_kept(held)
+            .all_files_still_kept(&files)
             .await
-            .unwrap_or_else(|error| {
-                tracing::warn!(%error, "could not tell whether the blob store keeps what was held; replaying");
-                false
-            })
+            .unwrap_or_else(|error| cannot_tell_what_is_kept(&error))
     }
 
     /// Takes `current` as the members, and replays if that changes a row.
