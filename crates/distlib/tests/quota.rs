@@ -125,6 +125,35 @@ async fn what_a_member_added_is_warned_then_refused_until_its_pledge_covers_it()
     runtime.shutdown().await;
 }
 
+/// Adds count each other against the pledge before the read model has them
+/// (#310's finding 3): with a pledge of 100, one add of 60 is warned, and two
+/// at once would be 120, refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn adds_at_once_count_each_other_against_the_pledge() {
+    init_logging();
+    let dir = TempDir::new().unwrap();
+    let (runtime, api) = founded_alone(dir.path(), 100).await;
+
+    let mut adds = tokio::task::JoinSet::new();
+    for seed in 1..=2 {
+        let (api, dir) = (api.clone(), dir.path().to_owned());
+        adds.spawn(async move { add_a_file(&api, &dir, seed, 60).await });
+    }
+    let added = adds.join_all().await;
+
+    assert_eq!(
+        added.iter().filter(|added| added.is_ok()).count(),
+        1,
+        "{added:?}"
+    );
+    let refused = added.iter().find_map(|added| added.as_ref().err()).unwrap();
+    assert!(
+        refused.contains("a pledge of 240 bytes would be enough"),
+        "{refused}"
+    );
+    runtime.shutdown().await;
+}
+
 /// An add that writes no file list adds nothing to the requirement, so it
 /// is neither refused nor counted twice.
 #[tokio::test]

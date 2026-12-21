@@ -16,7 +16,7 @@ use std::{
 };
 
 use distlib_api::{
-    Api, Client, Server, UnpublishedOwn, serve,
+    Api, Client, Server, UnprojectedAdds, UnpublishedOwn, serve,
     tasks::{Downloaded, Outcome, Source, TaskState, Tasks},
     uploads::Uploads,
 };
@@ -367,6 +367,7 @@ impl Harness {
                 storage,
                 collections: tokio::sync::watch::channel(None).1,
                 unpublished_own: UnpublishedOwn::default(),
+                unprojected_adds: UnprojectedAdds::default(),
             },
             SecretString::from(token.clone()),
         )
@@ -566,6 +567,7 @@ impl Harness {
                 storage,
                 collections: tokio::sync::watch::channel(None).1,
                 unpublished_own: UnpublishedOwn::default(),
+                unprojected_adds: UnprojectedAdds::default(),
             },
             SecretString::from(token.clone()),
         )

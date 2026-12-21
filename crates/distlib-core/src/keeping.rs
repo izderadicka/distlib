@@ -7,7 +7,7 @@
 //! them is released.
 
 use std::{
-    collections::{HashMap, HashSet, hash_map::Entry},
+    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
     str::FromStr,
 };
 
@@ -153,18 +153,20 @@ impl KeptBlobs {
         usage
     }
 
-    /// How many bytes keeping `blobs` as this node's own adds to what stays
-    /// when space is short: the blobs not kept for a mandatory reason already.
+    /// How many bytes keeping `blobs` for a mandatory reason adds to what
+    /// stays when space is short: the blobs not counted there yet, not kept
+    /// for a mandatory reason or kept before any of their bytes arrived.
     /// Each blob is named once, as in an item's files.
     pub fn mandatory_growth(&self, blobs: impl IntoIterator<Item = (ContentHash, u64)>) -> u64 {
         blobs
             .into_iter()
             .filter(|(blob, _)| {
-                !self
-                    .0
-                    .get(blob)
-                    .and_then(KeptBlob::strongest_reason)
-                    .is_some_and(KeepReason::is_mandatory)
+                !self.0.get(blob).is_some_and(|kept| {
+                    kept.bytes > 0
+                        && kept
+                            .strongest_reason()
+                            .is_some_and(KeepReason::is_mandatory)
+                })
             })
             .map(|(_, bytes)| bytes)
             .sum()
@@ -180,16 +182,18 @@ impl KeptBlobs {
             .sum()
     }
 
-    /// The cached items to let go of for `needed` more bytes to fit under
-    /// `limit`, the lowest `first_to_go` first, and no more than that takes.
+    /// The cached items to let go of for `arriving`, the blobs about to be
+    /// kept with their sizes, to fit under `limit`, the lowest `first_to_go`
+    /// first, and no more than that takes.
     ///
     /// Never `keeping`, the item room is made for, nor an item also kept for
     /// a mandatory reason, which frees nothing. Ties go by item id. A blob two
-    /// items share is freed only with the last of them.
+    /// items share is freed only with the last of them, and one arriving
+    /// never: it is about to be kept again (#310).
     pub fn evictions<Order: Ord>(
         &self,
         keeping: ItemId,
-        needed: u64,
+        arriving: &BTreeMap<ContentHash, u64>,
         limit: u64,
         first_to_go: impl Fn(ItemId) -> Order,
     ) -> Evictions {
@@ -216,6 +220,7 @@ impl KeptBlobs {
             .iter()
             .map(|(blob, kept)| (*blob, kept.tags.len()))
             .collect();
+        let needed = self.uncounted_bytes(arriving.iter().map(|(blob, bytes)| (*blob, *bytes)));
         let mut total = self.usage().total_bytes() + needed;
         let mut items = Vec::new();
         for (_, item) in candidates {
@@ -227,7 +232,7 @@ impl KeptBlobs {
                     .get_mut(blob)
                     .expect("every cached blob is one of the kept");
                 *left -= 1;
-                if *left == 0 {
+                if *left == 0 && !arriving.contains_key(blob) {
                     total -= self.0[blob].bytes;
                 }
             }
@@ -351,16 +356,22 @@ mod tests {
     }
 
     #[test]
-    fn only_blobs_not_yet_own_or_custody_grow_what_is_mandatory() {
+    fn only_blobs_not_yet_counted_as_own_or_custody_grow_what_is_mandatory() {
         let mut kept = KeptBlobs::default();
         kept.add(KeepReason::Own, item(1), blob(1), 100);
         kept.add(KeepReason::Custody, item(2), blob(2), 20);
         kept.add(KeepReason::Cache, item(3), blob(3), 3);
+        kept.add(KeepReason::Custody, item(5), blob(5), 0);
         assert_eq!(kept.mandatory_growth([(blob(1), 100), (blob(2), 20)]), 0);
         assert_eq!(
             kept.mandatory_growth([(blob(1), 100), (blob(3), 3), (blob(4), 4)]),
             7,
             "a cached blob becomes mandatory, a new one is new"
+        );
+        assert_eq!(
+            kept.mandatory_growth([(blob(5), 50)]),
+            50,
+            "custody still to arrive counts nothing yet"
         );
     }
 
@@ -391,7 +402,7 @@ mod tests {
             4 => at(100),
             _ => None,
         };
-        let plan = kept.evictions(item(9), 0, 25, last_used);
+        let plan = kept.evictions(item(9), &BTreeMap::new(), 25, last_used);
         assert_eq!(
             plan,
             Evictions {
@@ -399,9 +410,14 @@ mod tests {
                 short_by: 0,
             }
         );
-        let plan = kept.evictions(item(9), 10, 25, last_used);
+        let new = BTreeMap::from([(blob(9), 10)]);
+        let plan = kept.evictions(item(9), &new, 25, last_used);
         assert_eq!(plan.items, [item(1), item(2), item(4)]);
-        assert_eq!(kept.evictions(item(9), 0, 40, last_used).items, []);
+        assert_eq!(
+            kept.evictions(item(9), &BTreeMap::new(), 40, last_used)
+                .items,
+            []
+        );
     }
 
     #[test]
@@ -414,7 +430,7 @@ mod tests {
         kept.add(KeepReason::Custody, item(2), blob(2), 10);
         kept.add(KeepReason::Cache, item(3), blob(3), 10);
         kept.add(KeepReason::Cache, item(4), blob(4), 10);
-        let plan = kept.evictions(item(3), 15, 20, |_| ());
+        let plan = kept.evictions(item(3), &BTreeMap::from([(blob(9), 15)]), 20, |_| ());
         assert_eq!(
             plan,
             Evictions {
@@ -431,7 +447,29 @@ mod tests {
         kept.add(KeepReason::Cache, item(1), blob(1), 10);
         kept.add(KeepReason::Cache, item(2), blob(1), 10);
         kept.add(KeepReason::Cache, item(3), blob(3), 10);
-        let plan = kept.evictions(item(9), 0, 10, |id| at(u64::from(id.as_bytes()[0])));
+        let plan = kept.evictions(item(9), &BTreeMap::new(), 10, |id| {
+            at(u64::from(id.as_bytes()[0]))
+        });
         assert_eq!(plan.items, [item(1), item(2)], "item 1 alone frees nothing");
+    }
+
+    /// #310: an add that keeps a cached item's blob again frees nothing by
+    /// evicting that item, so the other cached item goes as well.
+    #[test]
+    fn a_blob_arriving_is_never_freed_by_evicting_an_item_that_caches_it() {
+        let mut kept = KeptBlobs::default();
+        kept.add(KeepReason::Cache, item(1), blob(1), 600);
+        kept.add(KeepReason::Cache, item(3), blob(3), 400);
+        let arriving = BTreeMap::from([(blob(1), 600), (blob(2), 300)]);
+        let plan = kept.evictions(item(2), &arriving, 1_000, |id| {
+            at(u64::from(id.as_bytes()[0]))
+        });
+        assert_eq!(
+            plan,
+            Evictions {
+                items: vec![item(1), item(3)],
+                short_by: 0,
+            }
+        );
     }
 }

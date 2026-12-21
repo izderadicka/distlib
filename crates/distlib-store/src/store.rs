@@ -543,6 +543,24 @@ impl Store {
         .await
     }
 
+    /// Which of `items` the read model has, in one read.
+    ///
+    /// One statement for any number of them: their ids go in as one JSON
+    /// array, which SQLite's limit on bound variables does not reach.
+    pub async fn projected(&self, items: Vec<ItemId>) -> Result<BTreeSet<ItemId>> {
+        let ids = serde_json::to_string(&items.iter().map(ToString::to_string).collect::<Vec<_>>())
+            .expect("a list of strings is JSON");
+        self.read(move |conn| {
+            let mut statement = conn.prepare_cached(
+                "SELECT id FROM items WHERE id IN (SELECT value FROM json_each(?1))",
+            )?;
+            statement
+                .query_map(params![ids], |row| identifier(row, 0, "id"))?
+                .collect()
+        })
+        .await
+    }
+
     /// Every item as custody sees it, as [`StoredItem::custody_item`] would
     /// give it, without reading the rest of each item.
     pub async fn custody_items(&self) -> Result<Vec<CustodyItem>> {

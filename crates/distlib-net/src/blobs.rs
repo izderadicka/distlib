@@ -63,7 +63,7 @@ use iroh_blobs::{
 };
 use tokio::{
     io::AsyncWriteExt as _,
-    sync::{Semaphore, mpsc},
+    sync::{MappedMutexGuard, MutexGuard, Semaphore, mpsc},
 };
 
 use crate::{
@@ -364,6 +364,22 @@ impl Blobs {
     /// [`Self::kept_blobs`] has them; `None` until [`Self::count_kept`] is
     /// done.
     pub async fn usage(&self) -> Result<Option<StorageUse>> {
+        Ok(self.counted().await?.map(|kept| kept.usage()))
+    }
+
+    /// `read` of what is kept: of the count once [`Self::count_kept`] is
+    /// done, and of [`Self::kept_blobs`]' walk of every tag until then, the
+    /// walk #310 found taking a third of a second at 2,000 blobs.
+    pub async fn read_kept<T>(&self, read: impl FnOnce(&KeptBlobs) -> T) -> Result<T> {
+        if let Some(kept) = self.counted().await? {
+            return Ok(read(&kept));
+        }
+        Ok(read(&self.kept_blobs().await?))
+    }
+
+    /// The count, the blobs being fetched sized as they are now; `None`
+    /// until [`Self::count_kept`] is done.
+    async fn counted(&self) -> Result<Option<MappedMutexGuard<'_, KeptBlobs>>> {
         let fetching: Vec<ContentHash> = self
             .count
             .fetching
@@ -372,14 +388,17 @@ impl Blobs {
             .keys()
             .copied()
             .collect();
-        let mut counting = self.count.kept.lock().await;
-        let Counting::Counted(kept) = &mut *counting else {
+        let counting = self.count.kept.lock().await;
+        let Ok(mut kept) = MutexGuard::try_map(counting, |counting| match counting {
+            Counting::Counted(kept) => Some(kept),
+            Counting::NotYet { .. } => None,
+        }) else {
             return Ok(None);
         };
         for blob in fetching {
             kept.resize(blob, self.kept_size(blob).await?);
         }
-        Ok(Some(kept.usage()))
+        Ok(Some(kept))
     }
 
     /// Keeps `hash`, one of `item`'s blobs, for `reason`, until that reason
