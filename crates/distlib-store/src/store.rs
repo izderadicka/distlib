@@ -561,6 +561,25 @@ impl Store {
         .await
     }
 
+    /// The files of `items`, each blob of an item once, in one read as
+    /// [`Self::projected`] does it.
+    pub async fn files_of(&self, items: Vec<ItemId>) -> Result<BTreeSet<(ItemId, ContentHash)>> {
+        let ids = serde_json::to_string(&items.iter().map(ToString::to_string).collect::<Vec<_>>())
+            .expect("a list of strings is JSON");
+        self.read(move |conn| {
+            let mut statement = conn.prepare_cached(
+                "SELECT DISTINCT item, blob FROM item_files \
+                 WHERE item IN (SELECT value FROM json_each(?1))",
+            )?;
+            statement
+                .query_map(params![ids], |row| {
+                    Ok((identifier(row, 0, "item")?, identifier(row, 1, "blob")?))
+                })?
+                .collect()
+        })
+        .await
+    }
+
     /// Every item as custody sees it, as [`StoredItem::custody_item`] would
     /// give it, without reading the rest of each item.
     pub async fn custody_items(&self) -> Result<Vec<CustodyItem>> {

@@ -285,6 +285,32 @@ proptest! {
         })?;
     }
 
+    /// The files of the items asked about are each blob of each of them that
+    /// is written, once, and none of another item's.
+    #[test]
+    fn the_files_of_those_asked_about_are_their_blobs(
+        items in distinct_items(0..5),
+        others in prop::collection::vec(item_id(), 0..3),
+    ) {
+        runtime().block_on(async {
+            let store = empty().await;
+            let mut asked = others.clone();
+            let mut expected = BTreeSet::new();
+            for (index, stored) in items.into_iter().enumerate() {
+                // Every other one asked about, so some written are not.
+                if index % 2 == 0 {
+                    asked.push(stored.item.id);
+                    expected.extend(
+                        stored.item.files.values().map(|file| (stored.item.id, file.blob)),
+                    );
+                }
+                store.upsert_item(stored).await.expect("the item is written");
+            }
+            prop_assert_eq!(store.files_of(asked).await.expect("read"), expected);
+            Ok(())
+        })?;
+    }
+
     /// Custody's narrow read of every item says what each whole item says.
     #[test]
     fn custody_items_are_what_each_stored_item_says(items in distinct_items(0..5)) {
