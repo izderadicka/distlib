@@ -1,6 +1,6 @@
 # distlib
 
-** DISCLAIMER: This project was created by AI under my supervision - I reviewed PRs - for Rust more thoroughly, for UI only lightly ** 
+** DISCLAIMER: This project was created by AI under my supervision as learning exercise of using AI for complex project. Though it's somehow working IT'S NOT READY FOR PRODUCTION (and probably never will be) ** 
 
 A distributed media library for a closed, trusted group — a handful of people who
 already know each other sharing books, audiobooks and video, with no central server
@@ -64,9 +64,9 @@ Primary goal of this project was to test AI coding agents on bit more complex pr
 AI usage:
 - Architecture and planning -  (Opus and Fable models)
 - Coding - Clause Code - with Opus (staring with 4.8, now 5.5) mostly
-- PR reviews - Google Jules - free tier (sometime failed due to low limits)
+- PR reviews - Google Jules initially, later Codex
 
-As this my learning project I planned project with smaller steps - each one was PR, which I reviewed and sometimes commented and requested changes.   
+As this my learning project I planned project with smaller steps - each one was PR, which I tried to review and sometimes commented and requested changes. Have to admit that as project grow bigger my ability to review PRs significantly decreased - at the end I had to trust model - my comments we're occasional -  rather some small code inefficiencies, rather then overall logic.    
 
 ## Build
 
