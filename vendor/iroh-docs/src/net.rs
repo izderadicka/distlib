@@ -2,7 +2,10 @@
 
 use std::future::Future;
 
-use iroh::{Endpoint, EndpointAddr, PublicKey};
+use iroh::{
+    endpoint::{ReadToEndError, RecvStream},
+    Endpoint, EndpointAddr, PublicKey,
+};
 use n0_future::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, error_span, trace, Instrument};
@@ -18,6 +21,20 @@ use crate::{
 pub const ALPN: &[u8] = b"/iroh-sync/1";
 
 mod codec;
+
+/// distlib patch: waits until the peer has finished its stream, an error if it
+/// sends anything more.
+///
+/// The side that sent the round's last message has already read to the end.
+/// `read_to_end(0)`, which upstream calls here, fails on such a stream since
+/// noq 1.5, and a round that worked was reported failed; `read` answers that
+/// it is finished.
+async fn expect_end_of_stream(recv_stream: &mut RecvStream) -> Result<(), ReadToEndError> {
+    match recv_stream.read(&mut [0]).await? {
+        None => Ok(()),
+        Some(_) => Err(ReadToEndError::TooLong),
+    }
+}
 
 /// Connect to a peer and sync a replica
 pub async fn connect_and_sync(
@@ -45,8 +62,8 @@ pub async fn connect_and_sync(
 
     send_stream.finish().map_err(ConnectError::close)?;
     send_stream.stopped().await.map_err(ConnectError::close)?;
-    recv_stream
-        .read_to_end(0)
+    // distlib patch: see `expect_end_of_stream`.
+    expect_end_of_stream(&mut recv_stream)
         .await
         .map_err(ConnectError::close)?;
 
@@ -148,8 +165,8 @@ where
         .stopped()
         .await
         .map_err(|error| AcceptError::close(peer, namespace, error))?;
-    recv_stream
-        .read_to_end(0)
+    // distlib patch: see `expect_end_of_stream`.
+    expect_end_of_stream(&mut recv_stream)
         .await
         .map_err(|error| AcceptError::close(peer, namespace, error))?;
 

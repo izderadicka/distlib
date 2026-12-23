@@ -172,14 +172,12 @@ async fn a_peers_values_are_answered_with_only_what_it_lacks_or_holds_older() {
 
 /// A docs node on loopback: blobs, gossip and docs behind one router, as the
 /// catalogue runs them.
-#[cfg(feature = "slow-tests")]
 struct DocsNode {
     router: iroh::protocol::Router,
     docs: iroh_docs::protocol::Docs,
     _blobs: iroh_blobs::store::mem::MemStore,
 }
 
-#[cfg(feature = "slow-tests")]
 impl DocsNode {
     async fn spawn() -> Self {
         use iroh::endpoint::{RelayMode, presets};
@@ -223,6 +221,80 @@ impl DocsNode {
                 .map(iroh::TransportAddr::Ip),
         )
     }
+}
+
+/// **A sync round that worked is reported as one by both sides.** The side that
+/// sends a round's last message reads on to the end of the stream, and iroh-docs
+/// 0.101 then waits for that end again, which noq 1.5 answers with an error: one
+/// side of every round reported it failed, and told its neighbours nothing of
+/// what it had received. `vendor/iroh-docs` takes a finished stream as finished.
+///
+/// With nothing to exchange the dialer sends last; with an entry only the
+/// other side holds, the accepting side does.
+#[tokio::test]
+async fn both_sides_of_a_sync_round_report_success() {
+    for accepting_side_holds_an_entry in [false, true] {
+        let (accepted, dialed) = first_round_of_two_nodes(accepting_side_holds_an_entry).await;
+        assert!(accepted.result.is_ok(), "{accepted:?}");
+        assert!(dialed.result.is_ok(), "{dialed:?}");
+    }
+}
+
+/// How each side reports the first round between two new nodes: the one that
+/// was dialed, then the one that dialed.
+async fn first_round_of_two_nodes(
+    accepting_side_holds_an_entry: bool,
+) -> (iroh_docs::engine::SyncEvent, iroh_docs::engine::SyncEvent) {
+    let (accepting, dialing) = tokio::join!(DocsNode::spawn(), DocsNode::spawn());
+    let namespace = NamespaceSecret::from_bytes(&[7; 32]);
+    let open = async |node: &DocsNode| {
+        node.docs
+            .import_namespace(iroh_docs::Capability::Write(namespace.clone()))
+            .await
+            .unwrap()
+    };
+    let (accepting_doc, dialing_doc) = tokio::join!(open(&accepting), open(&dialing));
+    if accepting_side_holds_an_entry {
+        let author = accepting.docs.author_create().await.unwrap();
+        accepting_doc
+            .set_bytes(author, "key", "value")
+            .await
+            .unwrap();
+    }
+
+    let accepting_events = accepting_doc.subscribe().await.unwrap();
+    let dialing_events = dialing_doc.subscribe().await.unwrap();
+    // Only a document that is syncing accepts a peer's round.
+    accepting_doc.start_sync(Vec::new()).await.unwrap();
+    dialing_doc
+        .start_sync(vec![accepting.addr()])
+        .await
+        .unwrap();
+    let rounds = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(
+            first_sync_round(accepting_events),
+            first_sync_round(dialing_events)
+        )
+    })
+    .await
+    .expect("no sync round finished");
+
+    dialing.router.shutdown().await.unwrap();
+    accepting.router.shutdown().await.unwrap();
+    rounds
+}
+
+/// The first sync round a document reports finished.
+async fn first_sync_round(
+    events: impl futures_lite::Stream<Item = anyhow::Result<iroh_docs::engine::LiveEvent>>,
+) -> iroh_docs::engine::SyncEvent {
+    let mut events = std::pin::pin!(events);
+    while let Some(event) = futures_lite::StreamExt::next(&mut events).await {
+        if let iroh_docs::engine::LiveEvent::SyncFinished(round) = event.unwrap() {
+            return round;
+        }
+    }
+    panic!("the document's events ended");
 }
 
 /// **A catch-up does not freeze the document store (#282).** iroh-docs 0.101's
