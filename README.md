@@ -1,6 +1,6 @@
 # distlib
 
-** DISCLAIMER: This project was created by AI under my supervision as learning exercise of using AI for complex project. Though it's somehow working IT'S NOT READY FOR PRODUCTION (and probably never will be) ** 
+**DISCLAIMER: This project was created by AI under my supervision as learning exercise of using AI for complex project. Though it's somehow working IT'S NOT READY FOR PRODUCTION (and probably never will be)** 
 
 A distributed media library for a closed, trusted group — a handful of people who
 already know each other sharing books, audiobooks and video, with no central server
