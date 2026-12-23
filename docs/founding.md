@@ -34,7 +34,7 @@ the section with each default commented out.
 | `min_pledge_bytes` | 100 GB | The least a member pledges before it may add or download. |
 | `cap_bytes` | 2,000 GB | The most a pledge counts for, so no one member keeps most items. |
 | `weight_step_bytes` | 10 GB | Pledges count in steps of this, so a small change moves nothing; a pledge under one step keeps no copies for the group. |
-| `settle_secs` / `max_settle_secs` | 1 h / 1 day | How long membership must stay unchanged before custody moves, and the longest it waits. |
+| `settle_secs` / `max_settle_secs` | 1 h / 1 day | How long membership must stay unchanged before custody moves, and the longest it waits. A group with fewer pledged members than `replicas` does not wait: every item is a copy short. |
 | `emergency_after_secs` | 1 day | How long an item may have one live copy before another member makes an emergency copy. |
 | `min_transfer_rate` | 1 MB/s | The lowest upload or download limit a member may set. |
 | `probes` | true | Whether custodians check each other's copies. |

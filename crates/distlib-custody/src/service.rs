@@ -41,6 +41,14 @@ pub(crate) async fn run(me: MemberId, sources: CustodySources, published: Publis
                 }
                 let group = custody_group(&membership.borrow_and_update());
                 settling.change(group, Instant::now());
+                // Every item is a copy short under the adopted group, so
+                // there is nothing for the wait to protect (P6-50).
+                if settling.adopted().lacks_custodians()
+                    && let Some(group) = settling.settle_at_once()
+                {
+                    tracing::info!("too few custodians to wait for the membership to settle; recomputing custody");
+                    whole_pass(&store, group.clone(), me, &published).await;
+                }
             }
             () = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
                 if let Some(group) = settling.settle(Instant::now()) {

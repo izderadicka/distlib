@@ -72,6 +72,11 @@ impl<T: PartialEq> Settling<T> {
         if self.deadline()? > now {
             return None;
         }
+        self.settle_at_once()
+    }
+
+    /// Adopts the value waiting without waiting any longer, and returns it.
+    pub(crate) fn settle_at_once(&mut self) -> Option<&T> {
         self.adopted = self.waiting.take()?.value;
         Some(&self.adopted)
     }
@@ -132,6 +137,16 @@ mod tests {
         assert_eq!(settling.deadline(), None);
         assert_eq!(settling.settle(secs(start, 200)), None);
         assert_eq!(settling.adopted(), &0);
+    }
+
+    #[test]
+    fn a_value_settled_at_once_is_adopted_before_its_deadline_and_only_once() {
+        let mut settling = Settling::new(0, SETTLE, MAX_SETTLE);
+        assert_eq!(settling.settle_at_once(), None);
+        settling.change(1, Instant::now());
+        assert_eq!(settling.settle_at_once(), Some(&1));
+        assert_eq!(settling.deadline(), None);
+        assert_eq!(settling.settle_at_once(), None);
     }
 
     #[test]

@@ -226,7 +226,7 @@
         <dt>Minimum pledge</dt>
         <dd>{bytes(settings.min_pledge_bytes)}</dd>
         <dt>Custody follows membership</dt>
-        <dd>after {duration(settings.settle_secs)} without a change, {duration(settings.max_settle_secs)} at most</dd>
+        <dd>after {duration(settings.settle_secs)} without a change, {duration(settings.max_settle_secs)} at most; at once while fewer than {settings.replicas} members pledge enough to keep copies</dd>
         <dt>Emergency copy</dt>
         <dd>after {duration(settings.emergency_after_secs)} with one copy left</dd>
         <dt>Minimum transfer rate</dt>

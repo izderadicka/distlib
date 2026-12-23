@@ -196,6 +196,12 @@ impl CustodyGroup {
         (total_weight > 0.0).then(|| demand_bytes as f64 / total_weight)
     }
 
+    /// Whether fewer members have a weight than each item has copies, so every
+    /// item is a copy short and one more such member only fills the gap.
+    pub fn lacks_custodians(&self) -> bool {
+        self.weighted.len() < usize::from(self.replicas)
+    }
+
     /// What `member` pledges, in bytes: nothing if it is not a member.
     pub fn pledge_of(&self, member: MemberId) -> u64 {
         self.members
