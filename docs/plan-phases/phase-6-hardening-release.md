@@ -7,7 +7,7 @@ of it wrong — an entry that turned out to be mistaken is more useful corrected
 
 ## Context
 
-**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed (#263), 6f-1b (#264), 6f-2 (#265), 6f-3 (#267), 6g-1 (#268), 6g-2 (#269), 6g-3 (#270), 6g-4 (#271), 6g-5 (#272), 6g-6a (#275), 6g-6b (#276), 6h-1 and 6g-7a (#281), 6g-7b (#285), 6g-7c (#286, #287), 6g-7d (#288), 6g-8a (#289), 6g-8b1 (#290), 6g-8b2 (#291), 6g-8c (#292), 6g-8d (#293), 6g-8e (#294), 6g-8f (#295), 6g-8g1 (#296), 6g-8g2 (#297), 6g-8g3 (#298), 6g-8h (#299), the memory target relaxed (#300), 6g-8i1 (#301), 6g-8i2 (#302), 6g-8i3 (#303), 6g-8j (#304), 6g-8k (#305), rc.2, 6h-2's drills (#307), 6h-2b (#308), 6h-2c (#309), 6g-9a (#311), 6g-9b (#312), 6g-9c (#313), 6g-9d (#314), rc.3, 6g-9e (#316).** Agreed in outline with Ivan, and rebuilt around Astra's production
+**Status: preliminary; in progress — 6a-1 (#243), 6b-1 (#244), 6b-2a (#245), 6b-2b (#246), 6b-3 (#247), 6c-1 (#249), 6c-2 (#250), 6d-1 (#251), 6e-0, 6e-1a (#254), 6e-1b (#255), 6e-1c (#256), 6e-2 (#257), 6e-3 (#258), 6e-4 (#259), 6f-1a (#260), C67 (#261), the documents' check bounded (#262), gossip connections closed (#263), 6f-1b (#264), 6f-2 (#265), 6f-3 (#267), 6g-1 (#268), 6g-2 (#269), 6g-3 (#270), 6g-4 (#271), 6g-5 (#272), 6g-6a (#275), 6g-6b (#276), 6h-1 and 6g-7a (#281), 6g-7b (#285), 6g-7c (#286, #287), 6g-7d (#288), 6g-8a (#289), 6g-8b1 (#290), 6g-8b2 (#291), 6g-8c (#292), 6g-8d (#293), 6g-8e (#294), 6g-8f (#295), 6g-8g1 (#296), 6g-8g2 (#297), 6g-8g3 (#298), 6g-8h (#299), the memory target relaxed (#300), 6g-8i1 (#301), 6g-8i2 (#302), 6g-8i3 (#303), 6g-8j (#304), 6g-8k (#305), rc.2, 6h-2's drills (#307), 6h-2b (#308), 6h-2c (#309), 6g-9a (#311), 6g-9b (#312), 6g-9c (#313), 6g-9d (#314), rc.3, 6g-9e (#316), 6g-9f (#317).** Agreed in outline with Ivan, and rebuilt around Astra's production
 readiness review, **#242, which is authoritative for the release (Ivan)**: its six gates and its
 release stop are this phase's sub-phases, and a departure from one is a decision recorded below, with
 its argument. The review's verdict on `e17882f`: no-go for a community that relies on distlib as its
@@ -548,7 +548,7 @@ Ivan's review of `v0.1.0-rc.1` (#280), before 6h-2's drills (P6-26):
   once. On start it is withheld from the catalogue before the first heartbeat, and the repairs
   begin with it.
 
-### 6g-9 — findings on the release candidates (5 PRs)
+### 6g-9 — findings on the release candidates (6 PRs)
 
 Astra's review of `v0.1.0-rc.2` (#310, P6-48); its finding 4 is C72:
 - **6g-9a** — a write is on disk before it is answered (findings 2 and 7).
@@ -600,6 +600,16 @@ Astra's review of `v0.1.0-rc.2` (#310, P6-48); its finding 4 is C72:
   lost, but that side did not tell its neighbours what the round had brought it. Test: both
   sides of a round between two nodes report success, with nothing to exchange and with an entry
   only the accepting side holds.
+- **6g-9f** — custody does not wait to settle while a group is short of custodians. Found by Ivan
+  on three home nodes: a book added to a new group kept one copy for about an hour.
+
+  *Done:* while the adopted group has fewer weighted members than `replicas`, a membership change
+  is followed at once, up to and including the one that brings enough (P6-50). Each node had
+  adopted the first group it saw, usually from before its own pledge, and waited an hour for the
+  rest. Measured together with 6g-9e on 10 containers (`bench/harness.py`), one run each: idle
+  and bulk import cost the same as rc.3; a healed partition merged in 32 s against 146 s, which
+  is 6g-9e's reports to neighbours. Test: at the default hour's settling, the first three
+  pledges count at once and the fourth waits.
 
 ### 6g-8 — a 100k-item catalogue (10 PRs)
 

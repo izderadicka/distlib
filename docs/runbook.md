@@ -154,7 +154,8 @@ release stops at it.
 with a panic message printed just before it, comes from iroh-blobs. It appears when a copy's file
 is gone, or while the node shuts down. One task inside the blob store stops, and the download
 that reached it fails and is tried again later. The node keeps running, and nothing on disk is
-lost. A copy whose file is gone is found by the checks and repaired.
+lost. A copy whose file is gone is found at the next start, or by the checks while it runs, and
+fetched again from the group.
 
 ## Drilled
 
