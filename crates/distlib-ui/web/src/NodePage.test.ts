@@ -208,7 +208,7 @@ describe("the node page", () => {
       "Weight cap": "1 TB",
       "Weight step": "5 GB",
       "Minimum pledge": "50 GB",
-      "Custody follows membership": "after 10 minutes without a change, 2 hours at most",
+      "Custody follows membership": "after 10 minutes without a change, 2 hours at most; at once while fewer than 2 members pledge enough to keep copies",
       "Emergency copy": "after 2 days with one copy left",
       "Minimum transfer rate": "2 MB/s",
       Probes: "every 90 seconds",

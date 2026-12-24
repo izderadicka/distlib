@@ -432,8 +432,9 @@ pub async fn found<R: Borrow<Runtime>>(
 
 /// [`found`], returning once each node's custody counts the pledges too.
 ///
-/// Custody takes the founding group at once, but a pledge made after it only
-/// once the membership has been still for `settle_secs`. A node's own pledge
+/// Custody takes the founding group at once, and the pledges after it until
+/// as many members as `replicas` have one; the rest only once the membership
+/// has been still for `settle_secs`. A node's own pledge
 /// stands for the whole group's: the pledges land within milliseconds of each
 /// other, well inside any test's `settle_secs`, so they settle together.
 pub async fn found_and_settled<R: Borrow<Runtime>>(

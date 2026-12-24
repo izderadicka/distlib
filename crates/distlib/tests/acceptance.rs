@@ -103,6 +103,11 @@ fn a_fresh_member_syncs_searches_downloads_and_still_serves_after_a_restart() {
     // only core node rather than losing quorum as well — and so that bob and
     // carol arrive the way §9 says, as fresh joins rather than as founders.
     alice.agree_on(&[(alice.id.clone(), alice.port)]);
+    // One copy of each item, the adder's own: with more, bob is custodian as
+    // soon as he pledges, and may have fetched the book before he asks for it.
+    let config = alice.dir.path().join("config.toml");
+    let agreed = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("{agreed}\n[group]\nreplicas = 1\n")).unwrap();
     let mut alice_node = alice.run(true);
     alice_node.wait_for("members=1");
 

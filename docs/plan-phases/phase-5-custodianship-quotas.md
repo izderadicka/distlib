@@ -343,6 +343,7 @@ the evening. `max_settle_secs` is the longest it waits regardless, so a large gr
 never stays still still moves. Nodes compute from the same settled membership and agree on the
 result; they may start a few seconds apart, and a lagging view costs at most a fetch that ends as
 cache. Custody epochs in the log would make the switch-over exact, and are not needed yet (C40).
+A group with fewer weighted members than `replicas` does not wait (P6-50).
 
 **D5 — No data flows back and forth.** Every source of bulk transfer, and what bounds it:
 
