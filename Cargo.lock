@@ -1092,7 +1092,7 @@ dependencies = [
 
 [[package]]
 name = "distlib"
-version = "0.1.0-rc.3"
+version = "0.1.0-rc.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -1121,7 +1121,7 @@ dependencies = [
 
 [[package]]
 name = "distlib-api"
-version = "0.1.0-rc.3"
+version = "0.1.0-rc.4"
 dependencies = [
  "axum",
  "blake3",
@@ -1152,7 +1152,7 @@ dependencies = [
 
 [[package]]
 name = "distlib-consensus"
-version = "0.1.0-rc.3"
+version = "0.1.0-rc.4"
 dependencies = [
  "anyerror",
  "blake3",
@@ -1177,7 +1177,7 @@ dependencies = [
 
 [[package]]
 name = "distlib-core"
-version = "0.1.0-rc.3"
+version = "0.1.0-rc.4"
 dependencies = [
  "blake3",
  "data-encoding",
@@ -1200,7 +1200,7 @@ dependencies = [
 
 [[package]]
 name = "distlib-custody"
-version = "0.1.0-rc.3"
+version = "0.1.0-rc.4"
 dependencies = [
  "chrono",
  "distlib-consensus",
@@ -1221,7 +1221,7 @@ dependencies = [
 
 [[package]]
 name = "distlib-net"
-version = "0.1.0-rc.3"
+version = "0.1.0-rc.4"
 dependencies = [
  "bao-tree",
  "blake3",
@@ -1240,7 +1240,7 @@ dependencies = [
 
 [[package]]
 name = "distlib-store"
-version = "0.1.0-rc.3"
+version = "0.1.0-rc.4"
 dependencies = [
  "distlib-consensus",
  "distlib-core",
@@ -1259,7 +1259,7 @@ dependencies = [
 
 [[package]]
 name = "distlib-sync"
-version = "0.1.0-rc.3"
+version = "0.1.0-rc.4"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1284,7 +1284,7 @@ dependencies = [
 
 [[package]]
 name = "distlib-ui"
-version = "0.1.0-rc.3"
+version = "0.1.0-rc.4"
 dependencies = [
  "axum",
  "rust-embed",
