@@ -22,7 +22,9 @@ See [docs/distlib-plan.md](docs/distlib-plan.md) for the design,
 deliberately diverged from it, and [docs/plan-phases/](docs/plan-phases/) for the
 sequencing plan of the phase currently being built.
 
-> **Status: phases 1–5 complete; phase 6 (hardening and release) next.**
+> **Status: phases 1–5 complete; phase 6 (hardening and release) in its last steps.**
+> Release candidates are out ([`v0.1.0-rc.3`](https://github.com/izderadicka/distlib/releases)
+> is the latest); `v0.1.0` waits for them to be tried on real machines.
 >
 > - **Membership:** a group can be founded, and members admitted, expelled and handed a
 >   join ticket. Every node, voting or not, derives what it will talk to from the
@@ -34,28 +36,36 @@ sequencing plan of the phase currently being built.
 >   browse and search the library, read and edit an item, download it with live progress,
 >   rate, review and bookmark it, add an item from files chosen in the browser, search
 >   everybody's bookmarks, and make, comment on and fulfil wishes. An item's page shows who
-  keeps it for the group, online or not; the Node page shows this node's pledge against
-  what its adds require, the group's load, and each member's coverage of what this node holds. Release builds and a Dockerfile exist.
->
+>   keeps it for the group, online or not; the Node page shows this node's pledge against
+>   what its adds require, the group's load, and each member's coverage of what this node holds.
 > - **Custody:** every item has custodians, computed from the membership log, that fetch
 >   and keep it; an item down to its last copy gets an emergency copy. Pledges grow with
 >   what a member adds, probes check that custodians hold what they should, and a member
 >   that fails them shows red and can be expelled with the evidence.
+> - **Hardening:** a node checks its own copies against their hashes and fetches a damaged
+>   or missing one again from the group; a write is on disk before it is answered; adds are
+>   held to the storage limit and the pledge; a node recovers a lost catalogue or read model
+>   from its peers. Backups, restores and upgrades are in the [runbook](docs/runbook.md).
 >
-> Next, phase 6: hardening and release. Phase 5's plan, and what it leaves open, is
-> [here](docs/plan-phases/phase-5-custodianship-quotas.md).
+> Phase 6's plan, and what it leaves for later versions, is
+> [here](docs/plan-phases/phase-6-hardening-release.md).
 
 ## Supported size
 
-What v1 has been measured at, and so what it supports (phase 6's 6f, D2): groups of up to
-**25 members**, catalogues of up to **2,000 items** of one file each, every node a release
-container on one 12-core machine. At 24 members an idle node uses about half a percent of a
-core, 15–20 kB/s and 130 MiB; a member joining has every member and 500 items in under ten
-seconds, and 200 books added on one member reach every node in about fifteen. After a network
-partition heals, the two sides can take up to ten minutes to merge (C68). Larger groups and
-catalogues may well work, but have not been measured. The numbers and how they were taken:
-[phase 6's plan](docs/plan-phases/phase-6-hardening-release.md) under 6f, and
-[`bench/`](bench/README.md).
+What v1 has been measured at, and so what it supports (phase 6's 6f and 6g-8):
+
+- **Groups of up to 25 members**, every node a release container on one 12-core machine. At 24
+  members an idle node uses about half a percent of a core, 15–20 kB/s and 130 MiB; a member
+  joining has every member and 500 items in under ten seconds, and 200 books added on one
+  member reach every node in about fifteen.
+- **Catalogues of up to 100,000 items**, on groups of 5–6 members. Idle, a node uses
+  0.4–0.9 % of a core and 280–390 MiB; a newcomer has every item listed about five minutes
+  after it starts.
+
+After a network partition heals, the two sides can take up to ten minutes to merge (C68).
+Larger groups and catalogues may well work, but have not been measured. The numbers and how
+they were taken: [phase 6's plan](docs/plan-phases/phase-6-hardening-release.md) under 6f and
+6g-8, and [`bench/`](bench/README.md).
 
 ## AI Usage
 
@@ -100,14 +110,15 @@ How one is made, and finished when publishing fails: [`docs/releasing.md`](docs/
 
 ## Docker
 
-The image is the node with its UI, and its data directory is `/data`:
+The image is the node with its UI, and its data directory is `/data`. Name a version: until
+`v0.1.0` there are only release candidates, and no `latest` tag.
 
 ```sh
 docker volume create distlib
-docker run --rm -v distlib:/data ghcr.io/izderadicka/distlib init
+docker run --rm -v distlib:/data ghcr.io/izderadicka/distlib:0.1.0-rc.3 init
 docker run -d --name distlib -v distlib:/data \
   -p 127.0.0.1:11280:11280 -p 11204:11204/udp \
-  ghcr.io/izderadicka/distlib
+  ghcr.io/izderadicka/distlib:0.1.0-rc.3
 docker exec distlib distlib ui   # the link that opens the UI, signed in
 ```
 
@@ -398,7 +409,7 @@ curl -s http://127.0.0.1:11280/rpc \
 
 | Method | |
 |---|---|
-| `node.status` | Identity, group, whether this node votes, Raft state, current leader; its `custody`: the items it keeps for the group and their size, its `pledge_bytes`, and the group's `load_factor`; the bytes it keeps as own, custody and cache against its storage limit; its `protocol`: the group's, the newest this build speaks (`supported`), and the core members whose build does not speak the next one yet; `beats_dropped`, the heartbeats dropped as sent far faster than a member ever should. |
+| `node.status` | Identity, group, whether this node votes, Raft state, current leader; its `custody`: the items it keeps for the group and their size, its `pledge_bytes`, and the group's `load_factor`; the bytes it keeps as own, custody and cache against its storage limit; its `protocol`: the group's, the newest this build speaks (`supported`), and the core members whose build does not speak the next one yet; `beats_dropped`, the heartbeats dropped as sent far faster than a member ever should; and how its integrity checks, repairs, catalogue sync and read model stand, with the group's settings. |
 | `group.members` | The membership as this node's log has it, with each member's pledge and what it is required to pledge, and its `coverage`: of the items this node holds that the member should keep too, how many it should (`expected`) and how many its heartbeat says it holds (`announced`) — `null` while it is offline or what it holds is not known yet. |
 | `group.propose_add` | `{member, name?}` — admit a member. |
 | `group.propose_expel` | `{member, reason}` — remove one. |
@@ -406,6 +417,8 @@ curl -s http://127.0.0.1:11280/rpc \
 | `group.pending` / `group.approve` / `group.withdraw` | Changes waiting for approvals, and acting on them. |
 | `group.raise_protocol` | Propose raising the group one protocol up, which a majority of the core decides. Refused while a core member's build does not speak it. |
 | `group.pledge_set` | `{bytes}` — set *this* node's storage pledge. A pledge belongs to whoever makes it, so there is no `member` parameter. Refused below the group's minimum or below half of what this node is required to pledge; `under_pledged` says so when it is below that requirement; `weight_bytes` is what it counts for in custody, 0 below one `weight_step_bytes`. |
+| `group.suspects` | The members with probe failures that count, the most probers first, each with every prober's latest failure. |
+| `group.check` | `{member}` — probe a member now, from this node: `outcome` is `passed`, `failed`, `unreachable`, or `null` with nothing of it to probe. |
 | `group.ticket` | A join ticket for this group. |
 | `library.list` / `library.search` | `{offset?, limit?}` / `{query, offset?, limit?}` — a page of items, and the total. Each hit says whether it is `held` here, and how many online members hold it (`providers`, `null` while what an online member holds is not yet known). |
 | `library.item` | `{item_id}` — one item's full record; its `availability`: `held`, `providers`, the online `holders` and `unknown` members behind them, and who is `online` (this node left out); its `custodians`, `null` until custody is computed; its `ratings` (`average`, `count`, and this member's as `mine`), `reviews` and `bookmarks`. |
@@ -475,7 +488,10 @@ DISTLIB_NET__BIND_ADDR_V4=0.0.0.0:11204 distlib run
 
 `[consensus] core` is the only place membership is ever configured, it is only read
 before a group exists, and it is never consulted again once one does. Everything else
-about who belongs comes from the log.
+about who belongs comes from the log. The same holds for `[group]`, the founding node's
+settings for the whole group (replicas, pledges, custody's timing): see
+[`docs/founding.md`](docs/founding.md). Relays, `[net] relay_mode` and `relay_urls`, are in
+[`docs/relays.md`](docs/relays.md).
 
 `[api] max_upload_bytes` caps one file uploaded from the web UI's Add page — 16 GB
 unless set. Files added by path with `distlib add` are not limited by it.
@@ -542,6 +558,12 @@ suspect with a reason that names its failures, after the reason given: each prob
 when, the item, the chunk and how many in a row, cut to fit the log's 512 bytes. It
 is refused for a member with no failures that count.
 
+`[storage] check_percent_per_week` is about how much of what the node keeps, in percent of
+its bytes, is read back each week and checked against its hashes, one file after another: 10
+unless set, 0 for none. Unless it is 0, the node also looks at each kept file's size when it
+starts, so a file lost or cut short while it was stopped is found at once. A damaged or missing
+copy is fetched again from the group.
+
 `[storage] gc_interval_secs` is how often what nothing keeps any more is deleted from
 disk, every ten minutes unless set. `node.status` says when the last pass began. If
 passes stop, which iroh-blobs does after one fails, an error is logged after two
@@ -577,7 +599,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test --workspace
 ```
 
-`cargo test` runs everything, which takes a couple of minutes — most of it the
+`cargo test` runs everything, which takes several minutes — most of it the
 binaries that stand real nodes up: the acceptance criteria, openraft's storage
 conformance suite, the property tests, and the tests that spawn processes or
 wait out a timeout. Those sit behind a `slow-tests` feature that is **on by
@@ -588,10 +610,10 @@ there are two lanes, both defined in `.cargo/config.toml`:
 
 | | | |
 |---|---|---|
-| `cargo test-fast` | ~10s | everything except the slow tests |
-| `cargo test-all` | ~75s | all of it — what CI runs |
+| `cargo test-fast` | ~15 s | everything except the slow tests |
+| `cargo test-all` | ~5 min | all of it — what CI runs |
 
-Measured warm on a 12-core machine during phase 4, and they move with it:
+Measured warm on a 12-core machine during phase 6, and they move with it:
 treat them as which lane to reach for rather than as a budget. nextest runs the
 test binaries concurrently rather than one after another, which is most of the
 difference from `cargo test`. The fast lane is for the edit-compile-test loop;
