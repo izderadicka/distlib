@@ -65,7 +65,8 @@ What v1 has been measured at, and so what it supports (phase 6's 6f and 6g-8):
 After a network partition heals, the two sides can take up to ten minutes to merge (C68).
 Larger groups and catalogues may well work, but have not been measured. The numbers and how
 they were taken: [phase 6's plan](docs/plan-phases/phase-6-hardening-release.md) under 6f and
-6g-8, and [`bench/`](bench/README.md).
+6g-8, and [`bench/`](bench/README.md). What thousands of members would take, and what v1 already
+allows for: [`docs/design-10k.md`](docs/design-10k.md).
 
 ## AI Usage
 
