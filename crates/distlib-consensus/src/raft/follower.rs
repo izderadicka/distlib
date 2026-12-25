@@ -89,6 +89,10 @@ const RETRY_DELAY: Duration = Duration::from_secs(1);
 /// buys nothing and costs every core node a refused connection to log.
 const REFUSED_BACKOFF: Duration = Duration::from_secs(60);
 
+/// How many nodes one pass asks for the log at most: a core node can refer it
+/// to others without end, by mistake or dishonestly.
+const MOST_SOURCES_ASKED: usize = 32;
+
 /// Where a follower asks for the log, and who it prefers.
 #[derive(Debug, Clone, Default)]
 pub struct Sources {
@@ -438,8 +442,7 @@ async fn fetch_log_from_core_nodes(
     let mut answers = Answers::default();
 
     while let Some((member, addr)) = candidates.pop_front() {
-        // Bound referral chains, including cycles and dishonest fresh IDs.
-        if visited.len() >= 32 {
+        if visited.len() >= MOST_SOURCES_ASKED {
             break;
         }
         // Never this node: each list it was built from leaves it out.
