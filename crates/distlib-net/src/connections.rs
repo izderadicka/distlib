@@ -1,19 +1,9 @@
-//! Open connections to peers, shared by every protocol on this node.
+//! Open connections to peers, shared by every protocol on this node: one per
+//! peer and protocol.
 //!
-//! Keyed by protocol as well as peer, which is not an optimisation to be tidied
-//! away later: ALPN is negotiated once in the TLS handshake, and iroh's router
-//! reads it once and hands the *whole* connection to that protocol's handler.
-//! Streams multiplex within a protocol, never across one. Handing a raft
-//! connection to a caller wanting `distlib/ping/0` would deliver its streams to
-//! the remote's raft handler, which would fail to decode them.
-//!
-//! So a node holds one connection per peer per protocol. The saving here is on
-//! *repeated* use of the same protocol, which is the common case — a follower
-//! answers heartbeats continuously, and a handshake per heartbeat would be
-//! waste. The expensive part of reaching a peer at all is not repeated either
-//! way: iroh keeps address lookup, hole punching and path selection per remote,
-//! so a second connection to a peer already spoken to is a QUIC handshake over
-//! an established path.
+//! Per protocol, because the ALPN is negotiated for a whole connection, and the
+//! remote hands all its streams to that protocol's handler. iroh keeps the path
+//! to a peer, so a second connection to it costs only a handshake.
 
 use std::{
     collections::HashMap,
@@ -28,11 +18,8 @@ use crate::error::{NetError, Result};
 /// One connection per peer per protocol.
 type Key = (MemberId, Vec<u8>);
 
-/// The connections this node holds open.
-///
-/// Cheap to clone; every clone shares the same set, which is the point — the
-/// consensus network layer and anything added later reuse one connection to a
-/// peer rather than opening one each.
+/// The connections this node holds open. Every clone shares the same set, so
+/// all of the node reuses one connection to a peer.
 #[derive(Debug, Clone, Default)]
 pub struct Connections {
     open: Arc<Mutex<HashMap<Key, Connection>>>,
@@ -60,11 +47,9 @@ impl Connections {
             return Ok(connection);
         }
 
-        // Deliberately not holding the lock across the dial. One mutex covers
-        // every peer, so holding it here would make a single unreachable member
-        // stall dials to all the others until its connect timed out. The cost
-        // is that two callers racing for the same peer may both dial and one
-        // result is dropped, which is far cheaper than serialising everyone.
+        // The lock is not held across the dial: one mutex covers every peer, so
+        // an unreachable member would stall dials to all the others. Two
+        // callers racing for one peer may both dial, and one result is dropped.
         let connection = endpoint
             .connect(addr, alpn)
             .await
@@ -115,17 +100,11 @@ impl Connections {
         }
     }
 
-    /// A poison-tolerant lock.
+    /// A poison-tolerant lock: nothing here panics while holding it.
     ///
-    /// Deliberately `std::sync::Mutex` rather than tokio's. A blocking guard
-    /// cannot be held across an await in a future that must be `Send`, so the
-    /// compiler refuses the mistake this type previously made — one mutex over
-    /// every peer, held while dialling, so a single unreachable member stalled
-    /// dials to all the others. An async mutex compiles that happily.
-    ///
-    /// Poison-tolerant because nothing here panics while holding it: a poisoned
-    /// lock means an unrelated panic elsewhere, and refusing to hand out
-    /// connections afterwards would turn that into a second failure.
+    /// `std::sync::Mutex` and not tokio's, so that holding it across an await,
+    /// as while dialling, does not compile: one unreachable member would stall
+    /// dials to all the others.
     fn lock(&self) -> MutexGuard<'_, HashMap<Key, Connection>> {
         lock(&self.open)
     }

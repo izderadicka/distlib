@@ -30,34 +30,18 @@ impl MembershipNode {
         self.raft().ok_or(NodeError::NotCore)
     }
 
-    /// Commits a signed event through Raft, forwarding to the leader if needed.
+    /// Signs `event` and commits it through Raft, by way of the leader if this
+    /// node is not it (§4.3). Answers with the log index the entry was applied
+    /// at, by which [`pending`](crate::MembershipState::pending) tells whether
+    /// it still waits for approvals.
     ///
-    /// Only the leader can commit, and most nodes are not it: a member admitted
-    /// to the core group later will be a follower, and so will a node that
-    /// restarted while somebody else held the term. §4.3 has a member submit a
-    /// proposal to *any* core node, so this hands it on rather than failing —
-    /// openraft returns `ForwardToLeader` and expects the application to do the
-    /// forwarding itself.
+    /// Returns once the event is committed **and applied here**, so what the
+    /// caller reads from [`Self::membership`] next includes it.
     ///
-    /// Returns once the event is committed **and applied here**, so whatever
-    /// the caller reads from [`Self::membership`] next already includes it.
-    /// Committed alone was the leader's view: anywhere else the entry arrived
-    /// with the next replication, and a caller asking at once whether its
-    /// proposal was still pending found nothing under its index and reported a
-    /// waiting expulsion as done (found by hand after phase 3).
-    ///
-    /// Signing happens here rather than in the caller because a proposal is
-    /// made *against a particular membership* — see
-    /// [`MembershipState::changed_at`] — and this node is the one that knows
-    /// which membership it has seen. A caller handing in a pre-signed event
-    /// would be stating a view it had no way to be sure of.
-    /// Answers with the log index the entry was applied at.
-    ///
-    /// Which is what the proposer needs to say anything further about it. A
-    /// change that took effect and one now waiting for approvals are both `Ok`
-    /// — the entry committed and the fold accepted it either way — and the
-    /// difference is a question about [`MembershipState::pending`], keyed by
-    /// exactly this index.
+    /// Signed here rather than by the caller: a proposal is made against a
+    /// particular membership
+    /// ([`changed_at`](crate::MembershipState::changed_at)), and this node knows
+    /// which one it has seen.
     pub async fn propose(&self, event: MembershipEvent, secret_key: &SecretKey) -> Result<u64> {
         let index = self.propose_and_retry(&event, secret_key).await?;
         // `changed_at` moves on every applied entry the fold accepts, and a
@@ -76,15 +60,9 @@ impl MembershipNode {
         secret_key: &SecretKey,
     ) -> Result<u64> {
         match self.propose_once(event, secret_key).await {
-            // Somebody else changed the membership between reading it and
-            // committing this. Catch up to what the group actually is, then
-            // propose against that.
-            //
-            // Deliberately not re-signing with the `current` from the error:
-            // that would assert a view of the group this node has not seen,
-            // which is the exact thing the check exists to prevent. Waiting
-            // until we really hold it costs a replication round and keeps the
-            // statement honest.
+            // Somebody else changed the membership meanwhile. Catch up first,
+            // and then propose against what the group is: signing again with
+            // the error's `current` would claim a view this node has not seen.
             Err(NodeError::Event(ConsensusError::StaleProposal { current, .. }))
                 if sent_again_when_stale(event) =>
             {
@@ -236,25 +214,18 @@ const PROPOSE_ATTEMPTS: usize = 3;
 /// How long a proposal waits, after a forward failed, for this node to stop
 /// naming the leader that did not answer.
 ///
-/// **Long enough to tell a dead leader from a live one, and no longer.** This
-/// node is a voter, so if the leader is dead its own election timer fires at
-/// most [`ELECTION_TIMEOUT_MAX`] after the last heartbeat, and from then on it
-/// names nobody or somebody new — which ends the wait at once. Still naming
-/// the same leader after that, plus a second's slack for a busy machine,
-/// means the leader is alive and was only out of reach for a moment, so the
-/// right thing is to ask it again rather than wait any longer.
-///
-/// The wait never slows down a failover: it only watches for one.
+/// Long enough to tell a dead leader from a live one: this voter's own election
+/// timer fires within [`ELECTION_TIMEOUT_MAX`] of the last heartbeat, which
+/// ends the wait at once. If it still names the same leader after that and a
+/// second's slack, the leader is alive and is asked again.
 const LEADER_CHANGE_WAIT: Duration = Duration::from_millis(ELECTION_TIMEOUT_MAX + 1_000);
 
-/// Whether a proposal refused as stale is sent again, unchanged, once caught up.
+/// Whether a proposal refused as stale is sent again, unchanged, once caught
+/// up.
 ///
-/// Not a core map: it is the whole core group as the caller read it before the
-/// change that made it stale, so sending it again would undo that change
-/// (#154). The caller reads the group again.
-///
-/// Nor a protocol's support: [`announce_protocol_support`] looks again at what
-/// the caught-up log says, which may be that it was written already.
+/// Not a core map, which would undo the change that made it stale (#154): its
+/// caller reads the group again. Nor a protocol's support, since
+/// [`announce_protocol_support`] looks at the caught-up log itself.
 fn sent_again_when_stale(event: &MembershipEvent) -> bool {
     !matches!(
         event,
@@ -267,18 +238,13 @@ fn sent_again_when_stale(event: &MembershipEvent) -> bool {
 const ANNOUNCE_RETRY: Duration = Duration::from_secs(5);
 
 /// Keeps this node's [`MembershipEvent::ProtocolSupported`] in the log at
-/// `max`, the newest protocol its build speaks: proposes it whenever this
-/// node is a member whose record says less (5d-7). Runs until cancelled.
+/// `max`, the newest protocol its build speaks: proposes it whenever this node
+/// is a member whose record says less (5d-7), so once per upgrade. Never below
+/// the group's protocol, which the fold refuses (5d-8). Runs until cancelled.
 ///
-/// **Once per member per upgrade**, and never on a restart: the record says
-/// `max` from then on. Only ever up, since writing less than the record would
-/// be a downgrade, and never below the group's protocol, which the fold
-/// refuses: a build below it is "upgrade required" (5d-8).
-///
-/// **A refused proposal is still an entry in the log**, so a refusal is not
-/// retried on a timer — every node reaches the same verdict, and retrying
-/// would add an entry every few seconds. It is looked at again when the
-/// membership next changes. Only a failure to reach the group is retried.
+/// A refused proposal is still an entry in the log, and every node refuses it
+/// alike, so it is looked at again only when the membership changes. A failure
+/// to reach the group is retried.
 pub async fn announce_protocol_support(node: &MembershipNode, secret_key: &SecretKey, max: u32) {
     let me = MemberId::from(secret_key.public());
     let mut memberships = node.subscribe();

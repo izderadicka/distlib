@@ -1,68 +1,38 @@
 //! The task that keeps the read model in step with the catalogue.
 //!
-//! **The unit of work is one item, and the work is to re-read it.** A change
-//! never says what a field became — it says which item to look at — and the
-//! projection then asks the document for that whole item and overwrites its
-//! rows. Nothing accumulates, so replaying the same change twice writes the
-//! same rows twice, and replaying two changes in either order ends in the same
-//! place. §10's idempotence is a property of the shape rather than of the care
-//! taken.
+//! **The unit of work is one item, and the work is to re-read it**: see the
+//! crate's docs.
 //!
-//! **The order at start-up is not arbitrary.** This subscribes *before* it
-//! replays, because anything that arrives between a replay and a subscription
-//! is otherwise lost until something else happens to touch the same item — the
-//! kind of gap that shows up months later as an item that is simply missing on
-//! one node. Subscribing first costs nothing: what lands in the gap merges into
-//! the set the first drain takes.
+//! **It subscribes before it replays**, or what arrives in between would be
+//! missed until something else touches the same item.
 //!
-//! **Content arriving is handled by remembering what was left out, and for
-//! want of what.** An entry and its bytes arrive separately, so an item can
-//! project with a field missing. The read says which content it lacked, and
-//! [`WaitingForContent`] keeps each item by that content; a landed hash
-//! re-reads only the items waiting on it (6g-8g2). Re-reading every waiting
-//! item at each arrival was cheap while the set was small, but a newcomer
-//! waits on the whole catalogue, and at 100k items that kept iroh-docs' one
-//! actor busy for minutes with nothing projected.
+//! **Content arriving is handled by remembering what was left out.** An entry
+//! and its bytes arrive apart, so an item can project with a field missing.
+//! `WaitingForContent` keeps each such item by the content it lacked, and a
+//! landed hash re-reads only those waiting for it (6g-8g2): a newcomer waits on
+//! the whole catalogue.
 //!
-//! **Content reaches this crate by two routes, and both name the hash.**
-//! iroh-docs' own downloads end in `LiveEvent::ContentReady { hash }`. The
-//! catalogue's repair sweep (P2-18) drives the blobs `Downloader` directly,
-//! for content the docs engine gave up on, so no `ContentReady` follows; it
-//! names each hash it fetched itself (phase 4's 4b-6). `PendingContentReady`
-//! names nothing, and each download it closes was its own `ContentReady`.
+//! Which hash landed is named by iroh-docs' `ContentReady`, and by the content
+//! sweep for what it fetches itself (P2-18).
 
 //! **It tells watchers what it wrote, and only when it is news** (phase 3's
-//! D1). The projection is the one place that knows both that an item changed
-//! and that the change is now readable, so it is the producer of catalogue
-//! events — nothing else subscribes to the document for them, since a second
-//! subscriber that awaited anything would stall this node's live actor
-//! (`iroh-docs`' `Subscribers::send` waits on every subscriber). Two rules keep
-//! the events honest. **They go out after the batch is committed**, index
-//! included, so a page that reacts by searching finds what it was told about.
-//! And **a replay publishes nothing**: it runs at a start and on every
-//! `admin.reindex`, and a read model being rebuilt from a document it already
-//! held is not news — publishing it would put every watcher into `resync` at
-//! startup. Nor does what a start projects instead of a replay.
+//! D1). Events go out after the batch is committed, index included, so a page
+//! that reacts by searching finds what it was told about. A replay publishes
+//! nothing, nor does what a start projects instead of one.
 //!
-//! **A clean stop keeps what a start would replay to rebuild** (6g-8b2):
-//! what was not projected yet, the items held and those waiting for content.
-//! The catalogue's changes end only once its document has closed, so what is
-//! kept is everything the document had. A start of the same build, with the
-//! same members and its search index kept, goes on from there; any other
-//! start, a crash's included, replays.
+//! **A clean stop keeps what a start would replay to rebuild** (6g-8b2): what
+//! was not projected yet, the items held and those waiting for content. A start
+//! of the same build, with the same members and its search index kept, goes on
+//! from there; any other replays.
 //!
-//! **What an expelled member said stops counting here** (D9): an item's
-//! ratings and reviews are projected only from whoever is a member now. So
-//! when the *set* of members changes, everything is replayed — the one
-//! operation this task already has for "make every row true again". Unless
-//! the change only adds members who have written nothing yet, which changes
-//! no row (6g-8k): at 100k items a replay took every node three minutes, and
-//! a join is the common change. A membership change that leaves the set alone
-//! (a pledge, a proposal, an approval) replays nothing.
+//! **What an expelled member said stops counting here** (D9), so when the set
+//! of members changes, everything is replayed, unless the change only adds
+//! members who have written nothing yet (6g-8k). Any other membership change
+//! replays nothing.
 //!
 //! **It says what it could not project** (6g-3): the items whose last read,
 //! index or write failed are kept, a replay answers `admin.reindex` with its
-//! own, and status reads how many there are and whether this task stopped.
+//! own, and status says how many there are and whether this task stopped.
 
 use std::{collections::BTreeSet, time::Duration};
 
@@ -152,14 +122,9 @@ impl ProjectionHandle {
         }
     }
 
-    /// `admin.reindex`: re-reads the whole document into the read model, the
-    /// same operation a cold start runs. Returns once it has finished, with
-    /// the items that did not project.
-    ///
-    /// Per P2-19, a start and a reindex are one operation — this asks the
-    /// running task to run [`ReadModelWriter::replay`] again rather than
-    /// rebuilding anything itself, so there is exactly one implementation of
-    /// "rebuild" to keep true.
+    /// `admin.reindex`: asks the running task for the same replay a cold start
+    /// runs (P2-19). Returns once it has finished, with the items that did not
+    /// project.
     pub async fn reindex(&self) -> Reindexed {
         let (done_tx, done_rx) = oneshot::channel();
         self.reindex
@@ -280,15 +245,9 @@ impl Projection {
     /// Stops the task where it is, as a crash would: the next start replays.
     /// Dropping this does the same.
     ///
-    /// **This alone does not free `index` for reuse.** `abort` drops the
-    /// task's future from the outside, at whatever await point it happens to
-    /// be paused on — a node that never joined a group is parked forever in
-    /// `catalogue.ready()`, for instance, and only `abort` reaches that — so
-    /// it cannot run a cleanup step of its own choosing, and a caller cannot
-    /// wait for one that will never come. A restart within one process, which
-    /// needs tantivy's index lock actually released before it reopens the
-    /// same directory, calls [`SearchIndex::close`] for that — a shared
-    /// handle's own close is not this task's responsibility.
+    /// It does not free the search index for a restart within the process: an
+    /// aborted task cannot clean up, so a caller that needs that calls
+    /// [`SearchIndex::close`].
     pub fn shutdown(&self) {
         self.task.abort();
     }
@@ -342,13 +301,10 @@ async fn run(
         None
     });
 
-    // A node with no group yet — freshly started, not founded or joined —
-    // waits here indefinitely, which `distlib run` warns about on its own. A
-    // reindex asked for in that window is answered at once rather than left
-    // to block on a loop this function has not reached: there is no document
-    // yet, so an empty catalogue reindexes to nothing, and `Ok` is the honest
-    // answer. Without this, `admin.reindex` against such a node is not an
-    // error — it is a request that never returns.
+    // A node with no group yet waits here, which `distlib run` warns about on
+    // its own. A reindex asked for meanwhile is answered at once: there is no
+    // document, so it is an empty catalogue, and `admin.reindex` would
+    // otherwise never return.
     loop {
         tokio::select! {
             () = catalogue.ready() => break,
@@ -370,14 +326,9 @@ async fn run(
         }
     };
 
-    // Cold start: the whole document, unless the last stop was clean. What a
-    // replay costs is one read and one upsert per item, and what it buys is
-    // that these tables are a function of the document rather than of
-    // everything this node has ever seen — which is the difference between a
-    // node that restarted and one that did not holding the same rows. A clean
-    // stop kept what was not projected yet, so starting from it ends in the
-    // same rows (6g-8b2). The members first, since the replay projects only
-    // what they said.
+    // Cold start: the whole document, unless the last stop was clean, which
+    // kept what was not projected yet and so ends in the same rows (6g-8b2).
+    // The members come first, since only what they said is projected.
     let members = project_members(&store, &mut membership).await;
     let mut writer = ReadModelWriter {
         catalogue,
@@ -680,22 +631,16 @@ impl ReadModelWriter {
         written
     }
 
-    /// Re-reads each item and writes it over whatever the tables — and the
-    /// search index — held, with what current members said about it. Read
-    /// [`ITEMS_READ_AT_ONCE`] at a time, written one at a time as each read
-    /// finishes.
+    /// Re-reads each item and writes it over whatever the tables and the search
+    /// index held, with what current members said about it:
+    /// [`ITEMS_READ_AT_ONCE`] read at a time, and written one at a time.
     ///
-    /// Failures are logged and counted per item rather than returned: one
-    /// item that cannot be read must not stop the rest of a replay, and the
-    /// next change to it — or the next start — reads it again. The index is
-    /// committed once at the end, not once per item: a tantivy commit is a
-    /// segment flush and an fsync, and a commit lost to a crash costs
-    /// nothing — the next start replays again (P2-19). A failed commit fails
-    /// every item it would have made searchable.
+    /// A failure is logged and counted per item, so one item cannot stop a
+    /// replay; the next change to it, or the next start, reads it again. The
+    /// index is committed once at the end, and a failed commit fails every item
+    /// in it.
     ///
-    /// Returns rather than publishes what it wrote, so that the caller
-    /// decides whether this batch is news (see the module docs), and so that
-    /// nothing is told before the commit at the end.
+    /// Returns what it wrote, for the caller to publish if it is news.
     async fn project_items(&mut self, items: &BTreeSet<ItemId>) -> ProjectedItems {
         let mut projected = ProjectedItems::default();
         let mut unread = items.iter().copied();
@@ -891,13 +836,9 @@ impl ReadModelWriter {
     }
 
     /// Re-reads everything in the document into the read model: every item,
-    /// every item's bookmarks and every wish.
-    ///
-    /// What a start does, and what [`Projection::reindex`] drives — one
-    /// function, because they are the same operation. What it writes is not
-    /// published: a replay is not news (see the module docs). Answers with
-    /// the items that did not project, which are then all that is kept as
-    /// not projected.
+    /// every item's bookmarks and every wish. What a start does, and what
+    /// [`Projection::reindex`] asks for; nothing is published. Answers with the items
+    /// that did not project, which are then all that is kept as such.
     async fn replay(&mut self) -> Reindexed {
         let (items, bookmarked_items, wishes) = tokio::try_join!(
             self.catalogue.item_ids(),

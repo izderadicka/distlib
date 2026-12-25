@@ -1,29 +1,16 @@
 //! What the read model is told to re-read.
 //!
-//! The projection stream §5.4 asks for, deferred out of 2a-2 to here on the
-//! grounds that only its consumer could decide its shape. The consumer exists
-//! now (`distlib-store`), and it decided two things.
+//! **A set of item ids, not a stream of entries**: the read model projects by
+//! re-reading a whole item, so ten writes to one item are one re-read. It
+//! carries no values, which may not have arrived yet; the reader asks the
+//! document.
 //!
-//! **It is a set of item ids, not a stream of entries.** An entry says a field
-//! changed; the read model's unit of work is a whole item, because it projects
-//! by re-reading one — which is what makes a replay idempotent by construction
-//! rather than by argument. Ten writes to one item are therefore one re-read,
-//! and the coalescing has to happen here, before a slow reader can see them.
-//!
-//! **It must never carry the entry's value.** The value is a blob that may not
-//! have arrived, so a stream carrying values either blocks or lies. This
-//! carries neither: it says *which* item to look at, and the reader asks the
-//! document, which is the only thing that knows.
-//!
-//! **The pump below must stay trivial, and that is a hard constraint rather
-//! than a preference.** `Doc::subscribe` is an `async_channel::bounded` written
-//! with `sender.send(event).await` (`iroh-docs-0.101.0/src/engine.rs:212`,
-//! `engine/live.rs:877`), so a subscriber that is slow does not drop events —
-//! it **stalls iroh-docs' own live actor**, and with it the document's sync. So
-//! the pump parses a key, touches a set or a `watch` or sends on an unbounded
-//! channel, and goes back to the stream. Every
-//! slow thing — reading entries, reading content, writing SQLite — happens on
-//! the reader's side of this type.
+//! **The pump below must never wait.** `Doc::subscribe` is a bounded channel
+//! that iroh-docs sends to with an await
+//! (`iroh-docs-0.101.0/src/engine.rs:212`), so a slow subscriber stalls
+//! iroh-docs' live actor, and the sync with it. The pump parses a key and
+//! touches a set, a `watch` or an unbounded channel; everything slow happens on
+//! the reader's side.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -100,11 +87,9 @@ pub struct LastSync {
 /// The two halves of the one subscription to the document: the [`Pump`] that
 /// reads it and the [`Feed`] that is read from.
 ///
-/// Made when the catalogue starts and subscribed when the document opens —
-/// **before** it starts syncing, so nothing it reports is missed. A
-/// subscription made later, by whoever asks for [`Changes`] first, misses the
-/// neighbours the document found while nobody was listening, and then shows
-/// none while it has some (found in phase 4's 4.0).
+/// Made when the catalogue starts and subscribed when the document opens,
+/// **before** it starts syncing, or the neighbours it finds first would be
+/// missed.
 pub(crate) fn feed() -> (Pump, Feed) {
     let pending = Arc::new(Mutex::new(Batch::default()));
     let (woke, woken) = watch::channel(0);
@@ -197,14 +182,9 @@ impl Changes {
     }
 }
 
-/// Where the read model's news is left, and what wakes it to read it.
-///
-/// The pump's, and cloned for the catalogue's content sweep (4b-6): bytes the
-/// sweep fetches reach the store behind iroh-docs' back, so no `ContentReady`
-/// ever says they landed. Every sync round used to say it anyway, with a
-/// `PendingContentReady`, because the catalogue re-offered its peers every
-/// thirty seconds. It is a ten-minute backstop now, and this does the second
-/// job that timer was doing.
+/// Where the read model's news is left, and what wakes it to read it: the
+/// pump's, and the content sweep's too, as nothing else says what the sweep
+/// fetched has landed (4b-6).
 #[derive(Debug, Clone)]
 pub(crate) struct News {
     pending: Arc<Mutex<Batch>>,
@@ -270,14 +250,11 @@ impl Pump {
     }
 
     /// Reads the document's events and records what they are about, until the
-    /// stream ends.
-    ///
-    /// See the module docs for why there is nothing else in this loop: every
-    /// arm is a lock or a `watch` update, and nothing awaits but the stream.
+    /// stream ends. Nothing awaits but the stream: see the module docs.
     ///
     /// A neighbour whose sync round may have missed something is sent on
-    /// `asks.sync_again`, for the catalogue to sync with it once more, and
-    /// content an entry arrived without on `asks.missing`.
+    /// `asks.sync_again`, and content an entry arrived without on
+    /// `asks.missing`.
     pub(crate) async fn run<S>(mut self, mut events: S, asks: &Asks)
     where
         S: Stream<Item = anyhow::Result<LiveEvent>> + Unpin,
@@ -369,33 +346,24 @@ impl Pump {
         }
     }
 
-    /// Whether a sync round with a neighbour began before it became one, with
-    /// a write of this node's since, which neither the round nor the broadcast
+    /// Whether a sync round with a neighbour began before it became one, with a
+    /// write of this node's since, which neither the round nor the broadcast
     /// may have carried (C31).
     ///
-    /// iroh-docs syncs with every new neighbour — but not while a round with
-    /// that peer is already running: `start_connect` drops the request, and
-    /// only a `SyncReport` queues another (`iroh-docs-0.101.0`
-    /// `engine/state.rs:195-206`). A write made in that window is broadcast
-    /// before the neighbour is there to hear it, and the running round compared
-    /// the two sides before the write existed, so neither carries it: it waits
-    /// for the next round with that peer, which may be the catalogue's
-    /// ten-minute backstop.
-    /// Found on macOS CI, with the write and the neighbour 0.1 ms apart. One
-    /// round more, asked for once this one is over, is the round iroh-docs
-    /// dropped.
+    /// iroh-docs syncs with every new neighbour, but drops that request while a
+    /// round with the peer is running (`iroh-docs-0.101.0`
+    /// `engine/state.rs:195-206`). A write made then was broadcast too early
+    /// for the neighbour, and too late for the round, and would wait for the
+    /// next one, up to the backstop. One more round once this one is over is
+    /// the round iroh-docs dropped.
     ///
-    /// **Only for this node's own writes**: the neighbour's are its pump's
-    /// to ask about, from its side of the same round. Without a write the
-    /// round is not asked for, and it must not be: `start_sync` joins gossip
-    /// with the peer too, which in a group past gossip's five neighbours makes
-    /// room by dropping one, whose new neighbour comes up mid-round — a loop
-    /// that kept an idle group of nine syncing ten rounds a second (C67).
+    /// **Only for this node's own writes.** `start_sync` joins gossip with the
+    /// peer too, which past five neighbours drops one, whose new neighbour
+    /// comes up mid-round: asked for without a write, that kept an idle group
+    /// syncing for ever (C67).
     ///
-    /// "Up" and the write are when the pump *heard* them, which is no earlier
-    /// than they happened, so the comparison can cost one spare round and
-    /// never a missed one. The round it asks for starts after that, so it
-    /// never asks again for the same write.
+    /// The times are when the pump heard of each, so this can cost a spare
+    /// round but never miss one, and never asks twice for the same write.
     fn may_have_missed_a_write(&self, sync: &SyncEvent) -> bool {
         let began_before_neighbour = self
             .up_since
@@ -409,13 +377,11 @@ impl Pump {
 }
 
 /// Records what an entry asks the read model to re-read, answering whether it
-/// is news.
-///
-/// An item for one of its own keys, or a rating or review of it (D8). The
-/// item a bookmark points into, for a bookmark: it is not part of that item.
-/// The wish, for a wish entry or a comment on one. A probe failure is sent on
-/// `probe_failures` instead. A key this build does not recognise is left
-/// alone, for the reason [`Key::parse`] gives.
+/// is news: an item for its own keys, its ratings and its reviews (D8); the
+/// item of a bookmark; the wish of an entry or a comment on one. A probe
+/// failure is sent on `probe_failures` instead. A key this build does not know
+/// is left alone, as
+/// [`Key::parse`] says.
 fn note(batch: &mut Batch, probe_failures: &watch::Sender<()>, key: &[u8]) -> bool {
     if let Some(parsed) = Key::parse(key) {
         return batch.items.insert(parsed.item());

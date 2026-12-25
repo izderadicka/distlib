@@ -23,14 +23,13 @@ impl Api {
     /// `library.download` — fetch an item's files from whoever has them, and
     /// write them out to a directory (2b-3).
     ///
-    /// Everything that can be the caller's mistake is refused before the
-    /// answer. The fetching then runs as a task that `library.task` reports
-    /// on, so a page reload does not end it (phase 3's D4). `file` names a
-    /// content hash, the key of an item's files. No deadline: a provider that
-    /// cannot be reached fails rather than hangs.
+    /// What can be the caller's mistake is refused before the answer; the
+    /// fetching then runs as a task that `library.task` reports on, so a page
+    /// reload does not end it (phase 3's D4). There is no deadline: a provider
+    /// that cannot be reached fails.
     ///
     /// Nothing is overwritten, and a failed download leaves the files it
-    /// finished: asking again fetches only what is missing.
+    /// finished, so asking again fetches only what is missing.
     pub(super) async fn download(&self, params: Download) -> Result<DownloadStarted, Error> {
         // The members serving it would refuse its content anyway (5b-5b).
         let membership = self.node.membership();
@@ -191,16 +190,12 @@ impl Api {
     }
 
     /// `library.download`'s background half: fetches what is not here yet and
-    /// writes every file out, reporting progress to `task` as it goes.
-    ///
-    /// Progress is counted across all of the files, so a bar fills once per
-    /// download rather than once per file: a file already here counts as done
-    /// the moment it is found, and one being fetched counts what it has so far.
-    /// A file counts towards `files_done` once it is written out — or at once,
-    /// if it was at its destination already.
+    /// writes every file out, reporting progress to `task` across all of them.
+    /// A file already here counts as done at once; one counts towards
+    /// `files_done` once it is written out, or was at its destination already.
     ///
     /// Every file taken from the store is kept as cache, tagged before it is
-    /// fetched so its bytes are kept from the moment they land.
+    /// fetched.
     async fn fetch_all(
         &self,
         item_id: ItemId,
@@ -310,64 +305,19 @@ impl Api {
             .ok_or_else(|| Error::failed(format!("no such task: {}", params.task_id)))
     }
 
-    /// Asks a core node where the providers are.
+    /// Asks a core node where the providers are. Called by [`OneRefresh`], once
+    /// per download and only after a fetch has failed.
     ///
-    /// Called by [`OneRefresh`], which is what holds it to once per
-    /// `library.download` and to only after a fetch has already failed.
+    /// A follower asks for the directory once, at startup, and an announcement
+    /// is not repeated for a newcomer, so a member holding the only copy could
+    /// stay unreachable for as long as both nodes run (P2-25).
     ///
-    /// **The gap this closes, found by running §9's own acceptance.** A
-    /// follower asks the core group for the directory exactly once, at
-    /// startup, and latches on whatever came back. Two followers that start
-    /// close together lose that race in one direction: the one already in the
-    /// gossip swarm hears the other announce and learns it, while the one
-    /// that arrives later hears nothing, because an announcement is an event
-    /// and nothing repeats it for a newcomer. Nothing then asks again, so a
-    /// member who holds the only copy of a file can stay unreachable for as
-    /// long as both nodes run.
+    /// **The trigger is a fetch that failed, not a member without an address**:
+    /// a peer restarted on a new port has one, at which nobody listens. A
+    /// download whose providers are all reached asks nobody.
     ///
-    /// **How often that really happens is not settled**, and the honest
-    /// account is worth more here than a confident one. With a core node up,
-    /// the startup ask usually covers it — a follower that arrives late gets
-    /// the earlier one's address from the directory, and a peer that moves
-    /// re-announces to everyone already in the swarm. Both were re-run by hand
-    /// while this was moved onto the failure path, and both reached the holder
-    /// on the first try. What is certain is the shape of the hole: one ask,
-    /// at startup, with nothing that asks again, and a restarted core node
-    /// answering it out of a directory that came back empty. This closes that
-    /// without needing to know how wide it is, because on the path it now sits
-    /// on it costs nothing until something has already gone wrong.
-    ///
-    /// **Why here rather than deeper down.** The phase plan carried this out
-    /// of phase 2 saying what was missing was *a single point where "we had
-    /// no address for this member" is observable* — a dial failure surfaces
-    /// inside iroh, inside iroh-docs' downloader and at each protocol client,
-    /// and none of them agree on what the phrase means. This method is such a
-    /// point: it chose the provider list itself, it can ask the directory
-    /// which of them it cannot place, and it is about to fail in front of
-    /// somebody if it goes ahead regardless.
-    ///
-    /// **The trigger is a fetch that failed, not "we hold no address for this
-    /// member".** The second was written first and never fired once: the
-    /// common case is a peer that restarted on a new port, where the address
-    /// lookup answers perfectly well — with somewhere nobody is listening any
-    /// more. A node that cannot be placed at all and a node placed wrongly
-    /// fail identically from here, and only the fetch knows the difference.
-    /// It also means the happy path costs nothing: a download whose providers
-    /// are all reachable never asks anybody anything.
-    ///
-    /// **Best effort, and deliberately quiet about its own failure.** A core
-    /// node that is down or has nothing to say leaves the download exactly
-    /// where it would have been, and the *fetch's* error is the better one to
-    /// report — "could not fetch X from any of the offered providers" tells
-    /// somebody who asked for a file more than "could not ask about an
-    /// address" does.
-    ///
-    /// **What it cannot do**, said here because the acceptance run found it:
-    /// the directory lives on core nodes, so a group whose core is entirely
-    /// unreachable cannot learn anything new about where anybody is. A
-    /// follower holding a stale address for a peer, with no core node to ask,
-    /// stays stuck until one comes back. That is a bigger question than this
-    /// method — see delta P2-25.
+    /// Best effort: if no core node answers, the fetch's error is the better
+    /// one to report. Without any core node a stale address stays stale.
     async fn find_the_providers(&self, providers: &[MemberId]) -> bool {
         // Counted for the log rather than to decide anything, and it earns
         // that: it separates the two failures that look alike from here.
@@ -420,12 +370,11 @@ fn files_to_download(
 
 /// Where in `dest` each file goes, checked before anything is fetched.
 ///
-/// Nothing is overwritten. A file already at its target is refused unless it
-/// is this file byte for byte, which is what a failed earlier download leaves.
-/// Two files on one path are refused too: `library.add` refuses them, but
-/// another member's build may have written them, and `file` picks one. A
-/// filename comes from the shared document, so only its last component is
-/// used.
+/// Nothing is overwritten: a file already at its target is refused unless it is
+/// this file byte for byte, as a failed earlier download leaves it. So are two
+/// files on one path, which another build may have written; `file` picks one.
+/// Only a filename's last component is used, as it comes from the shared
+/// document.
 async fn targets_in(dest: &Path, wanted: Vec<(String, FileRecord)>) -> Result<Vec<Target>, Error> {
     let mut taken: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut targets: Vec<Target> = Vec::with_capacity(wanted.len());
@@ -470,14 +419,10 @@ struct Target {
     in_place: bool,
 }
 
-/// Whether `path` holds exactly the `size` bytes `hash` names.
-///
-/// A content hash is iroh-blobs' hash, and that is the plain BLAKE3 hash of
-/// the bytes — its tree only shapes the verified-streaming outboard, not the
-/// root — so the file is hashed as it stands.
-/// `downloading_again_takes_only_what_is_missing` is what would notice if
-/// that stopped being true. On a blocking thread: it reads the whole
-/// file, and a multi-gigabyte one takes seconds.
+/// Whether `path` holds exactly the `size` bytes `hash` names, which is the
+/// plain BLAKE3 hash of them (`downloading_again_takes_only_what_is_missing`
+/// checks that this stays so). On a blocking thread, as it reads the whole
+/// file.
 async fn already_there(path: &Path, hash: ContentHash, size: u64) -> Result<bool, Error> {
     let owned = path.to_owned();
     let same = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
@@ -494,15 +439,8 @@ async fn already_there(path: &Path, hash: ContentHash, size: u64) -> Result<bool
     same.map_err(|error| Error::failed(format!("{}: {error}", path.display())))
 }
 
-/// The single directory refresh a `library.download` is allowed, and whether
-/// it has been used.
-///
-/// Exists so that "once per call" is a property of a thing with a name rather
-/// than a flag passed around and checked. A download offers every member as a
-/// provider, so a fetch that fails is the first evidence that this node's idea
-/// of where anybody is may be out of date — worth one question to a core node,
-/// and worth it for whichever file fails first rather than only for the first
-/// file, which is why the state outlives any one fetch.
+/// The single directory refresh a `library.download` is allowed, and whether it
+/// has been used: for whichever file fails first, so it outlives any one fetch.
 struct OneRefresh<'a> {
     api: &'a Api,
     providers: &'a [MemberId],
@@ -519,13 +457,8 @@ impl<'a> OneRefresh<'a> {
     }
 
     /// Spends the refresh, and answers whether the fetch that just failed is
-    /// worth trying again.
-    ///
-    /// `false` once it has been spent, whatever the answer was that time: the
-    /// directory is then as fresh as this node can make it, so a fetch failing
-    /// afterwards is failing for a reason no amount of asking will move. That
-    /// is also what keeps this from becoming the thing the phase plan warned
-    /// against — a node answering every transient failure with an RPC.
+    /// worth trying again. `false` once it has been spent: the directory is
+    /// then as fresh as this node can make it.
     async fn spend(&mut self) -> bool {
         !std::mem::replace(&mut self.spent, true)
             && self.api.find_the_providers(self.providers).await
@@ -534,15 +467,8 @@ impl<'a> OneRefresh<'a> {
 
 /// `library.download`'s params.
 ///
-/// `dest` is a directory on the machine this node's API runs on, for the same
-/// reason `library.add`'s `files` are local to it: the listener is loopback
-/// and token-gated (§7.1, P1-25), so the caller's machine and the node's are
-/// the same one. It must already exist — a download is not a reason to
-/// create a directory tree somebody may have typed wrong.
-///
-/// `file` picks one of the item's files by content hash; left out, every file
-/// the item has is downloaded. See [`Api::download`] for why a hash rather
-/// than §7.1's `file_index`.
+/// `dest` is a directory on the node's machine, as `library.add`'s `files` are.
+/// It must exist: creating it could turn a mistyped path into a new directory.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Download {

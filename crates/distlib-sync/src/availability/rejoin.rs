@@ -1,14 +1,12 @@
 //! The availability topic's way back from no neighbours (5f-6, phase 4's
 //! D7(c)).
 //!
-//! The topic is joined once, with the members reachable at that moment. A
-//! node that then has no neighbour hears no heartbeat: it cannot tell who is
-//! online or who holds what. Asking gossip to join again is not enough on its
-//! own, since one failed dial leaves that peer stranded in iroh-gossip on every
-//! topic (phase 4's ground truth 18): every message to it, a join included,
-//! waits for ever. A connection that arrives from the peer is the one thing
-//! that frees it, so this node dials each reachable member itself and hands
-//! the connection to gossip, as an accepted one would be, before joining.
+//! The topic is joined once, with the members reachable then, and a node with
+//! no neighbour hears no heartbeat. Joining again is not enough: after one
+//! failed dial iroh-gossip holds back every message to that peer, on every
+//! topic, until a connection from it arrives. So this node dials each reachable
+//! member itself, and hands the connection to gossip as an accepted one would
+//! be, before it joins.
 
 use std::{convert::Infallible, time::Duration};
 

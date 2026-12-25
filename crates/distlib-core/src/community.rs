@@ -1,18 +1,16 @@
 //! What members say about items, each in keys of their own (phase 4's D8).
 //!
-//! **A community key names the member who wrote it**, and that is what makes
-//! it conflict-free: two members rating one item at once write two keys, not
-//! one key twice. It is also what makes it forgeable. iroh-docs checks only
-//! that an entry is signed by its author, not that the author is the member
-//! the key names, so a reader counts an entry only when the two agree (D9) —
-//! a check the catalogue makes, since only it sees who wrote an entry.
+//! **A community key names the member who wrote it**, so two members rating one
+//! item write two keys. iroh-docs checks who signed an entry, not whether that
+//! is the member its key names, so the catalogue counts an entry only when they
+//! agree (D9).
 //!
-//! **No key is a prefix of another by the same author** (ground truth 10):
-//! writing a key prunes that author's longer keys beneath it. Every key here
-//! ends in a fixed-length id, and nothing writes a bare prefix.
+//! **No key is a prefix of another by the same author**: writing a key prunes
+//! that author's longer keys beneath it. Every key here ends in a fixed-length
+//! id.
 //!
-//! Apart from [`Key`](crate::Key), which stays item-only: the pump and the
-//! replay read `item/…` as an item's own fields, and these are not.
+//! Apart from [`Key`](crate::Key), whose `item/…` keys are an item's own
+//! fields.
 
 use std::{collections::BTreeMap, fmt, str::FromStr};
 
@@ -401,14 +399,10 @@ capped_text!(
 );
 
 /// A member's bookmark on an item (D8): a shared pointer into it, with a note.
-///
-/// **When it last changed is not here.** The document already records when
-/// each entry was written, and a field would be a second answer able to
-/// disagree — the catalogue reads it off the entry, as it does an item's
-/// `last_modified`. When it was *made* is here, since an edit rewrites the
-/// entry.
-///
 /// Checked when read as well as when made, like [`Rating`].
+///
+/// When it last changed is the document entry's own time. When it was made is
+/// here, since an edit rewrites the entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "BookmarkFields")]
 pub struct Bookmark {

@@ -33,33 +33,18 @@ pub(super) struct Fetching {
     pub(super) news: News,
 }
 
-/// How long between one round of the content sweep and the next: the hashes
-/// the pump queued and those waiting to be asked again are looked at.
-///
-/// **This used to be the only thing pacing the opposite case**, and the comment
-/// here claimed that case cost one round of dials every five seconds. Measured,
-/// it did not: two nodes holding entries whose bytes neither has produce a
-/// round every `5s + K × 1.0s` for K stranded hashes — 6.0 s at one, 10.0 s at
-/// five, 25.1 s at twenty. A download that fails against reachable members who
-/// simply lack the bytes costs about a second, so [`FETCH_DEADLINE`] never came
-/// into it and the loop was paced by how much it had already failed at. Which
-/// is the worst shape a backoff can have: the more is stranded, the longer a
-/// *newly* stranded entry waits behind it to be asked even once.
-///
-/// So the pacing is no longer here. It is each hash's own wait, [`Unanswered`],
-/// and this is once again what it says it is: how often the round runs.
+/// How long between one round of the content sweep and the next. How long a
+/// hash nobody served waits is its own, [`Unanswered`], so the round does not
+/// slow down with how many are stranded.
 const FETCH_AGAIN: Duration = Duration::from_secs(5);
 
-/// How long between two reads of the whole document for content not here
-/// (6f-3, C3).
+/// How long between two reads of the whole document for content not here (6f-3,
+/// C3).
 ///
-/// It was every round, and at 2,000 books that was nine tenths of an idle
-/// group's CPU: every entry read and every hash asked of the store every five
-/// seconds. An entry that arrives without its content is queued by the pump
-/// instead, so this is the backstop for what the queue did not hold — a full
-/// queue, or content lost after it arrived — and runs at once when the
-/// membership changes. Every five minutes, at 100k items, it took 7 % of a
-/// core: 21 s a read (6g-8h).
+/// The pump queues an entry that arrives without its content, so this only
+/// covers a full queue, or content lost later. It is long because the read is
+/// not free: at 100k items it took 21 s (6g-8h). A membership change reads it
+/// at once.
 const SWEEP_EVERY: Duration = Duration::from_secs(30 * 60);
 
 /// How many hashes the pump may queue for the sweep before it drops one,
@@ -67,21 +52,12 @@ const SWEEP_EVERY: Duration = Duration::from_secs(30 * 60);
 /// set). Half a megabyte at most.
 pub(super) const MISSING_QUEUED: usize = 10_000;
 
-/// The longest a hash nobody could serve waits before it is asked about again.
+/// The longest a hash nobody could serve waits before it is asked about again:
+/// from [`FETCH_AGAIN`] on, the wait doubles at each failure up to this.
 ///
-/// A hash that could not be fetched is asked again after [`FETCH_AGAIN`], and
-/// after twice as long at each failure, up to this. So a fetch that failed for
-/// a moment, against a member a second behind, is retried within seconds; it
-/// used to wait the whole five minutes (seen on CI as a node that never
-/// projected a book). One nobody can serve still settles at one ask in five
-/// minutes.
-///
-/// **The membership changing asks again at once**, because a member who has
-/// just joined is the likeliest holder of bytes nobody here had. The waits
-/// cover the other way the answer can arrive — a member who was already present
-/// finishing their own download — which nothing tells this node about:
-/// `Op::ContentReady` reaches direct neighbours once, which is the very gap
-/// this sweep exists to paper over.
+/// **A membership change asks again at once**, since a new member is the
+/// likeliest to have the bytes. The waits are for a member already here that
+/// finishes its own download, which nothing tells this node about.
 const ASK_AGAIN: Duration = Duration::from_secs(300);
 
 /// The longest one download is waited on before the sweep moves past it.
@@ -92,19 +68,15 @@ const ASK_AGAIN: Duration = Duration::from_secs(300);
 /// which would be a worse fault than the one it is here to repair.
 const FETCH_DEADLINE: Duration = Duration::from_secs(20);
 
-/// Asks for the content of entries this node holds and was never sent.
+/// Asks for the content of entries this node holds and was never sent:
+/// iroh-docs remembers no provider for an entry relayed by gossip, and
+/// `ContentReady` reaches direct neighbours once. The downloader is given bare
+/// ids, which resolve because members announce where they are (P2-15).
 ///
-/// iroh-docs remembers no provider for an entry relayed by gossip, and the
-/// `ContentReady` that should rescue it reaches direct neighbours once; without
-/// this, such content never arrives. It works only because members announce
-/// where they are (P2-15): the downloader is given bare ids.
-///
-/// Each round looks at what the pump queued and at what is waiting to be asked
+/// Each round looks at what the pump queued and what is waiting to be asked
 /// again; the whole document is read every [`SWEEP_EVERY`] and when the
-/// membership changes, the likeliest moment for somebody to have the bytes. A
-/// hash that did not arrive waits longer at each failure, up to [`ASK_AGAIN`].
-/// What it fetches it tells the read model about, since no `ContentReady`
-/// follows (ground truth 12).
+/// membership changes. The read model is told what was fetched, since no
+/// `ContentReady` follows.
 pub(super) async fn fetch_content_nobody_offered(
     doc: Doc,
     fetching: Fetching,
@@ -290,21 +262,11 @@ async fn fetch_one(
     }
 }
 
-/// The hashes of entries this node holds whose bytes are not in its store.
+/// The hashes of entries this node holds whose bytes are not in its store, read
+/// from the document each time, so nothing has to stay in step with it.
 ///
-/// A set rather than a list because the caller's first use of it is a
-/// membership test — pruning what it has already asked about down to what is
-/// still wanted — and a list would make that quadratic in the size of the
-/// document.
-///
-/// Read from the document every time rather than remembered, so nothing has to
-/// stay in step with it: an entry that arrived while this was not looking is
-/// found on the next sweep, and one whose content landed drops out by itself.
-///
-/// Entries of zero length are skipped. Their hash is the hash of no bytes,
-/// which every store can answer for without asking anybody — and a deletion
-/// looks exactly like one, so asking for it would dial the group on behalf of
-/// an entry that has no content by design.
+/// Entries of zero length are skipped: a deletion looks like one, and has no
+/// content to ask for.
 async fn content_not_here(doc: &Doc, blobs: &BlobStore) -> Result<HashSet<Hash>> {
     let entries = doc
         .get_many(Query::all())

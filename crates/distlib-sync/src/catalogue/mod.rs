@@ -1,22 +1,12 @@
 //! The group's catalogue: one iroh-docs document, replicated between members.
 //!
-//! One document per group, and its identity is *derived* rather than
-//! distributed. The alternative — generating a random namespace secret and
-//! carrying it in the membership log — was built and then thrown away: a
-//! secret every member can read out of the log is not a secret from any
-//! member, and a non-member never gets far enough to use it, because the
-//! allowlist refuses the connection (§5.1 says as much: the namespace secret
-//! is a bearer token of convenience, not access control). What it bought was
-//! an event, a stored-format break and a repair path for groups founded
-//! before it existed. So the key is `blake3(domain || group_id)`, which every
-//! member can compute from what it already has, and the log goes back to
-//! carrying membership alone.
+//! Its key is derived, `blake3(domain || group_id)`, so every member can
+//! compute it and the log need not carry it. It is no secret between members
+//! (§5.1); what keeps others out is the allowlist.
 //!
-//! Everything lives in this one document, under key prefixes (`item/...`, and
-//! later `rating/...`). Separate documents only buy separate *audiences* —
-//! syncing one without the other, or writing one without the other — and
-//! nothing asks for that yet. A later phase that wants it derives a second
-//! key beside this one; nothing here has to move.
+//! Everything is in one document, under key prefixes such as `item/...` and
+//! `rating/...`: a second one would only matter if some data had other readers
+//! or writers.
 
 mod community;
 mod fetching;
@@ -72,19 +62,10 @@ const REPLICAS: &str = "docs.redb";
 
 /// What this subsystem needs advertised on the endpoint.
 ///
-/// **Gossip is not in here, and the catalogue does not work without it.** A
-/// document's live updates travel over the process's gossip swarm, so a node
-/// that does not serve `iroh-gossip` gets whatever the first reconciliation
-/// brought and then never hears another word — quietly, with no error on
-/// either side. One ALPN has one owner (a router keeps the last handler
-/// registered for one, silently), and gossip's owner is the membership node,
-/// which needs it for the log. Anything assembling a process therefore serves
-/// both lists, which is what `distlib::alpns` does.
-///
-/// Declared apart from the handlers for the same reason
-/// [`distlib_consensus::alpns`] is: the endpoint is bound before any handler
-/// exists, so the two lists are written separately and kept in step by being
-/// compared — see the agreement test over the composed set.
+/// **Gossip is not in here, and the catalogue does not work without it**: live
+/// updates travel over it, and a node that does not serve it silently hears
+/// nothing after the first sync. The membership node owns that ALPN, so whoever
+/// assembles a process serves both lists, as `distlib::alpns` does.
 pub fn alpns() -> Vec<Vec<u8>> {
     vec![iroh_docs::ALPN.to_vec(), iroh_blobs::ALPN.to_vec()]
 }
@@ -141,10 +122,10 @@ fn absorb(item: &mut Item, entry: &Entry, value: &[u8]) -> Absorbed {
     let key = String::from_utf8_lossy(entry.key());
     match absorbed {
         Absorbed::Took | Absorbed::Unknown => {}
-        // Both worth saying out loud and neither worth failing for: the first
-        // means somebody wrote something this build cannot read, the second
-        // means the prefix query answered with a key about another item, which
-        // would be a bug in either the query or the key encoding.
+        // Neither is worth failing for. The first means somebody wrote
+        // something this build cannot read, the second that the prefix query
+        // answered with a key of another item, a bug in the query or the key
+        // encoding.
         Absorbed::Unreadable => {
             tracing::warn!(%key, "a catalogue entry holds a value this build cannot read")
         }
@@ -262,16 +243,11 @@ impl Catalogue {
             None => DocumentStore::memory(),
         };
 
-        // `Docs::persistent` would be the obvious call and is deliberately not
-        // used: it pairs the replica store with
-        // `DefaultAuthorStorage::Persistent`, a `default-author` file that is
-        // a second copy of this node's identity and hard-errors when the two
-        // disagree. The author is the node key, derived every start, so there
-        // is nothing to persist and nothing to fall out of step.
-        // Cloned rather than built twice: `downloader` spawns an actor, and a
-        // second one would be a second pool of connections to the same peers.
-        // The engine drives it for the content it knows to ask for; the task
-        // below drives the same one for the content it never asked for.
+        // Not `Docs::persistent`, which keeps a `default-author` file beside
+        // the documents: the author is the node key, so there is nothing to
+        // keep in step. The downloader is cloned, as each one built keeps its
+        // own pool of connections: the engine drives it, and so does the
+        // content sweep below.
         let downloader = blobs.downloader(&transport.endpoint);
         let (documents_protection, writes_since_the_last_pass) = protect
             .map(|protect| (protect.documents, protect.writes))
@@ -351,16 +327,13 @@ impl Catalogue {
         ]
     }
 
-    /// Whether the documents' store still answers: the first of its
-    /// documents, iroh-docs' namespaces, of which a node has one, its
-    /// group's catalogue. That stops for good once a write to its database
-    /// fails, a full disk's for one (6e-0).
+    /// Whether the documents' store still answers, by asking for its first
+    /// document. It stops for good once a write to its database fails, as on a
+    /// full disk (6e-0).
     ///
-    /// **It may never return**: a request that reaches iroh-docs' store as it
-    /// stops is never answered, nor dropped. The store replies to its
-    /// shutdown before it lets go of its queue, and the queue keeps what is in
-    /// it for as long as anyone can still send to it. How long to wait is the
-    /// caller's to say (6g-8d).
+    /// **It may never return**: iroh-docs neither answers nor drops a request
+    /// that reaches the store as it stops. How long to wait is the caller's to
+    /// say (6g-8d).
     pub async fn check(&self) -> Result<()> {
         let mut documents = self
             .inner
@@ -384,11 +357,9 @@ impl Catalogue {
         self.inner.store_metrics.actor_tick_main.get()
     }
 
-    /// Waits until this node has a catalogue to read and write.
-    ///
-    /// Which is to say: until it knows what group it is in. A founder reaches
-    /// this immediately; a node that has just joined waits for its first
-    /// fetch of the membership log.
+    /// Waits until this node has a catalogue to read and write, which is once
+    /// it knows its group: at once for a founder, after the first fetch of the
+    /// membership log for a node that has just joined.
     pub async fn ready(&self) {
         let mut open = self.inner.open.clone();
         // The borrow is dropped before the await, and a value that arrived
@@ -495,21 +466,12 @@ impl Catalogue {
             .map(Some)
     }
 
-    /// The content of one entry, or `None` if it has not arrived here yet.
+    /// The content of one entry, or `None` if it has not arrived here yet: a
+    /// sync brings the key and the value's hash, and the value is fetched
+    /// afterwards.
     ///
-    /// **An entry and its content arrive separately.** Set reconciliation
-    /// brings the key and the hash of its value, and the engine's downloader
-    /// fetches the value afterwards — which is why `LiveEvent` has both
-    /// `InsertRemote { content_status }` and a later `ContentReady`.
-    ///
-    /// So the store is *asked*, rather than the answer inferred from a failed
-    /// read: `get_bytes` reports seven kinds of trouble and only one of them is
-    /// "we do not have this yet", so a caller polling for content to arrive
-    /// would wait for ever on the other six. `None` is that one state. Anything
-    /// that goes wrong on the way stays an error, here as much as in
-    /// [`Self::get`] — the two differ only in how they say "not yet", because
-    /// reading a whole item treats a field still on its way as a field the item
-    /// does not have, while reading one key by name has a caller waiting on it.
+    /// The store is asked whether it has it, rather than that guessed from a
+    /// failed read, which may fail for other reasons; those stay errors.
     async fn content(&self, entry: &Entry) -> Result<Option<bytes::Bytes>> {
         let blobs = self.inner.blobs.store().blobs();
         let hash = entry.content_hash();
@@ -527,22 +489,11 @@ impl Catalogue {
     }
 
     /// Hashes and stores `path`'s bytes as one blob backing this catalogue,
-    /// without writing any entry that points at it.
+    /// without writing any entry that points at it. Copied in, so the caller's
+    /// file may move or go once this returns.
     ///
-    /// **Copies the bytes in** (iroh-blobs' `ImportMode::Copy`, what
-    /// [`iroh_blobs::api::blobs::Blobs::add_path`] defaults to) rather than
-    /// referencing the file where it sits, so the caller's own copy can move
-    /// or be deleted the moment this returns — a file `library.add` was
-    /// pointed at is not this node's responsibility to keep in place.
-    ///
-    /// Into the *same* store [`Self::protocols`] serves
-    /// [`iroh_blobs::ALPN`] from, which is what makes the result fetchable by
-    /// anyone the moment an entry names it — there is only one blob store
-    /// backing one catalogue, the one 2a-2 wired in at construction.
-    ///
-    /// Kept only while the returned [`ImportedFile`] is held, since the item
-    /// it belongs to, and so the tag that keeps it, is not known until every
-    /// file of the item is hashed.
+    /// Kept only while the returned [`ImportedFile`] is held: the item it
+    /// belongs to, and so its tag, is not known until every file is hashed.
     pub async fn add_file(&self, path: &Path) -> Result<ImportedFile> {
         let size = tokio::fs::metadata(path)
             .await
@@ -595,23 +546,16 @@ impl Catalogue {
             .map(|read| read.item))
     }
 
-    /// [`Self::item`], with what a read model needs beside it.
+    /// [`Self::item`], with what a read model needs beside it, which cannot be told
+    /// from the item itself:
     ///
-    /// Two extra facts, both of which the fold into an [`Item`] destroys and
-    /// neither of which can be recovered from the result:
+    /// * **when it last changed**, the newest timestamp among its entries
+    ///   (§5.2's `last_modified`);
+    /// * **whether anything was left out**, as an item whose content is still
+    ///   arriving reads as a smaller one.
     ///
-    /// * **when it last changed** — the newest timestamp among the entries it
-    ///   was built from, which is §5.2's `last_modified`. It is not a field,
-    ///   because nobody writes it: the document already records when each entry
-    ///   was written, and a field would be a second answer able to disagree.
-    /// * **whether anything was left out** — an item whose content is still
-    ///   arriving reads as a smaller item, and the two are indistinguishable
-    ///   afterwards. A reader that projected one needs to know to come back.
-    ///
-    /// And its ratings and reviews, read as [`Self::ratings`] and
-    /// [`Self::reviews`] read them, since a re-read of the item is when they
-    /// are projected. **They do not make an item**: an item nobody has
-    /// written an entry of is still `None`, however many members rated it.
+    /// And its ratings and reviews. **They do not make an item**: one nobody
+    /// has written an entry of is `None`, however many members rated it.
     pub async fn read_item(&self, id: ItemId) -> Result<Option<ReadItem>> {
         let doc = self.document()?;
         let query = Query::single_latest_per_key().key_prefix(Key::prefix_of(id));
@@ -750,7 +694,7 @@ impl Catalogue {
     /// Watches the catalogue for what a read model has to re-read.
     ///
     /// Take this **before** replaying the document: see [`Changes`]. One
-    /// reader only — see [`Feed::changes`].
+    /// reader only — see `Feed::changes`.
     pub fn changes(&self) -> Result<Changes> {
         self.document()?;
         Ok(self.inner.feed.changes())

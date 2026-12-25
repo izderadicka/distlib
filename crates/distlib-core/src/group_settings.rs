@@ -116,7 +116,7 @@ pub enum PledgeStanding {
     Enough,
     /// Below the requirement: warned, not refused.
     Under,
-    /// The requirement more than [`FAR_UNDER_FACTOR`] times the pledge: an
+    /// The requirement more than `FAR_UNDER_FACTOR` times the pledge: an
     /// add or a pledge change that gets here is refused.
     FarUnder,
 }

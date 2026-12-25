@@ -1,22 +1,18 @@
-//! A voter that hears from no leader reads the log as a follower would
-//! (#194 finding 1, 5e-9).
+//! A voter that hears from no leader reads the log as a follower would (#194
+//! finding 1, 5e-9).
 //!
-//! A voter away while a member was admitted and promoted comes back refusing
-//! that member as a leader: it decides who may speak Raft, and who may connect
-//! at all, from its own view, which predates the newcomer. Only the leader
-//! replicates, so it would never receive the entries that make the newcomer
-//! legitimate to it. A node in the middle of its own promotion refuses a
-//! leader promoted after it sat down the same way, as a learner that goes on
-//! naming its old leader. So a seated node that has accepted no
-//! `AppendEntries` for [`UNHEARD_AFTER`], and does not lead, fetches the signed
-//! log past what it applied from every voter it knows or is pointed to, folds
-//! it onto a copy of its membership, and lets whoever that names as core speak
-//! Raft to it, until its own state machine has applied that far.
+//! A voter decides from its own membership who may speak Raft to it. One that
+//! was away while a member was admitted and promoted would refuse that member
+//! as its leader, and only a leader sends it the entries that say otherwise. So
+//! a seated node that has accepted no `AppendEntries` for [`UNHEARD_AFTER`],
+//! and does not lead, fetches the signed log past what it applied from every
+//! voter it knows or is pointed to, folds it onto a copy of its membership, and
+//! lets whoever that names as core speak Raft to it until its own state machine
+//! has applied that far.
 //!
-//! **Authority stays with the signed log.** The fold is the one every node
-//! runs, so a source can withhold entries, which leaves this node as stuck as
-//! before, but cannot forge them. The fetched entries never reach the Raft log
-//! or the state machine: those still take entries only from a leader.
+//! A source can withhold entries but not forge them. What is fetched never
+//! reaches the Raft log or the state machine, which take entries only from a
+//! leader.
 
 use std::{
     collections::{BTreeSet, VecDeque},

@@ -1,31 +1,19 @@
-//! The node's web UI (§7.3): its files, and how they are served.
+//! The node's web UI (§7.3): its files, and how they are served. `distlib-api`
+//! hands every request that is not its own to [`page`], and answers in its own
+//! envelope what this does not take.
 //!
-//! A crate of its own so that the UI can grow — more pages, more static
-//! files, its own npm project under `web/` — without `distlib-api` growing
-//! with it, and so that a change to the UI rebuilds this crate and not the
-//! API's. It knows nothing of JSON-RPC: `distlib-api` serves the API's routes
-//! and hands every other request to [`page`], answering in its own envelope
-//! whatever this does not take.
-//!
-//! **Open, where the API is not** (D3). Nothing here is about this node: the
-//! HTML and the bundle are the same bytes for every group, and everything a
-//! page shows it asks `/rpc` and `/events` for, with the token. A browser
-//! cannot set a header on its first navigation, so gating these would mean a
-//! cookie or a token in the path — both worse than what they would protect.
+//! **Open, where the API is not** (D3): the files are the same for every group,
+//! and a page asks `/rpc` and `/events` for everything it shows, with the
+//! token. A browser cannot set a header on its first navigation.
 //!
 //! **A single-page app**: a path that names no file, `/members` say, answers
-//! with `index.html`, and the page routes itself. A path that looks like a
-//! file — it has an extension — and is not one is not taken, so it is
-//! answered as missing: a missing script handed HTML instead is a confusing
-//! error in a browser's console, and a missing one reported as missing is
-//! not.
+//! with `index.html`. One with an extension that is no file is not taken, so a
+//! missing script is reported as missing.
 //!
-//! **Built or not, `cargo build` works** (D7). The files come from
-//! `web/dist`, which `npm run build` writes and git ignores; when it is not
-//! there, `index.html` is the committed `placeholder.html` saying how to build
-//! it. A release build embeds what `web/dist` held when it was compiled; a
-//! debug build reads the folder as it runs, so rebuilding the UI needs no
-//! rebuild of the node.
+//! **Built or not, `cargo build` works** (D7). The files come from `web/dist`,
+//! which `npm run build` writes; without it, `index.html` is the committed
+//! `placeholder.html`. A release build embeds them, a debug build reads them as
+//! it runs.
 
 use std::borrow::Cow;
 

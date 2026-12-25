@@ -1,15 +1,11 @@
-//! Who holds what, by the heartbeats this node has heard (phase 4's D3).
-//!
-//! The rules alone, like [`super::online`]: the service feeds this every beat
-//! and every base list it fetches, and asks it which bases to fetch. Fetching
-//! is the service's business; nothing here touches the network.
+//! Who holds what, by the heartbeats this node has heard (phase 4's D3). The
+//! rules alone, like [`super::online`]: the service feeds it beats and base
+//! lists, and asks it which bases to fetch.
 //!
 //! **A beat's change replaces the last one; it never adds to it.** `added` and
-//! `removed` are counted from the member's base, so an item added and then
-//! lost again before the next base is simply in neither list. Applying each
-//! beat's change on top of the last would keep it for ever. So the previous
-//! change is undone before the new one is applied — which needs only the
-//! previous change, not a copy of the base.
+//! `removed` are counted from the member's base, so an item added and lost
+//! again is in neither list. The previous change is undone before the new one
+//! is applied, or it would stay for ever.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 

@@ -1,7 +1,5 @@
-//! The data directory layout.
-//!
-//! Everything a node owns lives under one root, so a container mounts a single
-//! volume and a backup is one directory:
+//! The data directory layout: everything a node owns, under one root to mount
+//! or back up.
 //!
 //! ```text
 //! <root>/
@@ -9,20 +7,12 @@
 //! ├── config.toml      configuration (see [`crate::config`])
 //! ├── keys/node.key    ed25519 secret key, 0600
 //! ├── api.token        local api bearer token, 0600
-//! ├── raft.redb        membership log + state machine   (phase 1)
-//! ├── docs/            iroh-docs replicas               (phase 2)
-//! ├── blobs/           iroh-blobs content store         (phase 2)
-//! ├── db/              SQLite read model                (phase 2)
-//! └── index/           tantivy full-text index          (phase 2)
+//! ├── raft.redb        membership log + state machine
+//! ├── docs/            iroh-docs replicas
+//! ├── blobs/           iroh-blobs content store
+//! ├── db/              SQLite read model
+//! └── index/           tantivy full-text index
 //! ```
-//!
-//! Accessors exist for the paths that are used today; the rest are listed above
-//! so each phase adds its accessor here rather than inventing a path locally.
-//!
-//! `raft.redb` is one file rather than the `raft/` directory this doc used to
-//! promise, and the doc was the thing that was wrong: openraft's log and state
-//! machine share a single redb database, which is what makes a node's whole
-//! consensus state one thing to copy or delete.
 
 use std::{
     cmp::Ordering,

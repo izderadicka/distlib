@@ -207,7 +207,7 @@ impl Storage {
         Arc::clone(&self.inner.room_made)
     }
 
-    /// Evicts cached items, in [`eviction_order`], until `files` of `item`,
+    /// Evicts cached items, in `eviction_order`, until `files` of `item`,
     /// to be kept for `reason`, fit under the limit alongside everything
     /// kept. Never `item` itself, nor anything kept for a mandatory reason.
     /// When even that is not enough, all that can go is evicted anyway:

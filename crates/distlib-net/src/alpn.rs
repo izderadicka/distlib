@@ -1,13 +1,9 @@
-//! The ALPN registry.
+//! The ALPN registry: every protocol distlib speaks over an iroh connection, in
+//! one place so that no two collide.
 //!
-//! Every protocol distlib speaks over an iroh connection is named here, so two
-//! phases cannot pick colliding identifiers and the set offered by the endpoint
-//! is derived from one list rather than assembled at each call site.
-//!
-//! Names follow `distlib/<protocol>/<version>`. The version is a wire-format
-//! version: a breaking change to the framing gets a new ALPN, so old and new
-//! nodes fail to negotiate rather than misinterpreting each other.
-//!
+//! Names follow `distlib/<protocol>/<version>`. A breaking change to a protocol
+//! takes a new version, so old and new nodes fail to negotiate rather than
+//! misread each other.
 
 /// Liveness check. Echoes a payload back with a `pong:` prefix.
 pub const PING: &[u8] = b"distlib/ping/0";
@@ -27,14 +23,9 @@ pub const RAFT: &[u8] = b"distlib/raft/0";
 /// serving both would mean serving Raft to whoever could propose.
 pub const MEMBERLOG: &[u8] = b"distlib/memberlog/0";
 
-/// The ALPNs [`crate::Node`] serves.
-///
-/// Not "every ALPN that exists": an endpoint must offer exactly what its router
-/// handles, since advertising a protocol with no handler means negotiating it
-/// successfully and then refusing every stream. [`RAFT`] is deliberately absent
-/// — `Node` has no Raft to serve it with, and a node running consensus builds
-/// its own router and passes the wider set to
-/// [`crate::endpoint::configure`].
+/// The ALPNs [`crate::Node`] serves. Not every one there is: an endpoint that
+/// advertises a protocol nothing handles refuses its every stream. A node
+/// running consensus passes a wider set to [`crate::endpoint::configure`].
 pub fn registered() -> Vec<Vec<u8>> {
     vec![PING.to_vec()]
 }

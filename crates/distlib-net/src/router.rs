@@ -17,17 +17,11 @@ use iroh::{
 /// the router anyway, so this is the shape they end up in regardless.
 pub type Protocols = Vec<(Vec<u8>, Box<dyn DynProtocolHandler>)>;
 
-/// Starts accepting `protocols` on `endpoint`.
+/// Starts accepting `protocols` on `endpoint`, which has to advertise each of
+/// their ALPNs already, for the time before this is called.
 ///
-/// The endpoint must already advertise every ALPN given here. It does not have
-/// to be told again: [`Router::spawn`] calls `set_alpns` with exactly what it
-/// accepts. What the endpoint was built with matters for the window before
-/// this is called, which is why the two lists are declared separately and
-/// tested against each other.
-///
-/// An ALPN given twice keeps the last handler, silently — iroh's protocol map
-/// is a `BTreeMap`. So each protocol must have exactly one owner among the
-/// callers whose lists are joined here.
+/// An ALPN given twice keeps the last handler, silently, so each protocol must
+/// come from one caller only.
 pub fn serve(endpoint: Endpoint, protocols: Protocols) -> Router {
     protocols
         .into_iter()

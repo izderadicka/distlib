@@ -17,15 +17,9 @@ use crate::{
 /// Length of a raw ed25519 secret key.
 const KEY_LEN: usize = 32;
 
-/// Loads the secret key at `path`, refusing to create one.
-///
-/// The right call for anything that is *using* an identity rather than
-/// establishing one. `distlib run` is the case that matters: pointed at an
-/// empty directory it would otherwise mint a key and start a node that is
-/// nobody — in no group, listening on a port nobody was told about — and the
-/// only symptom is a member id the operator has never seen before. The
-/// directory being wrong is the fact worth reporting, and this is the call
-/// that can report it.
+/// Loads the secret key at `path`, refusing to create one: `distlib run` in the
+/// wrong directory would otherwise start as a new member nobody knows, instead
+/// of saying the directory is wrong.
 pub fn load_secret_key(path: &Path) -> Result<SecretKey> {
     match fs::read(path) {
         Ok(bytes) => {

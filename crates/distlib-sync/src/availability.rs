@@ -1,19 +1,11 @@
-//! Who is online, and which items this node holds — what its heartbeat says
-//! (phase 4's D4 and D6).
+//! Who is online, and which items this node holds, which is what its heartbeat
+//! says (phase 4's D4 and D6).
 //!
-//! The heartbeat is [`Availability`]; the rest of this file is the set its
-//! holdings are read from.
-//!
-//! **A set this node keeps, not a question asked per row.** Whether an item is
-//! held changes only when its files do — a download lands, its file list
-//! arrives — and each of those passes through something
-//! that can say so: the projection, which reads every item the document
-//! changes, and `library.download`, which knows when a fetch is done. Asking
-//! the blob store on every read instead would be one lookup per file per row
-//! of every listing.
-//!
-//! In memory only, like everything about availability (§5.6): the projection's
-//! replay at every start fills it again.
+//! The heartbeat is [`Availability`]; the rest of this file is the set of held
+//! items. Kept rather than asked of the blob store for each row of a listing:
+//! it changes only when a file lands or a file list arrives, and the projection
+//! and `library.download` see both. In memory only (§5.6); the projection fills
+//! it again at every start.
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -80,15 +72,12 @@ impl Holdings {
         }
     }
 
-    /// Works out again whether `item` is held, and records the answer.
+    /// Works out again whether `item` is held, and records the answer: held
+    /// means **every one of its files is complete here and kept for the item**.
     ///
-    /// Held means **every one of its files is complete here and kept for
-    /// the item**.
-    ///
-    /// **Kept, not only here**: a file whose tags are released, an evicted
-    /// item's, stays complete until the next collection deletes it, and is
-    /// not held meanwhile. A file kept only by another item's tag counts as
-    /// not held either, which under-claims rather than over-claims.
+    /// An evicted item's files stay complete until the next collection, and are
+    /// not held meanwhile. Nor is a file kept only by another item's tag, which
+    /// claims too little rather than too much.
     pub async fn recheck(&self, item: &Item) -> Result<bool> {
         // Collected first: an iterator of closures held across the await
         // below would make this future not `Send`.

@@ -1,14 +1,6 @@
-//! Attribution for log entries.
-//!
-//! §4.2 calls the log "signed events" and has followers verify what the core
-//! serves them. The transport already authenticates *who handed us the log* —
-//! iroh connections are mutually authenticated by member key — so what a
-//! signature adds is attribution of the entry itself: a compromised core node
-//! cannot invent a `MemberExpelled` and attribute it to someone else.
-//!
-//! It does not defend against a core node that simply refuses to serve entries,
-//! or serves a stale prefix. That is Raft's problem, and it is outside §2's
-//! threat model in any case.
+//! Who said what: each log entry is signed by its proposer (§4.2), so a core
+//! node cannot make one up in somebody else's name. It can still withhold
+//! entries or serve an old prefix, which is outside §2's threat model.
 
 use distlib_core::MemberId;
 use iroh::{SecretKey, Signature};
@@ -19,17 +11,10 @@ use crate::{
     event::{MembershipEvent, Timestamp},
 };
 
-/// Domain separation for membership signatures.
-///
-/// Versioned, so a change to the encoding below is a new tag rather than a
-/// silent change of meaning — the same reason `ItemId` carries one. Note the
-/// pre-image includes `MemberId`s in their serde form (a string), so changing
-/// how a member id renders would change every signature; that is what bumping
-/// this tag is for.
-///
-/// v2 added `changed_at` to the pre-image. Without the bump an entry signed by
-/// a v1 build would fail with `BadSignature` — indistinguishable from
-/// tampering — rather than as the version mismatch it is.
+/// Domain separation for membership signatures. Bump it with any change to the
+/// encoding below, or entries signed by another build fail as `BadSignature`,
+/// as if tampered with. The pre-image has member ids in their serde form, so a
+/// change to that counts too.
 const SIGNING_DOMAIN: &[u8] = b"distlib.membership.v2";
 
 /// A membership event, with the member who proposed it and their signature.

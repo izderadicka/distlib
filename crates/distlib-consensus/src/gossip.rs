@@ -1,26 +1,13 @@
-//! Telling the group the log has moved.
+//! Telling the group that the log has moved, and where members are (§4.2).
 //!
-//! §4.2: "committed entries announced via gossip; peers fetch missing suffix
-//! from any core node". This is the announcing half — the fetching half is
-//! [`crate::raft::memberlog`], and it stays exactly as it was. Nothing here
-//! carries the log, decides anything, or is trusted.
+//! The entries themselves are fetched ([`crate::raft::memberlog`]), and that is
+//! where they are verified. "The log reaches index N" is a hint and needs no
+//! security: too high costs a follower a fetch that finds nothing, too low is
+//! ignored.
 //!
-//! **The announcement needs no security, and gets none.** It says only "the log
-//! reaches index N". A member who lies high makes followers ask a core node and
-//! find nothing new; one who lies low is ignored, because a follower keeps the
-//! highest it has seen and its own cursor decides what it asks for. Everything
-//! that matters is verified when the entries themselves arrive: signed events,
-//! folded by the same rules a core node applies.
-//!
-//! So this is a hint, and the poll behind it is what makes it safe to treat as
-//! one. Gossip is best-effort — a member that misses a message must not stall
-//! until the next change — so the follow loop keeps its own timer and this only
-//! makes it prompt.
-//!
-//! Why gossip rather than every follower holding a connection to a core node:
-//! §2 allows for thousands of members against three to seven core nodes. Asking
-//! each of them to keep a subscription open, or to poll briskly, does not
-//! survive that. Epidemic broadcast does, which is why the design names it.
+//! Gossip is best effort, so the follow loop keeps a timer of its own and this
+//! only makes it prompt. It is what spares three to seven core nodes a
+//! connection or a brisk poll from each of thousands of members.
 
 use std::time::Duration;
 
@@ -73,14 +60,9 @@ enum Announcement {
     /// The sender has applied the log up to this index.
     Applied { up_to: u64 },
 
-    /// Where a member says it can be reached.
-    ///
-    /// **Signed, unlike [`Self::Applied`] beside it**, and the asymmetry is the
-    /// point. Lying about the log costs a peer one wasted fetch; an address is
-    /// the thing other nodes will *dial*. And the check that would otherwise be
-    /// free is unavailable — `Message::delivered_from` names the neighbour that
-    /// relayed a message, not the member that made it, so an epidemic broadcast
-    /// cannot attribute anything by itself. See [`SignedAddress`].
+    /// Where a member says it can be reached. Signed, unlike [`Self::Applied`]:
+    /// others will dial it, and `Message::delivered_from` names the neighbour
+    /// that passed a message on, not its author. See [`SignedAddress`].
     ReachableAt(Box<SignedAddress>),
 }
 
@@ -92,14 +74,12 @@ pub fn topic_for(group: GroupId) -> TopicId {
     TopicId::from_bytes(*group.as_bytes())
 }
 
-/// Every other member this node knows how to reach, and where.
+/// Every other member this node knows how to reach, and where: a core member's
+/// address is in the log, anybody else's is known once they announced it.
 ///
-/// A core member's address is in the log; anybody else's is known only once
-/// they have announced it. **The one rule for whom to dial**, shared by the
-/// membership topic and the catalogue, because naming a member with no address
-/// is not harmless: the dial fails, and in iroh-gossip one failed dial strands
-/// that peer on *every* topic until it dials us (phase 4's ground truth 18 —
-/// C25 was two followers stranding each other this way at startup).
+/// **The one rule for whom to dial**, for the membership topic and the
+/// catalogue. A member with no address must not be dialled: in iroh-gossip one
+/// failed dial strands that peer on every topic until it dials us (C25).
 pub fn reachable<'a>(
     membership: &'a MembershipState,
     me: MemberId,
@@ -154,47 +134,17 @@ pub async fn announce_log(state_machine: StateMachineStore, sender: &GossipSende
 /// would broadcast once per neighbour it acquires.
 const LEAST_BETWEEN_ANNOUNCEMENTS: Duration = Duration::from_secs(5);
 
-/// Tells the group where this node can be reached, and keeps telling it.
+/// Tells the group where this node can be reached, and keeps telling it. Every
+/// member runs it: a follower's address is nowhere in the log (P2-14).
 ///
-/// Runs on **every** member, core and follower alike, which is new: a follower
-/// used to hold only the receiving half of the topic and never say anything.
-/// It has to now, because a follower's address is the one thing the log cannot
-/// carry — `MemberRecord` has no address field and Raft's node map holds voters
-/// — so if a follower does not say where it is, nobody can find out (P2-14).
+/// It speaks when it joins the topic, when its own address changes, and **when
+/// it hears where somebody new is**, who has probably not heard of this node
+/// either. A new neighbour is not a trigger: two members who cannot resolve
+/// each other never become neighbours.
 ///
-/// **Three triggers, no timer.** Joining the topic; this endpoint's own address
-/// changing; and **hearing where somebody new is**.
-///
-/// That last one is what carries a late joiner, and it took a failing test to
-/// find out. A neighbour arriving sounds like the answer and is not — that was
-/// tried first: two members who cannot yet resolve each other never *become*
-/// neighbours, so in a group whose swarm is a star around one core node, nobody
-/// downstream ever sees the newcomer arrive. Deleting that trigger broke no
-/// test, so it is not here.
-///
-/// What does reach everyone is the newcomer's own announcement, relayed. So
-/// hearing about somebody is taken as a reason to say where we are: somebody
-/// this node has only just heard of has probably not heard of this node either.
-///
-/// **Deliberately symmetric, which is why it has to be shown to terminate.**
-/// Every node speaking makes every other node speak, so the question is not
-/// whether the rate is bounded — the floor below does that — but whether it ever
-/// reaches zero. It does, and the reason is one line down in
-/// [`Directory::learn`]: a member restating an address we already hold is *not*
-/// a change, so it does not wake this loop. A late joiner is news once, to each
-/// node, and after that round nobody has anything to say.
-///
-/// **It was not always ours to claim.** Before that check, every accepted
-/// statement counted — including the repeats — and this loop would have run for
-/// as long as the group was up. What hid it is that iroh-gossip discards a
-/// message whose id it has already seen, and a repeat *is* byte-identical: the
-/// signature is deterministic and the payload carries no clock. So the cascade
-/// died in the broadcast layer, on a 90-second cache whose retention is a
-/// default in somebody else's crate, and a duplicate still crossed the wire to
-/// every neighbour before being dropped — each of which answers `Prune` and
-/// moves this node to its lazy set, so the *next* real announcement reaches it
-/// the slow way. None of that is a property to build on. See
-/// [`distlib_core::SignedAddress`] for the other half of the trap.
+/// There is no timer, and it falls silent: a member repeating an address
+/// already held is no change to [`Directory::learn`], so it does not wake this
+/// loop, and a newcomer is news once to each node.
 pub async fn announce_address(
     endpoint: &Endpoint,
     secret: &SecretKey,
@@ -271,17 +221,9 @@ async fn broadcast(sender: &GossipSender, announcement: &Announcement) {
 
 /// Hears what the group says: where its members are, and how far the log goes.
 ///
-/// **Runs on every member now.** A core node used to drop the receiving half
-/// entirely, because everything `Applied` could tell it was something Raft had
-/// already told it. It has to listen now, since `ReachableAt` is the only way
-/// any node learns where a follower is — including a core node, which has to
-/// know in order to serve the group's directory.
-///
-/// The cost of that is worth naming rather than discovering: every core node
-/// now decodes every announcement from every member, and §2 allows for
-/// thousands of members against three to seven core nodes. So `Applied` is
-/// discarded on a core node *at the point of decoding*, and no hint is derived
-/// from anything on one.
+/// Every member listens, a core node for the addresses it serves as the group's
+/// directory. It drops `Applied` as soon as it is decoded, since Raft tells it
+/// that and thousands of members may be announcing.
 pub async fn listen(
     mut receiver: GossipReceiver,
     hints: watch::Sender<Hint>,

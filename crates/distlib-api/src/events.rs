@@ -1,18 +1,11 @@
 //! `GET /events`: §7.2's event stream, as server-sent events.
 //!
-//! **One bus, many producers, and none of them waits.** Everything that has
-//! news publishes into a `tokio::sync::broadcast` with `let _ = send(..)`: the
-//! send is synchronous, never awaited, and succeeds whether or not anybody is
-//! listening — which is most of a node's life. A watcher that reads too slowly
-//! is skipped past rather than waited for, and told so with `resync`. That is
-//! the whole reason for a lossy channel here: the producers are the membership
-//! log, the catalogue's projection and the downloads (3a-5), and a browser tab
-//! left in the background must never be able to hold any of them up.
-//!
-//! Replacing the bus with something that "never drops an event" — a bounded
-//! `mpsc` per watcher, say — would bring that stall straight back, and would
-//! look like an improvement while doing it. Events carry ids and a page
-//! refetches (D2), so a dropped event costs one refetch, not correctness.
+//! **One bus, many producers, and none of them waits.** Each publishes into a
+//! `tokio::sync::broadcast`, whether or not anybody listens. A watcher that
+//! reads too slowly is moved past what it missed and told so with `resync`; it
+//! refetches (D2), so a dropped event costs one request. A channel that never
+//! drops an event would let a browser tab in the background hold up the
+//! membership log.
 
 use std::{convert::Infallible, time::Duration};
 
@@ -48,22 +41,16 @@ pub fn bus() -> broadcast::Sender<Event> {
     broadcast::channel(CAPACITY).0
 }
 
-/// The frames one watcher reads: a comment, `first`, then everything on the
-/// bus until it closes.
+/// The frames one watcher reads: a comment, `first`, then everything on the bus
+/// until it closes. `first` is what it would have heard had it connected
+/// sooner: the downloads already running.
 ///
 /// **The comment is for Firefox**, whose `fetch` resolves only once the body
-/// has sent something, where Chromium's resolves on the headers. With nothing
-/// to say, the first bytes were the keep-alive [`KEEP_ALIVE`] later, so the
-/// page read "Connecting…" for fifteen seconds while it worked (found by hand
-/// after phase 3, measured as 15.0 s in Firefox against 3 ms in Chromium). A
-/// comment is what a keep-alive is, so every watcher already skips it.
+/// has sent something: without it a page showed "Connecting…" until the first
+/// [`KEEP_ALIVE`].
 ///
-/// `first` is what the watcher would have heard had it been connected sooner
-/// — the downloads already running, as `GET /events` uses it.
-///
-/// `Lagged` is not the end of the stream — the receiver has been moved past
-/// what it missed and carries on — so it becomes a `resync` frame, which a
-/// page answers with the same refetch as any other event.
+/// `Lagged` does not end the stream: it becomes a `resync` frame, which a page
+/// answers by refetching.
 pub(crate) fn frames(
     first: Vec<Event>,
     receiver: broadcast::Receiver<Event>,

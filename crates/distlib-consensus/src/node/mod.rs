@@ -54,29 +54,15 @@ use crate::{
 /// The file holding a node's whole Raft state, under its data directory.
 pub const RAFT_DB: &str = "raft.redb";
 
-/// The ALPNs a [`MembershipNode`] serves.
+/// The ALPNs a [`MembershipNode`] serves, which its endpoint must advertise.
+/// Wider than [`alpn::registered`], which covers only what `distlib-net` can
+/// serve alone.
 ///
-/// What the endpoint must advertise, since an endpoint offering a protocol its
-/// router cannot handle negotiates it and then refuses every stream. Wider than
-/// [`alpn::registered`], which covers only what `distlib-net` can serve alone.
-/// Belt and braces rather than the mechanism: iroh's `Router` calls
-/// `set_alpns` with whatever it accepts, so what a node *serves* is what it
-/// ends up advertising either way. This keeps the endpoint honest in the window
-/// before the router is up, and says in one place what a node answers.
-///
-/// **The same set on every node, which it did not used to be.** Until 2.3-2
-/// this took a `core: bool` and left the consensus protocols off a follower,
-/// on the argument that advertising a protocol you cannot answer means
-/// negotiating it and then refusing every stream. That argument was right and
-/// is now outweighed: a `Router`'s protocols are fixed when it spawns, and
-/// `Router::shutdown` closes the *endpoint*, so a node cannot start serving a
-/// protocol later. A follower that may be promoted therefore has to be
-/// listening before it has anything to answer with.
-///
-/// Handlers check [`crate::raft::Seat`] for each operation. Consensus mutations,
-/// proposals and directory requests require a seat; a seatless member can still
-/// serve retained memberlog history, refer a follower to its current core, or
-/// acknowledge retirement. Those read-only operations grant no voter authority.
+/// The same on every node, voter or not: a router's protocols are fixed once it
+/// is built, so a follower that may be promoted has to be listening already.
+/// Handlers ask `Seat` whether there is a Raft to answer with; a
+/// node without one still serves the log's history, refers a follower to the
+/// core, and acknowledges retirement.
 pub fn alpns() -> Vec<Vec<u8>> {
     vec![
         alpn::PING.to_vec(),
@@ -97,24 +83,13 @@ pub(crate) const ELECTION_TIMEOUT_MAX: u64 = 2_000;
 /// Raft's timing, in milliseconds: a heartbeat every quarter second, and an
 /// election after one to two seconds without one.
 ///
-/// openraft's defaults are 50ms and 150–300ms, which suit voters on one LAN.
-/// A group of friends' machines is not that — voters may reach each other
-/// through a relay, over a home uplink, on a machine that is busy with other
-/// things — and one stall past the election timeout costs a term: the leader
-/// is deposed, proposals in flight fail with nobody to forward to, and the
-/// group spends the next election unable to commit. Found by Windows CI: under
-/// load, 22 of 24 freshly founded test groups re-elected within three seconds
-/// on the defaults, some of them four times; on these values none did (P3-4).
+/// openraft's defaults, 50 ms and 150–300 ms, suit voters on one LAN. These may
+/// reach each other through a relay or on a busy machine, and one stall past
+/// the timeout deposes the leader and fails the proposals in flight (P3-4). The
+/// price is a second or two before a dead leader is replaced.
 ///
-/// The price is detection: a leader that really has died is replaced after one
-/// to two seconds rather than a fraction of one, which nothing in a membership
-/// log notices.
-///
-/// **Nothing is ever purged** (C43): openraft still snapshots, but keeps every
-/// entry behind the snapshot, so the signed log is the group's whole history
-/// and a follower can always read it from the founding entry. With nothing
-/// purged, openraft never sends a snapshot to a voter either, so every core
-/// node holds the whole log too.
+/// **Nothing is ever purged** (C43): every node keeps the signed log from the
+/// founding entry, so a follower can always read it from there.
 fn raft_config() -> Config {
     Config {
         heartbeat_interval: 250,
@@ -322,26 +297,11 @@ fn protocols_for(
     (raft, memberlog)
 }
 
-/// A core node asks another core node where the group is, once, at startup.
+/// A core node asks another core node where the group is, once, at startup: it
+/// has missed what was announced while it was down (C4), and unlike a follower
+/// it runs no follow loop to ask from.
 ///
-/// **The half of 2a-5 that was missing** (carried item C4). A follower asks for
-/// the directory in its follow loop; a core node runs `core_group::enact`
-/// instead and never that loop, so a core node that restarted came back with an
-/// empty directory and answered `Request::Directory` with an empty list — for
-/// as long as it ran, because announcements are events and a settled group
-/// makes none. The other core nodes still answered, so this was a degradation
-/// rather than a break, which is why it was recorded rather than rushed.
-///
-/// **At startup and nowhere else**, which is the decision the item was waiting
-/// on. The alternative on the table — also ask when this node notices it is
-/// answering with fewer addresses than the group has members — is a second
-/// trigger wanting a rule about how often, and it treats a symptom this one
-/// removes at the source. A core node that has just started is the only core
-/// node whose directory is empty for a reason nothing else will fix.
-///
-/// Best effort and quiet about failing, like every other use of this ask: a
-/// group of one core node has nobody to ask and says so at `debug`, and a node
-/// whose peers are all down is no worse off than before it tried.
+/// Best effort: with nobody to ask it is no worse off than before.
 async fn ask_once_for_the_directory(me: MemberId, client: MemberlogClient, sources: SharedSources) {
     if !follower::ask_for_the_directory(me, &client, &sources).await {
         tracing::debug!("no other core node said where the group is");
@@ -461,34 +421,20 @@ impl std::fmt::Debug for MembershipNode {
 impl MembershipNode {
     /// Starts consensus on `endpoint`, storing state under `data_dir`.
     ///
-    /// The caller owns the [`Transport`] and the router: from phase 2 on,
-    /// iroh-docs needs the same `Gossip` this node announces on and all of it
-    /// accepted on one router, so there cannot be a second of either. What
-    /// this node needs served it declares through [`Self::protocols`], which
-    /// the caller hands to [`distlib_net::serve`] once every subsystem has
-    /// said the same. The node is therefore not answering anything until the
-    /// caller has done that.
+    /// The caller owns the [`Transport`] and the router, which other subsystems
+    /// share. Nothing is answered until it has handed [`Self::protocols`], with
+    /// theirs, to [`distlib_net::serve`].
     ///
-    /// `hooks` must be the same instance installed on the endpoint: the
-    /// eviction task reaches connections through it, and a different instance
-    /// would have an empty table.
+    /// `hooks` must be the instance installed on the endpoint, which has its
+    /// connections, and `allowlist` the write half of the pair it reads, seeded
+    /// with the configured members: a core node cannot get the log before it
+    /// may connect. Once a `GroupFounded` is applied, the log replaces the
+    /// seed.
     ///
-    /// `allowlist` must be the write half of the pair `hooks` reads. The caller
-    /// creates it seeded with the bootstrap set, because core nodes cannot
-    /// replicate the log without connecting and cannot connect without an
-    /// allowlist — the founding set has to come from outside the log exactly
-    /// once. From the moment a `GroupFounded` is applied, the log wins and the
-    /// seed is never consulted again.
-    ///
-    /// `core` is the configured core group — `[consensus] core` — with an
-    /// address for each. It decides two things, and only until the log can
-    /// decide them instead: whether this node is a voter, and who it will
-    /// speak to before it has a log of its own. A node not listed there is a
-    /// follower, and fetches the log from the ones that are.
-    ///
-    /// Once a `GroupFounded` has been applied the log wins, here as everywhere:
-    /// a node the group was founded without is a follower whatever its config
-    /// says.
+    /// `core` is `[consensus] core`, with addresses. Until the log says better,
+    /// it decides whether this node votes and whom it speaks to; after that, a
+    /// node the group was founded without is a follower whatever its
+    /// configuration says.
     pub async fn start(
         transport: Transport,
         hooks: AllowlistHooks,
@@ -543,16 +489,8 @@ impl MembershipNode {
         let role = Role {
             me: id,
             config: Arc::new(raft_config().validate().map_err(raft_failed)?),
-            // Every node serves the same protocols, and the seat decides which
-            // of them can actually answer. Not a simplification: a `Router`'s
-            // protocols are fixed when it spawns, and `Router::shutdown` closes
-            // the endpoint — so a follower that may be promoted has to be
-            // listening on `distlib/raft/0` before it has a Raft to listen
-            // with. See [`alpns`].
-            //
-            // Forwarding does not go through this factory: a proposal travels
-            // over `distlib/memberlog/0`, which every member may speak, while
-            // the factory serves Raft's own replication between voters.
+            // For Raft's own replication between voters: a proposal goes over
+            // `distlib/memberlog/0`, which every member may speak.
             network: RaftNetworkFactoryImpl::new(endpoint.clone(), connections.clone()),
             log,
             state_machine: state_machine.clone(),
@@ -622,18 +560,11 @@ impl MembershipNode {
         &self.endpoint
     }
 
-    /// What this node needs the caller's router to serve, and with what.
-    ///
-    /// Exactly the ALPNs [`alpns`] names, which is the one thing a test can
-    /// check: the endpoint is built from that list before any handler exists,
-    /// so the two are declared separately and can only be kept in step by
-    /// being compared. An endpoint offering a protocol nothing handles
-    /// negotiates it and then refuses every stream (P1-11).
-    ///
-    /// Gossip is in here although this crate did not author the handler. What
-    /// must be served and what we wrote are different questions, and it is the
-    /// first that the router and the endpoint both need answered — so the
-    /// node, which is the thing that gossips, is what says so.
+    /// What this node needs the caller's router to serve, and with what:
+    /// exactly the ALPNs [`alpns`] names, since an endpoint advertising a
+    /// protocol nothing handles would refuse its every stream (P1-11). The two
+    /// are declared apart, as the endpoint is built first, and a test compares
+    /// them.
     pub fn protocols(&self) -> Protocols {
         vec![
             (alpn::PING.to_vec(), Box::new(PingProtocol) as Box<_>),
@@ -704,26 +635,12 @@ impl MembershipNode {
         self.own_address.clone()
     }
 
-    /// Asks a core node, once, where the group's members are — and answers
+    /// Asks a core node, once, where the group's members are, and answers
     /// whether one replied.
     ///
-    /// The other half of 2a-5, which built only the startup ask. The phase
-    /// plan carried the rest out of phase 2 with the reason it was left:
-    /// *"There is no single place that detects it"* — a dial failure surfaces
-    /// inside iroh, inside iroh-docs' downloader and at each protocol client
-    /// separately, and the three do not agree on what "cannot be resolved"
-    /// even means. So what was wanted first was *a single point where "we had
-    /// no address for this member" is observable*, and `library.download` is
-    /// one: it picks its own provider list, can see which of them
-    /// [`Self::known_addresses`] cannot place, and is about to fail visibly if
-    /// it goes ahead anyway.
-    ///
-    /// **A refresh, not a retry loop.** One ask of one core node, made by a
-    /// caller that has already decided it needs one — which is what keeps this
-    /// from becoming the thing that note warned against, a node answering
-    /// every transient failure with an RPC. The follow loop's own startup ask
-    /// is this same function; see `ask_for_the_directory` for why one answer
-    /// is enough.
+    /// For a caller that finds a member [`Self::known_addresses`] cannot place,
+    /// as `library.download` may. One question of one core node, not a retry
+    /// loop.
     pub async fn refresh_addresses(&self) -> bool {
         follower::ask_for_the_directory(self.id, &self.memberlog, &self.sources).await
     }
@@ -763,16 +680,11 @@ impl MembershipNode {
         stopped.expect("waited for until it was set")
     }
 
-    /// Resolves if this node discovers it has been expelled from its group.
+    /// Resolves if this node discovers it has been expelled from its group;
+    /// never on a core node, which holds the log itself. A follower learns it
+    /// when every core node that answers turns it away, and stops following.
     ///
-    /// Never, on a core node: it holds the log itself, so there is nobody to
-    /// refuse it. A follower learns it the only way it can — every core node
-    /// that answers turns it away — and stops following at that point, because
-    /// a node outside the group has nothing to fetch and no business asking.
-    ///
-    /// Callers are expected to shut down. That is a decision for whoever
-    /// started the node rather than for the node, which is why this reports
-    /// rather than exits.
+    /// Shutting down is for the caller to decide.
     pub async fn expelled(&self) {
         let mut watcher = self.expelled.subscribe();
         loop {
@@ -841,15 +753,9 @@ impl MembershipNode {
         .map(|_| ())
     }
 
-    /// Stops consensus and this node's background tasks.
-    ///
-    /// Not the router or the endpoint: the caller owns both, serves other
-    /// subsystems on them, and shuts them down after this returns — see
-    /// `distlib::Runtime::shutdown`, which keeps the order this used to have.
-    /// Takes `&self` rather than `self` so the node can be shared.
-    ///
-    /// The local API serves from the same node this returns to, and an owning
-    /// shutdown would mean prising it back out of the `Arc` they share.
+    /// Stops consensus and this node's background tasks. Not the router or the
+    /// endpoint, which the caller owns and shuts down after this returns: see
+    /// `distlib::Runtime::shutdown` for the order.
     pub async fn shutdown(&self) {
         self.allowlist_updates.abort();
         self.evictions.abort();
@@ -869,14 +775,9 @@ impl MembershipNode {
         // Before Raft stops, so a change in flight is abandoned rather than
         // outliving the thing it was changing.
         stop(&self.core_group);
-        // Abort rather than a graceful stop, and safe to be: the only durable
-        // thing the follow loop does is `apply_followed`, whose commit runs
-        // inside `spawn_blocking` — which tokio does *not* cancel, so a redb
-        // transaction either never starts or runs to completion. Aborting
-        // between the in-memory fold and that commit leaves the projection
-        // ahead of the database, and the node is going away, so the database is
-        // what the next start reads. There is nothing here a shutdown signal
-        // would let it finish more tidily.
+        // Aborting is safe: the follow loop's only durable step commits inside
+        // `spawn_blocking`, which tokio does not cancel, so it runs whole or
+        // not at all, and the next start reads the database.
         stop(&self.follow);
 
         // Out of its seat, so that a second call has nothing to stop; closed,

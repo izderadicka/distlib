@@ -49,15 +49,9 @@ impl Timestamp {
     }
 }
 
-/// Who a member is, as founding or admission states it.
-///
-/// No pledge: a pledge is set only by its owner (D8), and these events are
-/// signed by somebody else, so every member joins at 0 and pledges with its
-/// own [`MembershipEvent::PledgeChanged`].
-///
-/// Per delta P0-2 there is no separate `node_id`: v1 defines member and
-/// endpoint identity as equal, and Phase 2 introduces `DeviceId` at the point
-/// multi-device makes it mean something.
+/// Who a member is, as founding or admission states it. No pledge: only its
+/// owner sets one (D8), and somebody else signs these events, so every member
+/// joins at 0. The endpoint's id is the member's (P0-2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberProfile {
     /// The member's identity, and the key their connections are authenticated by.
@@ -76,15 +70,12 @@ pub struct MemberProfile {
 /// for which one wins — and only the signed one means anything.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MembershipEvent {
-    /// The first entry in every log. Establishes the group and its founders,
-    /// who become both the initial members and the initial core group.
+    /// The first entry in every log: the group and its founders, who are its
+    /// first members and its first core group.
     ///
-    /// Each founder is paired with the address it is reachable at. This is the
-    /// only place the log records an address, and it is not decoration: every
-    /// other member is found by id, because gossip and the address book supply
-    /// the rest (P1-39) — but the core group is what a node holding no log yet
-    /// has to dial in order to *get* one, so those addresses cannot come from
-    /// the log's own contents by any other route.
+    /// Each founder comes with an address, since a node with no log yet has to
+    /// dial the core group to get one. Every other member's address comes from
+    /// gossip (P1-39).
     GroupFounded {
         group_id: GroupId,
         founders: Vec<(MemberProfile, NodeAddr)>,
@@ -117,29 +108,16 @@ pub enum MembershipEvent {
 
     /// A core member agrees to a proposal that is waiting for approvals (§4.4).
     ///
-    /// `proposal` is the **log index** the proposal was applied at, not its
-    /// subject. Two pending proposals about the same person therefore stay
-    /// distinguishable, and the index is already the currency here — it is what
-    /// [`crate::MembershipState::changed_at`] speaks in.
-    ///
-    /// Appended, not inserted — see the note at the end of this enum.
+    /// `proposal` is the log index it was made at, so two about the same person
+    /// stay apart.
     Approved { proposal: u64 },
 
-    /// The member who made a proposal takes it back.
+    /// The member who made a proposal takes it back. Its proposer alone may: a
+    /// core member who could would have a veto over the majority.
     ///
-    /// The deliberate way to clear a pending proposal, as against the automatic
-    /// one 2.2-3 adds. **Its proposer alone may withdraw it**, and that is the
-    /// whole rule: letting any core member withdraw would hand one of them a
-    /// veto over a decision a majority of the others were reaching, which is
-    /// precisely what the thresholds exist to prevent. Nobody else has anything
-    /// to take back.
-    ///
-    /// New variants go **here, at the end, and nowhere else.** postcard encodes
-    /// an enum variant by its declaration index, so inserting one anywhere above
-    /// would renumber every variant after it: entries already written would
-    /// deserialise as a different event, and every signature's pre-image would
-    /// change. Appending leaves both alone, which is why `SIGNING_DOMAIN` has
-    /// not had to move for either of these.
+    /// **New variants go here, at the end.** postcard encodes a variant by its
+    /// position, so one inserted above would change what every stored entry
+    /// after it means, and what its signature covers.
     Withdrawn { proposal: u64 },
 
     /// A member's build speaks every group protocol up to `max` (5d-7).
@@ -182,26 +160,14 @@ fn within(field: &'static str, text: &str, limit: usize) -> Result<()> {
 }
 
 impl MembershipEvent {
-    /// Checks the free-text this event carries against the limits above.
+    /// Checks the free text this event carries against the limits above.
     ///
-    /// **Checked before an entry is proposed, not while it is folded**, which
-    /// is the one rule in this crate that deliberately does not live in
-    /// [`crate::MembershipState::apply`]. Everything there is a rule about
-    /// what the state may *become*, and every node has to reach the same
-    /// verdict about it. This is a rule about what the log should be made to
-    /// carry, and by the time the fold sees an entry every node already has
-    /// the bytes — a megabyte display name refused at the fold is a megabyte
-    /// replicated, stored and re-read on every cold start regardless. So it
-    /// goes at the two places a proposal enters the log:
-    /// [`crate::MembershipNode::propose`] for one made here, and
-    /// [`crate::raft::memberlog::MemberlogProtocol`] for one forwarded by a
-    /// follower.
-    ///
-    /// The consequence, stated rather than papered over: a core node that
-    /// skipped this could still commit an oversized entry, and every other
-    /// node would fold it. That is the §2 threat model — members do not attack
-    /// the protocol — and this is a foot-gun guard, the same standing as the
-    /// empty-core-group refusal (P2-4).
+    /// **Checked before an entry is proposed, not when it is folded**: by then
+    /// every node stores it already. So it is checked where a proposal enters
+    /// the log, in
+    /// [`crate::MembershipNode::propose`] and, for one a follower forwards, in
+    /// [`crate::raft::memberlog::MemberlogProtocol`]. It guards against mistakes: an
+    /// oversized entry a core node committed all the same would be folded.
     pub fn within_limits(&self) -> Result<()> {
         match self {
             Self::GroupFounded { founders, .. } => founders.iter().try_for_each(|(member, _)| {
@@ -221,20 +187,13 @@ impl MembershipEvent {
         }
     }
 
-    /// Builds the founding event, deriving the group id from the founders.
+    /// Builds the founding event, deriving the group id from the founders:
+    /// `BLAKE3(tag || n || sorted[ member_id ] || at)`. Sorted, so the order
+    /// they are listed in does not matter; `at` separates two groups of the
+    /// same founders.
     ///
-    /// Derived rather than random so it needs no RNG and can be recomputed by
-    /// anyone reading the log: `BLAKE3(tag || n || sorted[ member_id ] || at)`.
-    /// The founder set is sorted for the same reason `ItemId` sorts its hashes —
-    /// so the value does not depend on the order they were listed in — and `at`
-    /// separates two groups founded by the same people.
-    ///
-    /// Fallible because the derivation is only well defined for a set. A
-    /// repeated founder would put `n` and the hashed sequence out of step with
-    /// the membership the event actually establishes — the state folds founders
-    /// into a map, so `[a, a, b]` yields two members but an id derived from
-    /// three entries. Two different events would then describe the same group
-    /// under different ids.
+    /// Refuses a repeated founder: the state folds founders into a map, so the
+    /// id would come from more of them than the group has.
     pub fn found(
         founders: Vec<(MemberProfile, NodeAddr)>,
         settings: GroupSettings,
@@ -272,17 +231,9 @@ pub(crate) fn check_settings(settings: &GroupSettings) -> Result<()> {
         })
 }
 
-/// The founders' ids, sorted — if the set is a valid one: non-empty, and no
-/// member twice.
-///
-/// One function for both because they are one pass, and because the two callers
-/// want the same list for related reasons. [`MembershipEvent::found`] hashes it,
-/// so the order is part of the group id; the duplicate rule is a scan of
-/// adjacent pairs, which only means anything on a sorted list.
-///
-/// Sorting `MemberId` sorts by the key's bytes — `iroh::PublicKey` compares
-/// `as_bytes()`, and the newtype's derived `Ord` delegates to it — which is what
-/// lets one list serve a byte-oriented hash and an equality scan alike.
+/// The founders' ids, sorted, if there are any and no member is there twice.
+/// [`MembershipEvent::found`] hashes them in this order, so the order is part of
+/// the group id.
 fn checked_ids(founders: &[(MemberProfile, NodeAddr)]) -> Result<Vec<MemberId>> {
     if founders.is_empty() {
         return Err(ConsensusError::NoFounders);

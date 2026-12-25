@@ -1,13 +1,11 @@
 //! The projection: committed events folded into who the group currently is.
 //!
-//! This is a pure function of the log, and deliberately knows nothing about
-//! Raft, storage or the network. Everything a node enforces — the connection
-//! allowlist, the pledge table, the set of Raft voters — is *derived* here
-//! rather than configured anywhere, which is the whole point of Phase 1.
+//! A pure function of the log, which knows nothing of Raft, storage or the
+//! network. What a node enforces, the allowlist, the pledges and the Raft
+//! voters, is derived from it.
 //!
-//! Ordered collections throughout: iteration order is part of the value once
-//! this gets snapshotted and compared across nodes, so `BTreeMap`/`BTreeSet`
-//! rather than the hashed equivalents.
+//! Ordered collections throughout, since iteration order is part of what nodes
+//! snapshot and compare.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -145,14 +143,9 @@ fn target(event: &MembershipEvent) -> Option<MemberId> {
     }
 }
 
-/// What an event is *about*, for deciding which pending proposals conflict with
-/// it and which a change has made stale.
-///
-/// Wider than [`target`] in two directions: an admission is about somebody too,
-/// and the core group is a subject in its own right even though it is not a
-/// member. That second one is the whole of what 2.2-3 needed — before it, a
-/// pending `CoreGroupChanged` was the one kind of proposal nothing could ever
-/// conflict with and nothing could ever clear.
+/// What an event is about, for deciding which pending proposals conflict with
+/// it and which a change has made stale. Wider than [`target`]: an admission is
+/// about somebody too, and the core group is a subject of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Subject {
     Member(MemberId),
@@ -174,26 +167,13 @@ fn subject(event: &MembershipEvent) -> Option<Subject> {
 
 /// Whether the core group just enacted leaves `proposed` unsafe to approve.
 ///
-/// A pending `CoreGroupChanged` carries the *whole* desired core group rather
-/// than a delta (P1-23), so approving it later writes its map wholesale. That
-/// is only safe where the map still agrees with the change just made:
-/// anywhere it does not, approving it would silently revert that change. With
-/// `relay_mode = "disabled"` the worst case is putting a moved core node's
-/// dead address back, carrying a majority's signature — the failure 2.1
-/// existed to close. So staleness wins ties, and the caller says out loud
-/// which proposal it dropped.
+/// A pending `CoreGroupChanged` carries the whole core group it wants (P1-23),
+/// so approving it writes all of it. It is stale if it names a member the
+/// change moved, at anything other than where the change put them: approving it
+/// would revert the change.
 ///
-/// **The rule: a map is stale iff it names a member the change moved, at
-/// anything other than where the change put them.** Judged only over the
-/// members the change actually moved, because the rest of the map is nobody's
-/// business here.
-///
-/// Absence is the case worth spelling out, because it is what the blunt rule
-/// this replaced got wrong. A map that does not name somebody is proposing to
-/// *demote* them, and that is compatible with any change to where they are —
-/// approving it does not revert the move, it makes the move moot. So omission
-/// never counts against a map, and a demotion keeps the approvals it has
-/// gathered while the member it is about changes address underneath it.
+/// A member it does not name is one it demotes, wherever they are now, so an
+/// omission never makes it stale.
 fn superseded_by(
     proposed: &[(MemberId, NodeAddr)],
     before: &BTreeMap<MemberId, NodeAddr>,
@@ -216,16 +196,10 @@ impl MembershipState {
 
     /// Verifies `signed` and folds it in, as the entry at `index`.
     ///
-    /// Verification happens here rather than at the point the entry arrived, so
-    /// there is no path into the state that skips it. Every rule lives here for
-    /// the same reason: this runs identically on every node, core or follower,
-    /// so every node reaches the same verdict about the same entry. A check
-    /// anywhere else — the API, the protocol handler — would be decoration, and
-    /// two nodes disagreeing about whether an entry applied would be a split
-    /// membership.
-    ///
-    /// On error the state is left untouched: every rule is checked before
-    /// anything is mutated, so a rejected event cannot half-apply.
+    /// Every rule is checked here and nowhere else, since this runs the same on
+    /// every node: a check elsewhere could make two nodes disagree about
+    /// whether an entry applied. All are checked before anything changes, so on
+    /// error the state is as it was.
     pub fn apply(&mut self, index: u64, signed: &SignedEvent) -> Result<()> {
         // Reaching the event verifies it; there is no accessor that does not.
         let event = signed.event()?;
@@ -290,24 +264,20 @@ impl MembershipState {
         Ok(())
     }
 
-    /// Whether this proposer may *submit* this event.
+    /// Whether this proposer may submit this event.
     ///
-    /// Being a member is enough to submit an admission or an expulsion — §4.4
-    /// step 1 says "any member", and step 2 is where the ceremony lives; see
-    /// [`Self::approvals_needed`]. Three events are not like that:
+    /// Any member may submit an admission or an expulsion (§4.4); how many
+    /// approvals it takes is [`Self::approvals_needed`]'s. Others may not:
     ///
-    /// * a pledge is a promise about the proposer's *own* storage, and §5.5
-    ///   makes custodian assignment depend on it, so letting anyone rewrite
-    ///   anyone else's would let one member move everybody's data; and it is
-    ///   never below the group's minimum (phase 5's D8);
-    /// * the core group is the set of Raft voters, and a non-voter rewriting it
-    ///   could remove every voter but themselves;
-    /// * an approval *is* §4.4 step 2, so only a core node casts one.
-    ///
-    /// A member's protocol support is its own too, and never below the
-    /// group's; a raise goes one step up, and only while the whole core
-    /// supports it (5d-7). Re-checked on every approval, so a core member
-    /// added meanwhile without support stops a raise in flight.
+    /// * a pledge and a protocol support are their member's own; a pledge is
+    ///   never below the group's minimum (D8), a support never below the
+    ///   group's protocol;
+    /// * a core group change comes from a core member: anybody else could
+    ///   remove every voter but themselves;
+    /// * only a core member approves;
+    /// * a raise goes one step up, and only while the whole core supports it
+    ///   (5d-7). Checked again on every approval, since a core member may have
+    ///   been added meanwhile.
     fn authorise(&self, proposer: MemberId, event: &MembershipEvent) -> Result<()> {
         match event {
             MembershipEvent::PledgeChanged { member, .. } if *member != proposer => {
@@ -361,20 +331,12 @@ impl MembershipState {
         }
     }
 
-    /// How many core approvals `event` needs before it takes effect.
+    /// How many core approvals `event` needs before it takes effect: a majority
+    /// of the voters to change who votes, one for everything else.
     ///
-    /// One rule: **changing who votes takes a majority of voters, everything
-    /// else takes one.** The majority is computed rather than configured, which
-    /// §4.4's "configurable quorum" is not — the fold has to reach the same
-    /// verdict on every node, so a per-node setting would split the membership.
-    /// Configurable means *in the log*, and that needs a policy event the log
-    /// does not have; §5.5's weight cap needs exactly the same machinery, so it
-    /// gets built once, there.
-    ///
-    /// Measured against the core group as it stands **now**, not as it stood
-    /// when the proposal was made: promoting a fourth voter into a group of
-    /// three needs two approvals, not three. Joint consensus makes it arguable
-    /// either way, so it is written down.
+    /// Computed rather than configured: every node has to reach the same number
+    /// from the log. Measured against the core group as it is now, not as it
+    /// was when the proposal was made.
     pub fn approvals_needed(&self, event: &MembershipEvent) -> usize {
         match event {
             // A pledge is the member's own (P1-20). Nobody else has standing to
@@ -390,31 +352,20 @@ impl MembershipState {
         }
     }
 
-    /// Whether `approvals` are enough for `event` to take effect.
+    /// Whether `approvals` are enough for `event` to take effect, the only
+    /// place this is decided.
     ///
-    /// **The only place a threshold is decided**, so a proposal that arrives
-    /// already approved and one that gets there five entries later are answered
-    /// by the same rule rather than by two that have to agree.
-    ///
-    /// Both sides of the comparison are measured against the core group as it
-    /// stands *now*: how many approvals are needed, and which of the ones held
-    /// still count. An approval from somebody since demoted or expelled is not
-    /// a voter's agreement, and counting it would let a shrinking core carry
-    /// decisions on the word of people who have left it.
+    /// Measured against the core group as it is now, both how many are needed
+    /// and which of those given count: an approval from somebody since demoted
+    /// or expelled is not a voter's.
     fn decided(&self, event: &MembershipEvent, approvals: &BTreeSet<MemberId>) -> bool {
         self.counting(approvals).count() >= self.approvals_needed(event)
     }
 
-    /// The approvals on `proposal` that still count toward its threshold.
-    ///
-    /// The same set [`Self::decided`] measures, exposed because anything
-    /// showing an operator "1 of 2" has to show the same 1. Reporting the raw
-    /// set beside a threshold computed from the current core group produces
-    /// sentences like "5 of 2, still waiting", which reads as a broken group
-    /// rather than as four approvals from people who have since left it.
-    ///
-    /// While a proposal is pending this is always fewer than
-    /// [`Self::approvals_needed`] — a proposal with enough is not pending.
+    /// The approvals on `proposal` that count toward its threshold, as
+    /// `decided` measures them: what an operator is shown has to be the
+    /// same number. Always fewer than [`Self::approvals_needed`] while it is
+    /// pending.
     pub fn approvals_counting<'a>(
         &'a self,
         proposal: &'a Proposal,
@@ -449,20 +400,12 @@ impl MembershipState {
         }
     }
 
-    /// Records a submitted change, applying it at once if the approvals it
-    /// arrives with are already every approval it needs.
+    /// Records a submitted change, and applies it at once if it arrives with
+    /// every approval it needs.
     ///
-    /// It arrives with at most one — the proposer's own, and only when they are
-    /// a core member, since a follower's agreement does not count toward a
-    /// quorum of core nodes. So the two cases this decides between are "takes
-    /// one approval, and here it is" and "needs more than it has". Everything
-    /// that needs more waits in [`Self::pending`] for the rest to arrive as log
-    /// entries of their own, and [`Self::approve`] is what puts them there.
-    ///
-    /// That a core proposer's own proposal counts as their approval is what
-    /// keeps a core operator's `distlib admit` and `distlib expel` a single
-    /// step, as they are today: what changes is a *follower* submitting one,
-    /// and a core member being removed.
+    /// It arrives with at most one, its proposer's, which counts when they are
+    /// a core member: so a core member's `distlib admit` is a single step.
+    /// Anything that needs more waits in [`Self::pending`].
     fn submit(&mut self, index: u64, proposer: MemberId, event: &MembershipEvent) -> Result<()> {
         let mut approvals = BTreeSet::new();
         if self.is_core(&proposer) && target(event) != Some(proposer) {
@@ -473,16 +416,12 @@ impl MembershipState {
             return self.enact(event);
         }
 
-        // One waiting proposal per subject. Two about the same thing split the
-        // approvals they need and neither reaches its threshold, and the shape
-        // that really bites is one member asking over and over: each attempt
-        // makes a fresh entry and spreads the approvals thinner.
+        // One waiting proposal per subject: two would split the approvals they
+        // need, and neither might reach its threshold.
         //
-        // Refused rather than superseded, because superseding would let anybody
-        // discard the approvals a proposal had gathered by proposing again.
-        // That leaves a slot only its proposer can clear — which is what
-        // `Withdrawn` is for, and what the `pending_expiry` setting is for when the
-        // proposer has gone away: one past its deadline no longer holds the slot.
+        // Refused rather than superseded, since anybody could otherwise discard
+        // the approvals a proposal has by proposing again. Its proposer clears
+        // the slot with `Withdrawn`, or `pending_expiry` does.
         if let Some(proposed_about) = subject(event)
             && let Some((waiting, _)) = self.pending.iter().find(|(waiting, pending)| {
                 !self.expired(**waiting, index) && subject(&pending.event) == Some(proposed_about)
@@ -518,15 +457,12 @@ impl MembershipState {
             return Err(error);
         }
 
-        // Built beside the stored set rather than into it, so the error path
-        // below puts back exactly what it took out. The set holds at most one
-        // entry per core member, so this is a handful of ids.
+        // Built beside the stored set, so the error path below puts back what
+        // it took.
         //
-        // Inserting is idempotent rather than refused as a repeat, because a
-        // proposal can become sufficient with nobody approving it — the core
-        // group shrinking lowers the threshold under one already sitting there
-        // — and nothing re-examines a pending proposal on its own. An existing
-        // approver saying so again is what makes that reachable.
+        // A repeated approval is accepted: a shrinking core group lowers the
+        // threshold under a waiting proposal, and only another approval has it
+        // examined again.
         let mut approvals = entry.approvals.clone();
         approvals.insert(approver);
 
@@ -545,14 +481,10 @@ impl MembershipState {
         }
     }
 
-    /// Takes back a proposal, at the request of the member who made it.
+    /// Takes back a proposal, for the member who made it.
     ///
-    /// **The authorisation lives here rather than in [`Self::authorise`]**, and
-    /// deliberately: the rule is "you proposed it", which needs the pending map
-    /// to check, and `authorise` sees only the event. Leaving it to
-    /// `authorise`'s catch-all would let any member withdraw anybody's
-    /// proposal — the veto that [`MembershipEvent::Withdrawn`] exists *not* to
-    /// be.
+    /// Authorised here rather than in [`Self::authorise`], which sees only the
+    /// event: whose proposal it is needs the pending map.
     fn withdraw(&mut self, proposal: u64, member: MemberId) -> Result<()> {
         let Some(entry) = self.pending.get(&proposal) else {
             return Err(ConsensusError::UnknownProposal { proposal });
@@ -573,14 +505,10 @@ impl MembershipState {
         index.saturating_sub(proposal) > self.settings.pending_expiry.get()
     }
 
-    /// Whether the rules still allow `approver` to approve `entry`.
-    ///
-    /// Re-checked here rather than only when the proposal was made, because the
-    /// group can move in between and that gap is precisely where this kind of
-    /// thing goes wrong: the proposer must still be a member, and must still be
-    /// allowed to have proposed what they did.
-    ///
-    /// And the proposal must not have [expired](Self::expired).
+    /// Whether the rules still allow `approver` to approve `entry`: the group
+    /// may have moved since it was proposed. Its proposer must still be a
+    /// member and still allowed to propose it, and it must not have
+    /// [expired](Self::expired).
     fn still_allowed(
         &self,
         index: u64,
@@ -603,20 +531,9 @@ impl MembershipState {
     }
 
     /// Puts a decided change into the state, and drops the pending proposals it
-    /// has made stale.
-    ///
-    /// A proposal about somebody whose membership just changed is answering a
-    /// question that has moved: a pending expulsion of a member who has since
-    /// been expelled has nothing left to do, and one of a member who has since
-    /// been re-admitted was decided against a group they were not in.
-    ///
-    /// The core group is judged differently, by [`superseded_by`]: it is the
-    /// one subject where two proposals routinely coexist, because a
-    /// voter-changing map waits for a majority while an address-only one
-    /// enacts on a single approval and sails straight past it. Dropping every
-    /// pending core proposal whenever the map moved at all discarded approvals
-    /// nobody had withdrawn, so the pending map is now compared against the
-    /// change rather than assumed stale by it.
+    /// has made stale: those about a member whose membership just changed, and
+    /// those for a core group that would revert this change, by
+    /// [`superseded_by`].
     fn enact(&mut self, event: &MembershipEvent) -> Result<()> {
         // Kept across the change: what superseded a pending core map is the
         // difference between these two, not either one alone.
@@ -824,18 +741,13 @@ impl MembershipState {
             MembershipEvent::GroupFounded { .. } => Err(ConsensusError::AlreadyFounded),
 
             MembershipEvent::MemberAdded { member } => {
-                // Insert rather than reject-if-present: this is also how an
-                // expelled member is re-admitted, and how a record is corrected.
+                // Inserted rather than refused when present: this is also how
+                // an expelled member is admitted again, and how a name is
+                // corrected.
                 //
-                // The pledge survives that, because it is a field of the record
-                // its own member owns: `PledgeChanged` is self-only (P1-20)
-                // precisely so nobody sets somebody else's. Correcting a
-                // display name would otherwise retract a storage promise
-                // §5.5's custodian assignment reads. The protocol support is
-                // the member's own the same way. Re-admitting an expelled
-                // member finds no record and so starts them at zero, and at
-                // the first protocol until their node says more, which is the
-                // intent there.
+                // A present member keeps their pledge and protocol support,
+                // which only they may set. One admitted again has no record,
+                // and starts at zero and at the first protocol.
                 let (pledge_bytes, protocol_max) = self
                     .members
                     .get(&member.member_id)
@@ -890,14 +802,8 @@ impl MembershipState {
                 // a voter below the protocol could not follow the log it
                 // votes on (5d-7). Until a raise, every member supports it.
                 self.core_supports(folded.keys(), self.protocol)?;
-                // Additions allowed since 2.3-2. Until then this refused them
-                // with `PromotionUnsupported`, because a node served
-                // `distlib/raft/0` only if it had started as a voter (P1-30) —
-                // so a promoted one would have counted toward quorum and never
-                // answered. Both halves of that have moved: every node serves
-                // the protocol now, and [`crate::raft::core_group`] adds a new
-                // voter as a learner first and promotes it only once it has
-                // caught up.
+                // Additions too: [`crate::raft::core_group`] adds a new voter
+                // as a learner first, and promotes it once it has caught up.
                 self.core = folded;
                 Ok(())
             }

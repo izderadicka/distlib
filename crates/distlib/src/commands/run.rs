@@ -218,21 +218,13 @@ async fn wait_for_a_reason_to_stop(stop: &mut StopSignals, runtime: &Runtime) ->
     }
 }
 
-/// The ways an operator asks this node to stop.
+/// The ways an operator asks this node to stop: Ctrl-C, and the `SIGTERM` that
+/// systemd, Docker and other supervisors send. Unhandled, that would kill the
+/// node before the blob store wrote its metadata, and it would fetch every blob
+/// again (P2-25).
 ///
-/// **Both signals, not only Ctrl-C.** A node run by hand is stopped with
-/// Ctrl-C; a node run by systemd, Docker or any other supervisor is stopped
-/// with `SIGTERM`, and until something handles it that kills the process
-/// outright. What an abrupt exit costs here is specific and larger than it
-/// looks: the membership log survives it — redb commits per entry — but the
-/// blob store writes its metadata when the router closes it, so a node that
-/// never got to shut down comes back holding every downloaded blob's bytes
-/// with no record that it holds any of them, and fetches the lot again. See
-/// P2-25.
-///
-/// Held as a value rather than awaited where it is needed, because a handler
-/// only catches what arrives after it is installed — see [`Self::install`]'s
-/// caller.
+/// Held as a value, since a handler only catches what arrives after it is
+/// installed: see [`Self::install`]'s caller.
 #[cfg(unix)]
 struct StopSignals {
     interrupt: tokio::signal::unix::Signal,
@@ -261,17 +253,10 @@ impl StopSignals {
 
 /// The same on Windows, which has console control events rather than signals.
 ///
-/// **Ctrl-Break matters as much as Ctrl-C.** A process started in a process
-/// group of its own — which is how anything that wants to stop one child and
-/// not itself has to start it — has Ctrl-C disabled, and Ctrl-Break is the
-/// event that can still be sent to it. Closing the console window and the
-/// machine shutting down are the other two ways a console process is told to
-/// go, and Windows kills it a few seconds after either, so both start the
-/// shutdown straight away.
-///
-/// A Windows *service* is stopped by the service control manager, which is
-/// none of these; running `distlib` as one needs a service wrapper, and that
-/// is the release build's business (3c), not this listener's.
+/// Ctrl-Break as well as Ctrl-C, which is disabled for a process started in a
+/// group of its own. Closing the console and shutting the machine down count
+/// too; Windows kills the process a few seconds after either. A service needs a
+/// wrapper.
 #[cfg(windows)]
 struct StopSignals {
     ctrl_c: tokio::signal::windows::CtrlC,
@@ -396,10 +381,7 @@ fn founders(
         .collect())
 }
 
-/// Starts the local API.
-///
-/// The token is created on first run rather than at `init`, so a data
-/// directory made before this existed grows one when it is next started.
+/// Starts the local API, creating its token if there is none yet.
 async fn serve_api(paths: &Paths, config: &Config, api: Api) -> Result<Server> {
     let token_file = paths.data_dir.api_token_file();
     let token = token::load_or_create(&token_file)?;
@@ -436,17 +418,11 @@ async fn serve_api(paths: &Paths, config: &Config, api: Api) -> Result<Server> {
     Ok(server)
 }
 
-/// This node's own dialable address.
+/// This node's own dialable address, from `addr()`: a node bound to `0.0.0.0`
+/// has that as its bound socket, which no peer can dial.
 ///
-/// From `addr()` rather than `bound_sockets()`, which is the difference between
-/// an address a peer can use and one it cannot: a node bound to `0.0.0.0:11204`
-/// reports exactly that as its bound socket, and no peer can dial a wildcard.
-/// `addr()` resolves it to the machine's actual interface addresses, and does so
-/// immediately — there is nothing to wait for.
-///
-/// The relay comes from `home_relay_status` instead, because `addr()` carries a
-/// relay only once one has been established, which takes a moment and never
-/// happens with `relay_mode = "disabled"`.
+/// The relay comes from `home_relay_status`, as `addr()` has one only once it
+/// is connected.
 pub(super) fn local_addr(endpoint: &Endpoint) -> NodeAddr {
     NodeAddr {
         relay: endpoint

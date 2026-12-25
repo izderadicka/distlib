@@ -1,24 +1,15 @@
-//! Work this node is doing on somebody's behalf, and how it is going.
+//! Work this node is doing on somebody's behalf, and how it is going: downloads
+//! (phase 3's D4). One outlives the request that started it, so it needs a name
+//! to ask about, and progress that a page opened later can read.
 //!
-//! A download is the only kind today (phase 3's D4). It outlives the request
-//! that started it — axum drops a handler when its client goes away, and a
-//! page reload must not kill a download — so it needs a name the caller can
-//! ask about afterwards, and somewhere its progress can be read from by a page
-//! that was not watching when it began. That is this registry.
-//!
-//! **In memory, and bounded.** Nothing here survives a restart, and nothing
-//! needs to: a download interrupted by one is gone either way, and its files
-//! were either written or not. Finished and failed downloads are kept for a
-//! while so that a caller who asks late still gets an answer, then pruned
-//! oldest first; running ones are never pruned.
+//! **In memory, and bounded.** A download does not survive a restart. Finished
+//! and failed ones are kept for a while, for whoever asks late, then pruned
+//! oldest first; running ones never are.
 //!
 //! **One terminal state, reached once.** [`Download::finish`] and
-//! [`Download::fail`] consume the handle, so a download can end only one way,
-//! and a handle dropped without either — a panic, an abort, the node shutting
-//! down under it — marks it failed rather than leaving it "running" for ever
-//! in every page that connects afterwards. The stored state changes before
-//! the event goes out, so a page that hears `download.finished` and asks
-//! `library.task` is already told `finished`.
+//! [`Download::fail`] consume the handle, and one dropped without either marks the
+//! download failed. The state changes before the event goes out, so a page that
+//! hears `download.finished` and asks is told `finished`.
 
 use std::{
     collections::BTreeMap,

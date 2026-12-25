@@ -85,12 +85,10 @@ impl Online {
 
     /// Whether one beat, verified, is news, changing nothing.
     ///
-    /// Not news: one from this node, one from somebody `is_member` does not
-    /// admit — a relaying neighbour may not have applied an expulsion yet,
-    /// and the connection-level allowlist checks only that neighbour — and
-    /// one no newer than what is held: a higher epoch is a restart and
-    /// always news, within an epoch only a higher `seq` is, and a lower
-    /// epoch only once the held one has run out.
+    /// Not from this node, nor from somebody `is_member` does not admit, whom a
+    /// neighbour may still relay. A higher epoch is a restart and always news;
+    /// within an epoch a higher `seq` is; a lower epoch only once the held one
+    /// has run out.
     pub(super) fn is_news(&self, beat: &Heartbeat, is_member: impl Fn(&MemberId) -> bool) -> bool {
         let member = beat.address.member();
         member != self.me

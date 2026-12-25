@@ -1,13 +1,10 @@
 //! What a member says about itself every minute: that it is up, where it is,
-//! and which items it holds — phase 4's heartbeat (D1–D3).
+//! and which items it holds (phase 4's heartbeat, D1–D3).
 //!
-//! Only the pure parts: the signed statement, its size guard, and the list of
-//! held items it points at. Sending, receiving and the clocks around them are
-//! `distlib-sync`'s, the same split [`SignedAddress`] and its announcer have.
+//! Only the pure parts; sending, receiving and the clocks are `distlib-sync`'s.
 //!
-//! **Availability is never replicated.** Nothing here is written to the
-//! document, the read model or the log; a receiver works it out in memory and
-//! forgets it when it stops (§5.6).
+//! **Availability is never replicated** (§5.6): a receiver works it out in
+//! memory, and forgets it when it stops.
 
 use iroh::{SecretKey, Signature};
 use serde::{Deserialize, Serialize};
@@ -21,12 +18,10 @@ use crate::{
 /// The largest message any gossip topic in the workspace carries, framing
 /// included.
 ///
-/// **A wire-compatibility setting, not a tuning knob** (phase 4, ground truth
-/// 3). A receiver drops the connection on a frame above its own limit, and the
-/// disconnect reaches every topic on it — membership and the catalogue, not
-/// just heartbeats. So every `Gossip` in the process is built with this, and a
-/// raise after a release has to reach every receiver before any sender uses it.
-/// iroh-gossip's default is 4 KiB; this is raised while nothing is released.
+/// **A wire-compatibility setting, not a tuning knob.** A receiver drops the
+/// connection on a larger frame, and with it every topic. So every `Gossip` in
+/// the process is built with this, and a raise after a release has to reach
+/// every receiver before any sender uses it.
 pub const GOSSIP_MAX_MESSAGE: usize = 16 * 1024;
 
 /// The most an encoded heartbeat may be.

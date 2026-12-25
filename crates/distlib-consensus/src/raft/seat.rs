@@ -1,23 +1,12 @@
-//! Whether this node has a Raft, asked at the moment somebody needs one.
+//! Whether this node has a Raft, asked when somebody needs one.
 //!
-//! Phase 1 settled a node's role at startup: a voter built a `Raft` and served
-//! `distlib/raft/0`, everyone else did neither, and which of the two you were
-//! was fixed for the life of the process. Promotion (2.3-2) ends that, and the
-//! reason it needs a type of its own is iroh: `Router::spawn` fixes the set of
-//! protocols, and `Router::shutdown` closes the *endpoint* — so a running node
-//! cannot start serving a protocol it was not already serving.
+//! A node's role changes while it runs, but iroh fixes the protocols a router
+//! serves when it is built. So every node serves the consensus protocols, and
+//! their handlers ask the seat whether there is a Raft behind them; an empty
+//! seat refuses with a close code (P1-22).
 //!
-//! So every node serves the consensus protocols from startup and the handlers
-//! ask this whether there is anything behind them. An empty seat is refused
-//! with a close code, which is what a non-voter got before anyway (P1-22); the
-//! difference is that it is now decided per connection rather than by what the
-//! endpoint advertises, and that is what lets the answer change without a
-//! restart.
-//!
-//! **Nothing here is a permission.** The seat says whether this node *has* a
-//! Raft, never whether a peer may speak to it — that is
-//! [`crate::raft::network::RaftProtocol`]'s own check against the voter set,
-//! and it still runs.
+//! The seat is not a permission: whether a peer may speak to the Raft is
+//! [`crate::raft::network::RaftProtocol`]'s to check.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -58,14 +47,8 @@ impl Seat {
         Self(Arc::new(Mutex::new(SeatState::Taken(raft))))
     }
 
-    /// The Raft, cloned out.
-    ///
-    /// Cloned rather than borrowed on purpose: a `Raft` handle is an `Arc`
-    /// inside, and every caller here goes on to await on it. Handing back a
-    /// guard would either hold a blocking lock across an await — which cannot
-    /// compile in a `Send` future, and is the mistake
-    /// [`distlib_net::Connections`] documents itself against — or force an
-    /// async mutex that would serialise every RPC this node answers.
+    /// The Raft, cloned out: a handle is an `Arc` inside, and callers await on
+    /// it, which a guard would not allow.
     pub(crate) fn raft(&self) -> Option<Raft<TypeConfig>> {
         match &*self.lock() {
             SeatState::Taken(raft) => Some(raft.clone()),
@@ -92,14 +75,12 @@ impl Seat {
         *self.lock() = SeatState::Taken(raft);
     }
 
-    /// Stands up: this node stops voting, and hands back the Raft it was
-    /// voting with so the caller can shut it down.
+    /// Stands up: this node stops voting, and hands back the Raft for the
+    /// caller to shut down.
     ///
-    /// Emptying comes first and shutting down second, deliberately. Every
-    /// handler reads the seat per connection, so the moment this returns
-    /// nothing new can reach the Raft — whereas a Raft shut down while still
-    /// seated would answer RPCs with an error for as long as the shutdown
-    /// took, which reads to a peer as a broken voter rather than as no voter.
+    /// Emptied first and shut down second: handlers read the seat per
+    /// connection, and a Raft shut down while seated would answer with errors,
+    /// which a peer takes for a broken voter rather than none.
     pub(crate) fn vacate(&self) -> Option<Raft<TypeConfig>> {
         self.replace(SeatState::Empty)
     }

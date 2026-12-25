@@ -1,11 +1,6 @@
-//! How many of one member's beats are heard (6e-3): [`BEATS_AT_ONCE`] at
-//! once, then one each [`ONE_BEAT_EVERY`]. The rest are dropped and counted.
-//!
-//! A member beats once per interval, a minute unless set and never under a
-//! second, at most once per ten seconds more as what it holds changes, and
-//! once more as each neighbour comes or goes. The limit is far above that,
-//! so only a member beating far faster than it ever should loses beats, and
-//! its ordinary ones go on arriving between those dropped.
+//! How many of one member's beats are heard (6e-3): [`BEATS_AT_ONCE`] at once,
+//! then one each [`ONE_BEAT_EVERY`]. The rest are dropped and counted. That is
+//! far above what a member sends, so only one beating far too fast loses any.
 
 use std::{
     collections::HashMap,

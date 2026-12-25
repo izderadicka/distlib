@@ -24,14 +24,12 @@ pub(super) struct Repairing {
     pub(super) missed: mpsc::Receiver<Hash>,
 }
 
-/// Syncs once more with each neighbour the pump says may have missed
-/// something — see `Pump::may_have_missed_a_write` (C31).
+/// Syncs once more, after [`SETTLE`], with each neighbour the pump says may
+/// have missed something: see `Pump::may_have_missed_a_write` (C31).
 ///
-/// `start_sync` because it is the only way to ask iroh-docs for a round. It
-/// dials the document's remembered peers too, at most five of them, and joins
-/// gossip with them, so it is asked for only after this node wrote (C67).
-///
-/// **Not at once**: see [`SETTLE`].
+/// By `start_sync`, the only way to ask iroh-docs for a round. It dials up to
+/// five remembered peers too, and joins gossip with them, so it is asked for
+/// only after this node wrote (C67).
 pub(super) async fn sync_again_when_asked(
     doc: Doc,
     mut asked: mpsc::UnboundedReceiver<EndpointId>,
@@ -49,37 +47,20 @@ pub(super) async fn sync_again_when_asked(
 
 /// How long a round the pump asks for waits after the round before it (C33).
 ///
-/// A round is over on this side before it is over on the other: the side that
-/// accepted it still holds it as running for a few tens of milliseconds. A
-/// round asked for at once reaches it then, and is refused as `AlreadySyncing`
-/// — which iroh-docs reads as the other side dialling us at the same moment,
-/// and so leaves its own round with that peer marked running, waiting for a
-/// sync that never comes (`iroh-docs-0.101.0` `engine/live.rs:498`). From then
-/// on every round between the two is refused, both ways, until one restarts.
-/// Measured: `read_model`'s restart test failed one run in seven to twenty
-/// with no wait, and passed sixty of sixty with this one.
+/// The side that accepted a round holds it as running for a few tens of
+/// milliseconds after the other has finished. A round asked for within that is
+/// refused as `AlreadySyncing`, and iroh-docs then keeps its own round with
+/// that peer marked as running, so every later one between the two is refused
+/// until one restarts (`iroh-docs-0.101.0` `engine/live.rs:498`).
 const SETTLE: Duration = Duration::from_secs(1);
 
-/// How often the document's peers are offered again regardless: the backstop.
+/// How often the document's peers are offered again regardless: the backstop,
+/// and the longest between two repair rounds.
 ///
-/// **Ten minutes, and not the way anything normally travels** (phase 4's 4b-6,
-/// Ivan's call). Changes travel over gossip and the rounds iroh-docs runs with
-/// each new neighbour; a member is offered as soon as its address is heard,
-/// and a few at random when the membership changes. This is for the split nothing
-/// signals — a group of four that falls into two pairs, each still with a
-/// neighbour.
-///
-/// It was thirty seconds, and that was a cost: an offer is not a local call.
-/// iroh-docs dials every peer it is handed — and the ones it remembers — and
-/// runs a set reconciliation with each, so a quiet group of N spent
-/// N × (N − 1) rounds every interval finding nothing. The round had a second
-/// job too: it ended with `PendingContentReady`, which is what made the read
-/// model re-read an item whose bytes the content sweep fetched. The sweep now
-/// says so itself (`News::content_landed`).
-///
-/// The longest between two repair rounds, rather than the longest the loop can
-/// sit idle — which are the same thing only while every wake-up is a repair,
-/// and one of them is not.
+/// Long, because changes travel over gossip and the rounds with each new
+/// neighbour, and an offer is not cheap: iroh-docs dials every peer given and
+/// syncs with it (phase 4's 4b-6). This is for a split nothing signals, as of a
+/// group of four into two pairs that each still have a neighbour.
 const BACKSTOP: Duration = Duration::from_secs(600);
 
 /// How many members, chosen at random, a repair round offers (#282 item 7).
@@ -92,36 +73,19 @@ const REPAIR_PEERS: usize = 3;
 
 /// The least time between two offers of the document's peers.
 ///
-/// The learned-address signal fires once per member learned, and a node joining
-/// a group learns several within a moment of each other. An offer makes
-/// iroh-docs dial each peer it is handed, and when two nodes sync at each other
-/// one aborts the other's incoming attempt — `AlreadySyncing`, handled there as
-/// "do nothing, our outgoing sync is in progress". So an unthrottled burst
-/// spends the group's time on handshakes that abort each other, which is worst
-/// exactly where it is least affordable: a small, busy machine.
-///
-/// A floor coalesces the burst without losing it. The signal is a watch, which
-/// keeps only its latest value, so what is waiting afterwards is "there was
-/// news" — however much news there was.
-///
-/// Still needed now that a reaction offers only what it learned. It bounds the
-/// *arrival* rate, not the size of one offer, and arrivals come in bursts by
-/// their nature: a node joining a group of twenty hears about twenty members
-/// inside a second.
+/// A node joining a group learns several addresses within a moment, and an
+/// offer dials each peer it is given; two nodes that sync at each other abort
+/// one attempt. This turns a burst into one offer, and loses nothing, since the
+/// signal is a watch.
 const LEAST_BETWEEN_OFFERS: Duration = Duration::from_secs(2);
 
 /// Re-offers the document's peers, promptly when there is news and every
-/// [`BACKSTOP`] regardless.
+/// [`BACKSTOP`] regardless. Ends when the node shuts down, once `opened`'s
+/// receivers go.
 ///
-/// **Two kinds of round, and they want different things.** Hearing where one
-/// member is says nothing about the others, so it offers that member alone. A
-/// membership change or the idle timer says the set itself may be wrong — the
-/// node that introduced two members may have gone — so those offer
-/// [`REPAIR_PEERS`] members at random, which is what repairs a stranded
-/// document.
-///
-/// Ends when the node shuts down, which is when `opened`'s receivers go — the
-/// same condition that used to hold this task open.
+/// An address just learned offers that member alone. A membership change or the
+/// backstop offers [`REPAIR_PEERS`] members at random too, since the node that
+/// introduced two members may have gone.
 pub(super) async fn offer_peers_as_they_are_learned(
     doc: Doc,
     mut membership: watch::Receiver<MembershipState>,
@@ -138,11 +102,9 @@ pub(super) async fn offer_peers_as_they_are_learned(
     let mut known = KnownPeers::default();
 
     // When the last repair was. The timer arm below is restarted by every other
-    // arm, so on its own it measures an *idle* gap — and now that a learned
-    // address offers only that address, a group whose members keep moving
-    // would push the sweep out for ever and never repair anything. This makes
-    // `BACKSTOP` what its own docs say it is: the longest between two repairs,
-    // whatever else happens in between.
+    // arm, so on its own it measures an *idle* gap, and a group whose members
+    // keep moving would never repair anything. With this, [`BACKSTOP`] is the
+    // longest between two repairs, whatever happens in between.
     let mut last_full = Instant::now();
 
     loop {
@@ -258,28 +220,14 @@ fn chosen_at_random(peers: &[EndpointAddr]) -> Vec<EndpointAddr> {
         .collect()
 }
 
-/// The members to start syncing with: everyone this node can actually reach.
+/// The members to start syncing with: everyone this node can reach, not only
+/// the core group, so that followers find each other without it.
 ///
-/// The whole membership rather than the core group, because the core group is
-/// not the shape of the catalogue: what one follower writes has to reach
-/// another, and it used to do so only by passing through a core node. Handing
-/// the document every member is what lets two followers find each other, and
-/// what keeps them in touch when the node that introduced them goes away.
-///
-/// **But only members there is an address for**, which is the part that had to
-/// be learned. iroh-docs will accept a peer named by id alone — it does that
-/// with its own remembered peers — and passing one costs a dial that cannot
-/// succeed, a gossip join that cannot complete, and the retries under both. At
-/// the moment a node opens its catalogue that is *every* follower, since
-/// addresses arrive by announcement afterwards. Handing them over anyway made
-/// the group slower to converge at exactly the moment it had the most to do,
-/// which showed up as a test that passed alone and failed on a loaded
-/// two-core machine.
-///
-/// So the set grows instead: the core group at first, because the log carries
-/// their addresses, and every other member as its address is heard. That is
-/// what [`offer_peers_as_they_are_learned`] is for. The rule itself is
-/// consensus's [`reachable`], since the membership topic has to follow it too.
+/// **Only members there is an address for**: a peer named by id alone costs a
+/// dial and a gossip join that cannot succeed, and their retries. At first that
+/// is the core group, whose addresses the log has;
+/// [`offer_peers_as_they_are_learned`] adds the others. The rule is consensus's
+/// [`reachable`], which the membership topic follows too.
 pub(super) fn sync_with(
     membership: &MembershipState,
     me: MemberId,

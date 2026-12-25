@@ -1,19 +1,17 @@
 //! What keeps the catalogue's values through a garbage collection pass.
 //!
-//! A pass asks the documents which values their entries reference, then lists
-//! tags and temporary tags, then deletes every other blob. iroh-docs writes an
-//! entry by importing its value under a temporary tag, inserting the entry and
-//! dropping the tag: a write between the documents' answer and the tag listing
-//! is in neither, and loses its value (5f-7c, `tests/collection.rs`). So each
-//! of this node's writes keeps its value's temporary tag until the next pass
-//! begins: its entry is in by then, and the documents' answer has it.
+//! A pass asks the documents which values they reference, then lists tags and
+//! temporary tags, and deletes every other blob. iroh-docs drops a write's
+//! temporary tag once the entry is in, so a value written between those two
+//! steps is in neither, and lost (5f-7c). So each of this node's writes keeps
+//! its value's temporary tag until the next pass begins, whose answer has the
+//! entry.
 //!
 //! **Once collection has stopped, nothing is held.** iroh-blobs stops
-//! collecting after a pass fails (C42), no pass begins to let go of what is
-//! held, and with nothing deleted nothing needs keeping. Collection counts as
-//! stopped once no pass has begun, nor had the documents' answer, for
-//! [`COLLECTION_STOPPED_AFTER_INTERVALS`]: a pass lists temporary tags just
-//! after that answer, so a slow answer does not let go of what it needs.
+//! collecting after a pass fails (C42), and then nothing would let go of these.
+//! It counts as stopped once neither a pass nor the documents' answer has come
+//! for
+//! [`COLLECTION_STOPPED_AFTER_INTERVALS`].
 
 use std::{
     sync::{Arc, Mutex, MutexGuard},

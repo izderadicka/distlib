@@ -43,16 +43,12 @@ pub struct Page<T> {
     pub total: usize,
 }
 
-/// One row of `items`, with the `item_files` rows that belong to it.
+/// One row of `items`, with the `item_files` rows that belong to it and what
+/// members said about it. The same reads that leave `files` empty leave the
+/// rest empty too.
 ///
-/// Carries an [`Item`] rather than restating its fields: the projection writes
-/// one and reads one back, so a column that stopped matching its field fails
-/// the round-trip property rather than being found by whatever queried it next.
-/// The columns are an encoding of this type, not a second schema.
-///
-/// With what members said about it, written and read back with it the same
-/// way its files are — and left empty by the same reads that leave `files`
-/// empty.
+/// Carries an [`Item`] rather than its fields again: the columns are an
+/// encoding of that type, and a round-trip property holds them to it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredItem {
     pub item: Item,
@@ -151,15 +147,9 @@ pub(crate) struct CleanStop {
     pub(crate) content_landed: BTreeSet<ContentHash>,
 }
 
-/// The read model's database.
-///
-/// Cheap to clone, and every clone is the same database: one connection behind
-/// a lock rather than a pool. SQLite takes a write lock over the whole file
-/// anyway, and the projection task is the writer that matters (the others
-/// only stamp `last_used`), so a pool would buy
-/// concurrent *reads* at the cost of a second path that can create the schema.
-/// When 2a-4's queries make that a measurement rather than a guess, this is the
-/// one type that has to change.
+/// The read model's database. Every clone is the same one: a single connection
+/// behind a lock. SQLite allows one writer at a time anyway, and the projection
+/// is the one that matters.
 #[derive(Debug, Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
@@ -209,18 +199,12 @@ impl Store {
         })
     }
 
-    /// Writes `stored` over whatever this item's rows held before.
+    /// Writes `stored` over whatever this item's rows held before, its files
+    /// included, in one transaction: a file no longer in it is a row that must
+    /// go.
     ///
-    /// **A whole-item overwrite, inside one transaction**, its files included:
-    /// the input is the item as the document has it *now*, so a file row no
-    /// longer in it is a row that must go. That is what makes replaying a
-    /// document converge on the same tables however many times it is replayed,
-    /// and in whatever order.
-    ///
-    /// Says whether the item was new here. Asked inside the same transaction
-    /// as the write, so two writes of one new item cannot both be told it was
-    /// new — and so the answer is about this read model rather than about the
-    /// document, which is what a watcher of this node wants to know.
+    /// Says whether the item was new here, asked in the same transaction, so
+    /// that two writes of one new item cannot both be told so.
     pub async fn upsert_item(&self, stored: StoredItem) -> Result<Upserted> {
         self.write("written to", move |tx| upsert_item(tx, &stored))
             .await
@@ -646,14 +630,8 @@ impl Store {
         .await
     }
 
-    /// One item's own fields, `files`, `ratings` and `reviews` always empty.
-    ///
-    /// [`Store::item`] minus the queries that read an item's details — its
-    /// files, ratings and reviews — for a caller that is not going to look
-    /// at them anyway. `library.search` is the reason this exists: a page of
-    /// hits reads this once per hit, and `library.item` is the one place a
-    /// caller reads the rest, so paying for it here would be work every search
-    /// result throws away.
+    /// One item's own fields, `files`, `ratings` and `reviews` always empty:
+    /// for `library.search`, which reads one per hit and shows none of those.
     pub async fn item_fields(&self, id: ItemId) -> Result<Option<StoredItem>> {
         self.read(move |conn| {
             let mut statement =
@@ -689,20 +667,16 @@ impl Store {
         .await
     }
 
-    /// One page of items, `files`, `ratings` and `reviews` always empty, in
-    /// browsing order: by title, ignoring case, untitled last, and by id among
-    /// equal titles — so that the order is total and pages neither overlap nor
-    /// leave a gap.
+    /// One page of items, `files`, `ratings` and `reviews` always empty, by
+    /// title, ignoring case, untitled last, and by id among equal titles, so
+    /// pages neither overlap nor leave a gap.
     ///
-    /// **Case is folded for ASCII only** — SQLite's `NOCASE` — so a title
-    /// starting with an accented letter sorts after `Z`. A locale-aware
-    /// collation is a dependency this has not yet needed.
+    /// **Case is folded for ASCII only**, by SQLite's `NOCASE`, so a title
+    /// starting with an accented letter sorts after `Z`.
     ///
-    /// The count and the page are read under one lock, so they agree with
-    /// each other. Between two pages the read model may change — an offset is
-    /// a position, and an item added before it moves everything after along
-    /// by one — which is why a page that hears `catalogue.item_added`
-    /// refetches rather than trusting the page it already holds.
+    /// The count and the page are read under one lock. Between two pages the
+    /// read model may change, so a page refetches when it hears
+    /// `catalogue.item_added`.
     pub async fn page(&self, offset: usize, limit: usize) -> Result<Page<StoredItem>> {
         // SQLite's integers are signed; past `i64::MAX` is past the end anyway.
         let offset = i64::try_from(offset).unwrap_or(i64::MAX);
@@ -878,14 +852,12 @@ impl OwnedRows {
     }
 }
 
-/// Drops every table a read model of another version left behind.
+/// Drops every table a read model of another version left behind, those this
+/// build does not know included: simpler than deleting the file, which Windows
+/// refuses while it is open.
 ///
-/// Every table, not the ones this build knows: a read model written by a newer
-/// build can hold tables this one has never heard of. Equivalent to deleting the
-/// file and simpler — no open file to remove on Windows, and the same for a
-/// database in memory. Foreign keys are off while it runs, so the order the
-/// tables go in does not matter; SQLite ignores that pragma inside a
-/// transaction, which is why it is set around one rather than in it.
+/// Foreign keys are off meanwhile, so the order does not matter; SQLite ignores
+/// that pragma inside a transaction, so it is set around one.
 fn discard_tables(conn: &mut Connection) -> rusqlite::Result<()> {
     conn.pragma_update(None, "foreign_keys", false)?;
     let tx = conn.transaction()?;
@@ -1175,10 +1147,8 @@ where
 
 /// A `#[serde(rename_all = "lowercase")]` enum as the one word it becomes.
 ///
-/// Through serde rather than a table written out here, so the column holds
-/// exactly the word the catalogue's own JSON holds for the same value. A second
-/// spelling of `audiobook` is the kind of thing that works until somebody
-/// queries both.
+/// Through serde, so the column holds exactly the word the catalogue's own JSON
+/// holds for the same value.
 fn word<T: Serialize>(value: &T) -> rusqlite::Result<String> {
     match serde_json::to_value(value) {
         Ok(serde_json::Value::String(word)) => Ok(word),

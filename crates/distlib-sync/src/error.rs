@@ -44,12 +44,10 @@ pub enum SyncError {
     #[error("the content of catalogue entry {hash} has not arrived on this node")]
     MissingContent { hash: String },
 
-    /// The content store itself failed.
+    /// The content store itself failed: broken, closed or out of disk.
     ///
-    /// Distinct from [`Self::MissingContent`] on purpose: a caller polling for
-    /// an entry to arrive treats *that* as "not yet", and a store that is
-    /// broken, closed or out of disk must not look like one that is merely
-    /// behind — it would be waited on for ever.
+    /// Distinct from [`Self::MissingContent`], which a caller polling for an
+    /// entry takes as "not yet": it would wait for this for ever.
     #[error("the catalogue's content store failed while it was {doing}")]
     Content {
         doing: &'static str,

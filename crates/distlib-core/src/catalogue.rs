@@ -1,29 +1,18 @@
-//! What a catalogue entry *is*: the item schema of §5.2, and the keys it lives
-//! under.
+//! What a catalogue entry is: the item schema of §5.2, and the keys it lives
+//! under. Keys and bytes only; `distlib-sync` puts them in a document.
 //!
-//! **Field-level keys, not a record per item.** Two members improving the same
-//! item at once — one fixing the title, one adding the year — must not clobber
-//! each other, and iroh-docs resolves last-writer-wins *per key*. So every
-//! field is its own entry, and a write touches only what it changes.
+//! **A key per field**, not a record per item: iroh-docs keeps the last write
+//! per key, so two members editing two fields of one item both keep their edit.
 //!
-//! **One key for all of an item's files**, written once, with the item. An
-//! item is its files, fixed as a torrent's are (P5-66): its id is their
-//! fingerprint, so nothing is added to it later. Nothing stops a member
-//! writing a key, so a reader checks a list as a torrent client checks the
-//! info against its infohash: a list that does not fingerprint to the id is
-//! left out.
+//! **One key for all of an item's files**, written once. An item is its files
+//! (P5-66): its id is their fingerprint, and a reader leaves out a list that
+//! does not match it, as anybody may write the key.
 //!
 //! **Files are keyed by name**, each naming its blob, so two files with the
-//! same bytes stay two files (C63), and names an item's files are stored
-//! under are distinct by construction.
+//! same bytes stay two (C63).
 //!
-//! **Every value is JSON**, including the ones §5.2 writes as bare strings.
-//! One rule beats a table of exceptions: the reader has one code path, and a
-//! `"Dune"` that arrives as `Dune` is a malformed value rather than a second
-//! encoding to support.
-//!
-//! Nothing here knows about iroh-docs. These are keys and bytes; `distlib-sync`
-//! is what puts them in a document.
+//! **Every value is JSON**, those §5.2 writes as bare strings included, so
+//! there is one way to read them.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -92,22 +81,13 @@ pub struct FileRecord {
     pub duration: Option<u64>,
 }
 
-/// The item's fields, stated once: the variant, the name the key gives it,
-/// the member of [`Item`] that holds it, and that member's type.
+/// The item's fields, stated once: the variant, the name in the key, the member
+/// of [`Item`] that holds it, and that member's type.
 ///
-/// Four things follow from every row — a variant, a key name, an entry that
-/// gets written, a value that gets read — and **two of them are silent when
-/// they go missing**. `as_str` and `absorb_field` are exhaustive matches, so a
-/// variant added without them does not compile; a variant missing from `parse`
-/// simply never reads back, and one missing from `entries` is never written.
-/// Neither is a compile error, and both are the kind of thing noticed a
-/// release later. One table, and the question cannot arise.
-///
-/// [`ItemFields`] comes from the same table, so that whatever takes a partial
-/// item from outside — an edit — does not keep a list of its own to fall out
-/// of step with this one. [`Item`] itself is still written out by hand, for
-/// its doc comments; the table assigns to its members by name and type, so the
-/// two cannot disagree and still compile.
+/// One table, since a variant missing from `parse` or from the entries written
+/// would compile, and the field silently never be read or written.
+/// [`ItemFields`] comes from it too. [`Item`] is written out by hand for its
+/// doc comments; the table assigns to its members, so the two cannot disagree.
 macro_rules! fields {
     ($($variant:ident => $name:literal, $member:ident: $ty:ty;)+) => {
         /// One field of an item — one key in the document.
@@ -316,11 +296,9 @@ impl Item {
 
     /// The entries to write for what this item *says*.
     ///
-    /// **Absent fields produce no entry**, which is the whole point: writing
-    /// `title: null` is a write, and under last-writer-wins it would erase a
-    /// title somebody else had just filled in. An `Item` with one field set is
-    /// a one-key update.
-    /// The files are one entry, and none when there are no files.
+    /// **Absent fields produce no entry**: `title: null` is a write too, and
+    /// under last-writer-wins would erase a title somebody else had just filled
+    /// in. The files are one entry, and none when there are no files.
     pub fn entries(&self) -> Vec<(String, Vec<u8>)> {
         let files = (!self.files.is_empty())
             .then(|| {
@@ -419,11 +397,8 @@ fn fingerprint_of(files: &BTreeMap<String, FileRecord>) -> Option<ItemId> {
     (!hashes.is_empty()).then(|| ItemId::from_content_hashes(&hashes))
 }
 
-/// Reads one field's value, or reports that this build cannot.
-///
-/// The field is left exactly as it was when the value cannot be read,
-/// deliberately: a value this build does not understand is not a reason to
-/// forget the one it did.
+/// Reads one field's value, or reports that this build cannot. The field is
+/// then left as it was.
 fn take<T: serde::de::DeserializeOwned>(into: &mut Option<T>, value: &[u8]) -> Absorbed {
     match serde_json::from_slice(value) {
         Ok(parsed) => {

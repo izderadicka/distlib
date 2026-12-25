@@ -163,47 +163,28 @@ async fn main() -> Result<()> {
     }
 }
 
-/// The default filter, and why each part of it is turned down.
+/// The default filter, and why each part of it is turned down:
 ///
-/// `iroh::protocol` logs a warning for every connection its router fails to
-/// accept, and a refused non-member is exactly that — so a peer this node has
-/// expelled decides how much this node writes, one line per attempt. Our own
-/// refusal line is the one worth keeping and is summarised per peer
-/// (`AllowlistHooks::note_refusal`); this one carries nothing that line does
-/// not. `-vv` puts it back for anyone debugging the router itself.
-///
-/// The rest was found by hand after phase 3, in a quiet group's log:
-///
-/// - `iroh_docs` logs every catalogue sync at `info`, including the ones that
-///   find nothing to exchange, and warns about each one that fails — a peer
-///   that is offline, or one we refuse because it was expelled. Errors only;
-///   `-v` brings the failures back.
-/// - `iroh_docs::engine::state` warns "sync state finish called but not in
-///   running state" when two nodes sync at each other at once, which the
-///   engine then sorts out itself.
-/// - `noq_proto::connection` warns `MultipathNotNegotiated` when closing a
-///   path on a connection that never had more than one.
-/// - `tantivy` reports each merge and garbage collection at `info`, and the
-///   search index is rebuilt at a start after no clean stop, which lists the
-///   old segments being deleted.
-/// - `iroh_util` says "Handing out ConnectionRef" at `info` for every connection
-///   a download borrows from its pool — nineteen times on one node in one run
-///   of the manual check.
+/// - `iroh::protocol` warns for every connection its router refuses, so an
+///   expelled peer would decide how much this node writes. This node's own
+///   line, `AllowlistHooks::note_refusal`, is one per peer.
+/// - `iroh_docs` logs every sync at `info`, and warns for each peer that is
+///   offline or refused.
+/// - `iroh_docs::engine::state` warns when two nodes sync at each other at
+///   once, which the engine sorts out.
+/// - `noq_proto::connection` warns `MultipathNotNegotiated` when closing a path
+///   on a connection that never had more than one.
+/// - `tantivy` reports each merge and garbage collection at `info`.
+/// - `iroh_util` logs every connection a download borrows from its pool at
+///   `info`.
 const DEFAULT_FILTER: &str = "info,openraft=warn,iroh::protocol=error,iroh_docs=error,\
                               noq_proto::connection=error,tantivy=warn,iroh_util=warn";
 
-/// Sets up logging.
+/// Sets up logging: `-v` when given, then `DISTLIB_LOG`, then `RUST_LOG`, each
+/// taken as written, then a quiet default.
 ///
-/// `-v` wins when given, because someone who passes it is asking for output
-/// now and should not have to notice that `RUST_LOG` is set in their shell.
-/// Otherwise `DISTLIB_LOG` is consulted, then `RUST_LOG`, then a quiet default.
-///
-/// openraft is turned down unless an explicit filter is set. It logs each
-/// election, vote and state transition at `info`, including a debug-formatted
-/// dump of the whole `RaftState` at startup — detail for someone debugging
-/// consensus, and noise thick enough at the default level to bury this node's
-/// own output. `DISTLIB_LOG` and `RUST_LOG` are left exactly as written:
-/// someone who sets one has said what they want to see.
+/// That one turns openraft down, which logs each election and vote at `info`,
+/// and dumps the whole `RaftState` at startup.
 fn init_tracing(verbose: u8) {
     let filter = match verbose {
         0 => EnvFilter::try_from_env("DISTLIB_LOG")

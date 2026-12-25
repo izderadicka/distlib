@@ -139,12 +139,9 @@ pub async fn withdraw(paths: &Paths, proposal: u64) -> Result<()> {
 
 /// `distlib core set`
 ///
-/// At least one address is required. The alternative — an empty
-/// [`NodeAddr`], meaning "reachable by lookup alone" — is a real thing to want
-/// under `relay_mode = "default"`, but it is also what a mistyped flag produces,
-/// and this command replaces whatever the log held. Silently clearing a core
-/// node's only address is the one mistake here that takes the group down, so it
-/// has to be asked for some other way than by leaving the arguments off.
+/// At least one address is required. An empty [`NodeAddr`], for a lookup to
+/// resolve, is valid under `relay_mode = "default"`, but it is also what a
+/// mistyped flag gives, and it would clear a core node's only address.
 pub async fn core_set(
     paths: &Paths,
     member: MemberId,
@@ -458,14 +455,8 @@ mod tests {
     /// still cannot connect.
     #[tokio::test]
     async fn core_set_refuses_to_record_nowhere() {
-        // The one mistake here that takes a group down. An empty `NodeAddr`
-        // means "reachable by lookup alone", which is a real thing to want with
-        // relays on — and is also what a mistyped flag produces, against a
-        // command that replaces whatever the log held. So it has to be asked for
-        // some other way than by leaving the arguments off.
-        //
-        // Refused before anything is dialled, which is what lets this be a unit
-        // test: there is no node here to ask.
+        // An empty address is also what a mistyped flag gives. Refused before
+        // anything is dialled, so this needs no node.
         let paths = Paths {
             config_file: PathBuf::from("/nonexistent/config.toml"),
             data_dir: DataDir::new("/nonexistent"),
@@ -525,13 +516,8 @@ mod tests {
     }
 
     /// Two numbers that contradict each other must still print something true.
-    ///
-    /// They should not arrive — the API counts only approvals that still count
-    /// toward the threshold, and a proposal with enough of those is not pending
-    /// — but this line is the one an operator acts on, and an earlier draft
-    /// subtracted them here and printed "waiting for 0 more" on exactly this
-    /// input, which reads as a broken group rather than a display doing
-    /// arithmetic it had no business doing.
+    /// They should not arrive, but an earlier version subtracted them and
+    /// printed "waiting for 0 more".
     #[test]
     fn a_waiting_line_states_the_counts_rather_than_deriving_one() {
         let waiting = report("expelled", "bob", &outcome(3, Some((5, 2))));

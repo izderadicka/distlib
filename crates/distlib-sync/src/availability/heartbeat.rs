@@ -1,13 +1,11 @@
 //! The heartbeat: telling the group this node is online, and hearing who else
-//! is (phase 4's D4).
+//! is (phase 4's D4), on a gossip topic of its own.
 //!
-//! One gossip topic per group, separate from the membership topic and the
-//! catalogue's, on the process's one swarm. Every node beats on it and listens
-//! to it. A beat carries the sender's signed address, so a member that missed
-//! an address announcement learns it here, by the next beat (C5). And it says
-//! what the sender holds — see [`super::statement`] — which every listener
-//! reads into [`super::holders`], fetching a base list from its sender when a
-//! beat names one it does not have.
+//! A beat carries the sender's signed address, which a member that missed its
+//! announcement learns here (C5), and what the sender holds
+//! ([`super::statement`]). Every listener reads that into [`super::holders`],
+//! and fetches a base list from its sender when a beat names one it does not
+//! have.
 
 use std::{
     collections::{BTreeSet, HashSet},
@@ -538,14 +536,12 @@ struct Listening {
     beats_dropped: Arc<AtomicU64>,
 }
 
-/// Hears the group's beats, and publishes who is online after each change.
+/// Hears the group's beats, and publishes who is online after each change, and
+/// how many neighbours the topic has on `neighbours`, for the beat and for
+/// [`rejoin_while_alone`].
 ///
-/// Base lists are fetched, and taken into the map, by tasks of their own, never
-/// in this loop: a slow or unreachable sender must not hold up every other beat
-/// and every expiry. The tasks end with the loop.
-///
-/// Says how many neighbours the topic has on `neighbours` as they change, for
-/// the beat and for [`rejoin_while_alone`].
+/// Base lists are fetched by tasks of their own, which end with the loop: a
+/// slow sender must not hold up every other beat and every expiry.
 async fn listen(listening: Listening, neighbours: &watch::Sender<usize>) {
     let Listening {
         mut receiver,

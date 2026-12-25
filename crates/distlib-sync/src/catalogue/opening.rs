@@ -109,22 +109,14 @@ pub(super) async fn open_when_founded(opening: Opening) {
 
     let _ = opened.send(Some(doc.clone()));
 
-    // The peer set is not a one-off, and finding that out cost a day. A
-    // document's peers are handed to gossip once, and **a peer that could not
-    // be resolved at that moment is never retried** — iroh-docs has no timer
-    // for it. At the moment a node opens its catalogue it knows where the core
-    // group is and nowhere else, because a follower's address arrives later, by
-    // announcement. So the followers named above were named and dropped.
+    // A document's peers are given to gossip once, and one that could not be
+    // resolved then is never tried again. When the catalogue opens, only the
+    // core group's addresses are known, so each member is offered again once
+    // its own is learned. `start_sync` is how: it takes an open document, and
+    // dials every peer it is given, so it is given few.
     //
-    // Offering the peer again once its address is learned is what closes that,
-    // and `start_sync` is the only way to say it: it skips the open if the
-    // document is already syncing and takes whatever peers it is given. What it
-    // does *not* do is take only the new ones — it dials every peer in the list,
-    // which is why what it is handed is kept narrow.
-    //
-    // All three arms run until shutdown, which only the re-offering one can
-    // see: it holds `opened`, so when its receivers go it returns and the
-    // others are dropped with it.
+    // All three run until shutdown, which the re-offering one sees: it holds
+    // `opened`, and returns once its receivers go, dropping the others.
     let (sync_again, asked) = mpsc::unbounded_channel();
     let (missing, missed) = mpsc::channel(MISSING_QUEUED);
     let asks = Asks {

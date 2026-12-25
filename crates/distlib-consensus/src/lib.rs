@@ -1,14 +1,9 @@
 //! The membership log: the only replicated state that consensus decides.
 //!
-//! A group is defined by an append-only log of signed events. Every node folds
-//! that log into a [`MembershipState`] and *derives* from it what it enforces —
-//! the connection allowlist, the pledge table, the set of Raft voters. Nothing
-//! here is configured; the log is the only source.
-//!
-//! This crate deliberately splits into a pure part and, from the next PR, an
-//! openraft part. Everything in this module — the events, their signatures and
-//! the projection — is a pure function of its inputs, so it can be tested
-//! exhaustively without anything being able to fail for a network reason.
+//! A group is an append-only log of signed events. Every node folds it into a
+//! [`MembershipState`], a pure function of the log, and derives what it enforces
+//! from that: the allowlist, the pledges and the set of Raft voters. The rest
+//! of the crate gets the log agreed on, with openraft, and to every member.
 
 pub mod error;
 pub mod event;

@@ -10,19 +10,13 @@ use crate::{error::NetError, error::Result, hooks::AllowlistHooks};
 
 /// Binds an endpoint for this node.
 ///
-/// The relay mode decides which preset is used, and the preset is what
-/// determines whether the endpoint reaches the network at all:
+/// [`ConfigRelayMode::Default`] uses [`presets::N0`]: n0's relays, and address
+/// lookup over DNS and pkarr. The other modes use [`presets::Minimal`], with no
+/// lookup, so the endpoint makes no such requests and reaches only peers whose
+/// address it is given.
 ///
-/// * [`ConfigRelayMode::Default`] uses [`presets::N0`] — n0's relays plus DNS
-///   and pkarr address lookup.
-/// * The other modes build on [`presets::Minimal`], which sets only the crypto
-///   provider. No address lookup is configured, so an endpoint in these modes
-///   makes no DNS or pkarr requests and reaches only peers it is given explicit
-///   addresses for.
-///
-/// `alpns` must be exactly what the caller's router will serve — see
-/// [`configure`]. [`crate::alpn::registered`] is the right answer only for a node
-/// serving nothing but [`crate::Node`]'s protocols.
+/// `alpns` must be exactly what the caller's router will serve: see
+/// [`configure`].
 pub async fn build_endpoint(
     secret_key: SecretKey,
     config: &NetConfig,
@@ -49,20 +43,12 @@ pub async fn build_endpoint(
 }
 
 /// Applies the settings every distlib endpoint shares, whatever its relay mode.
+/// Apart from [`build_endpoint`], so tests with a transport of their own
+/// enforce the membership as production does.
 ///
-/// Kept separate so tests can build endpoints with their own transport and
-/// relay setup while still getting — importantly — the same membership
-/// enforcement as production. A test that bypassed the hooks would be testing a
-/// configuration nothing ships.
-///
-/// `alpns` is a parameter rather than always [`crate::alpn::registered`] because the
-/// endpoint must advertise exactly what its router serves, and that depends on
-/// the caller: a node running consensus serves [`crate::alpn::RAFT`] too, which
-/// `distlib-net` cannot handle itself.
-///
-/// The hooks are passed in rather than built here so the caller can keep a
-/// clone and run [`AllowlistHooks::evict_expelled`] on it. Both halves need the
-/// same connection table, and the endpoint takes ownership of its copy.
+/// `alpns` must be exactly what the caller's router serves. The caller keeps a
+/// clone of `hooks` to run [`AllowlistHooks::evict_expelled`] on: both need the
+/// same table of connections.
 pub fn configure(
     builder: Builder,
     secret_key: SecretKey,
