@@ -107,27 +107,6 @@ pub(crate) const ELECTION_TIMEOUT_MAX: u64 = 2_000;
 /// The wait never slows down a failover: it only watches for one.
 const LEADER_CHANGE_WAIT: Duration = Duration::from_millis(ELECTION_TIMEOUT_MAX + 1_000);
 
-/// Raft's timing, in milliseconds: a heartbeat every quarter second, and an
-/// election after one to two seconds without one.
-///
-/// openraft's defaults are 50ms and 150–300ms, which suit voters on one LAN.
-/// A group of friends' machines is not that — voters may reach each other
-/// through a relay, over a home uplink, on a machine that is busy with other
-/// things — and one stall past the election timeout costs a term: the leader
-/// is deposed, proposals in flight fail with nobody to forward to, and the
-/// group spends the next election unable to commit. Found by Windows CI: under
-/// load, 22 of 24 freshly founded test groups re-elected within three seconds
-/// on the defaults, some of them four times; on these values none did (P3-4).
-///
-/// The price is detection: a leader that really has died is replaced after one
-/// to two seconds rather than a fraction of one, which nothing in a membership
-/// log notices.
-///
-/// **Nothing is ever purged** (C43): openraft still snapshots, but keeps every
-/// entry behind the snapshot, so the signed log is the group's whole history
-/// and a follower can always read it from the founding entry. With nothing
-/// purged, openraft never sends a snapshot to a voter either, so every core
-/// node holds the whole log too.
 /// Whether a proposal refused as stale is sent again, unchanged, once caught up.
 ///
 /// Not a core map: it is the whole core group as the caller read it before the
@@ -202,6 +181,27 @@ pub async fn announce_protocol_support(node: &MembershipNode, secret_key: &Secre
     }
 }
 
+/// Raft's timing, in milliseconds: a heartbeat every quarter second, and an
+/// election after one to two seconds without one.
+///
+/// openraft's defaults are 50ms and 150–300ms, which suit voters on one LAN.
+/// A group of friends' machines is not that — voters may reach each other
+/// through a relay, over a home uplink, on a machine that is busy with other
+/// things — and one stall past the election timeout costs a term: the leader
+/// is deposed, proposals in flight fail with nobody to forward to, and the
+/// group spends the next election unable to commit. Found by Windows CI: under
+/// load, 22 of 24 freshly founded test groups re-elected within three seconds
+/// on the defaults, some of them four times; on these values none did (P3-4).
+///
+/// The price is detection: a leader that really has died is replaced after one
+/// to two seconds rather than a fraction of one, which nothing in a membership
+/// log notices.
+///
+/// **Nothing is ever purged** (C43): openraft still snapshots, but keeps every
+/// entry behind the snapshot, so the signed log is the group's whole history
+/// and a follower can always read it from the founding entry. With nothing
+/// purged, openraft never sends a snapshot to a voter either, so every core
+/// node holds the whole log too.
 fn raft_config() -> Config {
     Config {
         heartbeat_interval: 250,
@@ -898,10 +898,6 @@ impl MembershipNode {
         self.seat.raft()
     }
 
-    /// Whether this node votes on the log it holds.
-    ///
-    /// Read from the seat rather than remembered, for the same reason: a
-    /// follower promoted a moment ago votes, and nothing restarted.
     /// Where members have announced they can be reached.
     ///
     /// Distinct from the core group's addresses, which come from the log: this
@@ -945,6 +941,10 @@ impl MembershipNode {
         follower::ask_for_the_directory(self.id, &self.memberlog, &self.sources).await
     }
 
+    /// Whether this node votes on the log it holds.
+    ///
+    /// Read from the seat rather than remembered: a follower promoted a moment
+    /// ago votes, and nothing restarted.
     pub fn is_core(&self) -> bool {
         self.seat.is_taken()
     }
@@ -1755,16 +1755,6 @@ async fn take_the_seat(role: &Role) -> Option<u64> {
     Some(seated_at)
 }
 
-/// Joins the group's gossip topic once there is a group, and stays on it.
-///
-/// A core node announces its applied index on every membership change; a
-/// follower listens and pokes its follow loop. Both have to *join* — you
-/// broadcast on a topic you are subscribed to — so the two differ only in which
-/// half of the conversation they take part in.
-///
-/// Bootstrapping is the interesting part: gossip needs somebody to talk to
-/// before it can find anybody else. The members this node already knows of come
-/// from the log it has just folded, which is why this waits for one.
 /// What [`join_topic`] needs beyond the log, bundled because the parameter list
 /// would otherwise run past what CLAUDE.md allows — and because these three
 /// travel together: they are what it takes to say where this node is and to
@@ -1778,6 +1768,16 @@ struct TopicParts {
     said: watch::Sender<Option<SignedAddress>>,
 }
 
+/// Joins the group's gossip topic once there is a group, and stays on it.
+///
+/// A core node announces its applied index on every membership change; a
+/// follower listens and pokes its follow loop. Both have to *join* — you
+/// broadcast on a topic you are subscribed to — so the two differ only in which
+/// half of the conversation they take part in.
+///
+/// Bootstrapping is the interesting part: gossip needs somebody to talk to
+/// before it can find anybody else. The members this node already knows of come
+/// from the log it has just folded, which is why this waits for one.
 async fn join_topic(
     swarm: Gossip,
     state_machine: StateMachineStore,

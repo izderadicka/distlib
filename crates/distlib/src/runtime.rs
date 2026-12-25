@@ -3,7 +3,7 @@
 //! Until phase 2 the consensus node built its own router, because the only
 //! other protocol in the process was ping and P1-11 had established that
 //! `distlib-net` could not serve `distlib/raft/0`. That stops working here.
-//! `iroh-docs` must be handed the same [`Gossip`] the memberlog announces on,
+//! `iroh-docs` must be handed the same `Gossip` the memberlog announces on,
 //! and docs, blobs and gossip must all be accepted on one router — so one
 //! thing above consensus has to own the endpoint, the gossip and the router,
 //! and hand each subsystem what it needs.
@@ -25,6 +25,7 @@ use distlib_api::{tasks::Tasks, uploads::Uploads};
 use distlib_consensus::{MembershipNode, MembershipState, PROTOCOL_MAX, announce_protocol_support};
 use distlib_core::{
     Config, ContentHash, DataDir, Event, MemberId, NodeAddr, TransferConfig, identity::member_id,
+    with_causes,
 };
 use distlib_custody::{
     COVERAGE_EVERY, CheckSources, Checks, Coverage, CoverageSources, Custody, CustodySources,
@@ -300,7 +301,6 @@ impl Runtime {
         self.collections.clone()
     }
 
-    /// The storage limit, and the cache's eviction to stay within it.
     /// Resolves once a store the node cannot run without has stopped
     /// answering for good; never, while they answer.
     pub async fn store_failed(&self) -> Arc<StoreFailed> {
@@ -312,6 +312,7 @@ impl Runtime {
         }
     }
 
+    /// The storage limit, and the cache's eviction to stay within it.
     pub fn storage(&self) -> &Storage {
         &self.keeping.storage
     }
@@ -492,12 +493,6 @@ async fn start_consensus(
     Ok((transport, Arc::new(node)))
 }
 
-/// The blob store, collecting every `[storage] gc_interval_secs` what neither
-/// a tag nor `protected` keeps.
-///
-/// `protected` is the documents' half of the collection: every blob a
-/// catalogue entry references. A pass whose callback cannot answer is
-/// skipped, not run without it.
 /// What custody, and the pin manager keeping it, are computed from.
 struct CustodyInputs<'a> {
     node: &'a MembershipNode,
@@ -726,6 +721,12 @@ fn start_repairs(me: MemberId, inputs: &CustodyInputs<'_>, storage: &Storage) ->
     (repairs, checks)
 }
 
+/// The blob store, collecting every `[storage] gc_interval_secs` what neither
+/// a tag nor `protected` keeps.
+///
+/// `protected` is the documents' half of the collection: every blob a
+/// catalogue entry references. A pass whose callback cannot answer is
+/// skipped, not run without it.
 async fn open_blobs(
     config: &Config,
     data_dir: &DataDir,
@@ -759,7 +760,6 @@ async fn remove_leftover_temp_files(temp: &Path) -> Result<()> {
     }
 }
 
-/// `[storage] gc_interval_secs`.
 /// How often coverage is worked out: every thirty seconds, or every beat
 /// interval if that is shorter, since it changes only as beats arrive.
 fn coverage_every(config: &Config) -> Duration {
@@ -767,6 +767,7 @@ fn coverage_every(config: &Config) -> Duration {
     COVERAGE_EVERY.min(beats)
 }
 
+/// `[storage] gc_interval_secs`.
 fn gc_interval(config: &Config) -> Duration {
     Duration::from_secs(u64::from(config.storage.gc_interval_secs.get()))
 }
@@ -845,8 +846,7 @@ impl StoreWatch {
             })
             .await;
             tracing::error!(
-                %failure,
-                cause = %error_chain(&failure),
+                failure = %with_causes(&failure),
                 "a store has stopped answering, and the node stops: one that cannot write \
                  would announce what it cannot serve"
             );
@@ -962,18 +962,10 @@ async fn until_a_store_fails<Checked: Future<Output = Result<(), StoreFailed>>>(
                 if failed_in_a_row == FAILED_CHECKS_TO_STOP {
                     return failure;
                 }
-                tracing::warn!(%failure, cause = %error_chain(&failure), "a store did not answer; asking again");
+                tracing::warn!(failure = %with_causes(&failure), "a store did not answer; asking again");
             }
         }
     }
-}
-
-/// `error`'s causes, each after the one it caused.
-fn error_chain(error: &dyn std::error::Error) -> String {
-    std::iter::successors(error.source(), |cause| cause.source())
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(": ")
 }
 
 /// Logs an error, once, when no collection pass begins for

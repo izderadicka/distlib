@@ -251,7 +251,8 @@ pub async fn follow(following: Following, mut hints: Hints) {
                 // not briskly: the answer changes when somebody admits it,
                 // which is not a thing that happens within a second.
                 tracing::warn!(
-                    "no core node will talk to this node yet; it has to be admitted first                      with `distlib admit`"
+                    "no core node will talk to this node yet; it has to be admitted first \
+                     with `distlib admit`"
                 );
                 REFUSED_BACKOFF
             }

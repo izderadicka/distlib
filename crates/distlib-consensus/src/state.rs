@@ -109,7 +109,7 @@ pub struct Proposal {
     ///
     /// Not every one of these necessarily counts: the threshold is measured
     /// against the core group as it stands when an approval lands, and so are
-    /// the approvals themselves — see [`MembershipState::enough`].
+    /// the approvals themselves — see `MembershipState::decided`.
     approvals: BTreeSet<MemberId>,
 }
 
@@ -436,10 +436,8 @@ impl MembershipState {
     /// Whether `event` would move the set of Raft voters — as opposed to their
     /// addresses, or the membership around them.
     ///
-    /// Written symmetrically: a core group that differs from the current one in
-    /// *either* direction changes the voters. Promotion cannot commit yet
-    /// (`PromotionUnsupported`), but the rule that will govern it should not
-    /// arrive with it.
+    /// Symmetric: a core group that differs from the current one in *either*
+    /// direction changes the voters.
     fn changes_the_voters(&self, event: &MembershipEvent) -> bool {
         match event {
             MembershipEvent::MemberExpelled { member, .. } => self.is_core(member),

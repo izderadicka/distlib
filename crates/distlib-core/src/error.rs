@@ -133,6 +133,15 @@ pub enum CoreError {
     },
 }
 
+/// `error` and what caused it, each after the one it caused, as `anyhow`
+/// prints a chain: most messages here do not name their cause.
+pub fn with_causes(error: &dyn std::error::Error) -> String {
+    std::iter::successors(Some(error), |error| error.source())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(": ")
+}
+
 impl CoreError {
     /// Attaches the path and the attempted action to an [`std::io::Error`].
     ///
