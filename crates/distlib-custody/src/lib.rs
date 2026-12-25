@@ -10,6 +10,7 @@ mod coverage;
 mod damage;
 mod emergency;
 mod failed_copies;
+mod node_handles;
 mod pins;
 mod probes;
 mod repairs;
@@ -33,14 +34,15 @@ use tokio::{
 };
 
 pub use checks::{CheckSources, CheckStatus, Checks};
-pub use coverage::{COVERAGE_EVERY, Coverage, CoverageSources, MemberCoverage};
+pub use coverage::{COVERAGE_EVERY, Coverage, MemberCoverage};
 pub use damage::DamageRecord;
+pub use node_handles::NodeHandles;
 pub use pins::{PinCounts, PinManager, PinSources};
 pub use probes::{PROBE_WITHIN, ProbeCounts, ProbeError, ProbeSources, Probes};
 pub use repairs::{RepairCounts, RepairSources, Repairs, withhold_recorded_damage};
 use service::Published;
 pub use serving::PledgedOnly;
-pub use storage::{FreeSpace, Reservation, Room, Storage, StorageError, StorageSources};
+pub use storage::{FreeSpace, Reservation, Room, Storage, StorageError};
 pub use suspects::{RED_FROM_PROBERS, Suspect, evidence_reason, suspects};
 pub use view::CustodyStatus;
 use view::CustodyView;

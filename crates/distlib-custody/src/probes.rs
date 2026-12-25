@@ -10,16 +10,15 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use distlib_consensus::MembershipState;
 use distlib_core::{ContentHash, ItemId, MemberId, ProbeFailure, lock};
-use distlib_net::{Blobs, NetError, blobs::Probed};
-use distlib_store::{Store, StoreError};
-use distlib_sync::{Availability, Catalogue, Holdings, RecordedFailure, SyncError};
+use distlib_net::{NetError, blobs::Probed};
+use distlib_store::StoreError;
+use distlib_sync::{Catalogue, RecordedFailure, SyncError};
 use serde::Serialize;
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::{
-    Coverage, Custody,
+    Coverage, Custody, NodeHandles,
     background_task::BackgroundTask,
     failed_copies::{failure_window, left_in_window},
 };
@@ -38,21 +37,11 @@ pub struct ProbeCounts {
 
 /// What probes are chosen and made from.
 pub struct ProbeSources {
-    pub me: MemberId,
+    pub node: NodeHandles,
     /// Who the custodians of each item are.
     pub custody: Custody,
     /// Who has low coverage: a suspect.
     pub coverage: Coverage,
-    /// The group's settings, and who pledges the minimum.
-    pub membership: watch::Receiver<MembershipState>,
-    /// An item's files.
-    pub store: Store,
-    /// This node's copies, and the probe itself.
-    pub blobs: Blobs,
-    /// Who announces what.
-    pub availability: Availability,
-    /// What this node holds.
-    pub holdings: Holdings,
     /// Where failures are recorded.
     pub catalogue: Catalogue,
 }
@@ -139,7 +128,7 @@ pub enum ProbeError {
 }
 
 async fn run(inner: Arc<Inner>) {
-    let mut membership = inner.sources.membership.clone();
+    let mut membership = inner.sources.node.membership.clone();
     // The settings come with the group, and never change after.
     let Ok(every) = membership
         .wait_for(|state| state.group_id().is_some())
@@ -187,7 +176,7 @@ impl Inner {
         if let Some(refused) = refusal(&self.sources) {
             return Err(refused);
         }
-        if member == self.sources.me {
+        if member == self.sources.node.me {
             return Err(ProbeError::Itself);
         }
         let mut mine = self.mine.lock().await;
@@ -206,6 +195,7 @@ impl Inner {
     async fn make(&self, mine: &mut OwnFailures, target: Target) -> Result<Probed, ProbeError> {
         let probed = self
             .sources
+            .node
             .blobs
             .probe(target.custodian, target.blob, target.chunk, PROBE_WITHIN)
             .await;
@@ -227,10 +217,10 @@ impl Inner {
 /// probe, or this node pledges less than the minimum and is refused content,
 /// which would read as failures.
 fn refusal(sources: &ProbeSources) -> Option<ProbeError> {
-    let membership = sources.membership.borrow();
+    let membership = sources.node.membership.borrow();
     if !membership.settings().probes {
         Some(ProbeError::ProbesOff)
-    } else if !membership.pledges_the_minimum(&sources.me) {
+    } else if !membership.pledges_the_minimum(&sources.node.me) {
         Some(ProbeError::BelowMinimum)
     } else {
         None
@@ -244,7 +234,7 @@ async fn loaded<'a>(
 ) -> Result<&'a mut OwnFailures, SyncError> {
     Ok(match mine {
         Some(mine) => mine,
-        None => mine.insert(my_failures(&sources.catalogue, sources.me).await?),
+        None => mine.insert(my_failures(&sources.catalogue, sources.node.me).await?),
     })
 }
 
@@ -254,12 +244,18 @@ async fn latest_evidence(
     sources: &ProbeSources,
     member: MemberId,
 ) -> Result<Option<Target>, SyncError> {
-    let window = failure_window(&sources.membership.borrow());
+    let window = failure_window(&sources.node.membership.borrow());
     let failures = sources.catalogue.probe_failures().await?;
     Ok(
         latest_failure_of(&failures, member, window, SystemTime::now())
             .map(|recorded| Target::recorded(member, recorded.item, &recorded.failure))
-            .filter(|target| sources.availability.holders(&target.item).contains(&member)),
+            .filter(|target| {
+                sources
+                    .node
+                    .availability
+                    .holders(&target.item)
+                    .contains(&member)
+            }),
     )
 }
 
@@ -312,9 +308,13 @@ async fn suspect_target(
     mine: &OwnFailures,
 ) -> Result<Option<Target>, ProbeError> {
     let ProbeSources {
-        me,
-        membership,
-        availability,
+        node:
+            NodeHandles {
+                me,
+                membership,
+                availability,
+                ..
+            },
         catalogue,
         coverage,
         ..
@@ -393,15 +393,14 @@ async fn random_target(
     sources: &ProbeSources,
     only: Option<MemberId>,
 ) -> Result<Option<Target>, ProbeError> {
-    let ProbeSources {
+    let NodeHandles {
         me,
-        custody,
         store,
         blobs,
         availability,
         holdings,
         ..
-    } = sources;
+    } = &sources.node;
     let held: Vec<ItemId> = holdings
         .held()
         .into_iter()
@@ -410,7 +409,7 @@ async fn random_target(
     let Some(item) = pick(&held)? else {
         return Ok(None);
     };
-    let (Some(stored), Some(group)) = (store.item(item).await?, custody.group()) else {
+    let (Some(stored), Some(group)) = (store.item(item).await?, sources.custody.group()) else {
         return Ok(None);
     };
     let announcers = availability.holders(&item);

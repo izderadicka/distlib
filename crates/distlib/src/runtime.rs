@@ -21,16 +21,16 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
-use distlib_api::{tasks::Tasks, uploads::Uploads};
+use distlib_api::{Api, UnprojectedAdds, UnpublishedOwn, tasks::Tasks, uploads::Uploads};
 use distlib_consensus::{MembershipNode, MembershipState, PROTOCOL_MAX, announce_protocol_support};
 use distlib_core::{
-    Config, ContentHash, DataDir, Event, MemberId, NodeAddr, TransferConfig, identity::member_id,
-    with_causes,
+    Config, ContentHash, DataDir, Event, MemberId, NetConfig, NodeAddr, TransferConfig,
+    identity::member_id, with_causes,
 };
 use distlib_custody::{
-    COVERAGE_EVERY, CheckSources, Checks, Coverage, CoverageSources, Custody, CustodySources,
-    DamageRecord, FreeSpace, PinManager, PinSources, PledgedOnly, ProbeSources, Probes,
-    RepairSources, Repairs, Storage, StorageSources, withhold_recorded_damage,
+    COVERAGE_EVERY, CheckSources, Checks, Coverage, Custody, CustodySources, DamageRecord,
+    FreeSpace, NodeHandles, PinManager, PinSources, PledgedOnly, ProbeSources, Probes,
+    RepairSources, Repairs, Storage, withhold_recorded_damage,
 };
 use distlib_net::{
     AllowlistHooks, Blobs, BytePacer, NetError, Transport, allowlist, blobs::serving_events,
@@ -186,21 +186,23 @@ impl Runtime {
             tasks.events().clone(),
         );
         // After the projection, whose read model and events custody follows.
-        let keeping = start_keeping(
-            member_id(secret),
-            &CustodyInputs {
-                node: &node,
-                store: &store,
-                projection: &projection,
-                catalogue: &catalogue,
-                availability: &availability,
-                blobs: &media,
-                events: tasks.events(),
-                config,
-                data_dir,
-                damage: &damage,
+        let keeping = start_keeping(&CustodyInputs {
+            handles: NodeHandles {
+                me: node.id(),
+                membership: node.subscribe(),
+                store: store.clone(),
+                blobs: media.clone(),
+                availability: availability.clone(),
+                holdings: catalogue.holdings().clone(),
             },
-        );
+            node: &node,
+            projection: &projection,
+            catalogue: &catalogue,
+            events: tasks.events(),
+            config,
+            data_dir,
+            damage: &damage,
+        });
 
         // Nothing is answered until here: the endpoint has been advertising
         // these ALPNs since it bound, and a peer arriving in the window
@@ -336,6 +338,35 @@ impl Runtime {
     /// Where a download asked for without a destination is written.
     pub fn downloads(&self) -> &Path {
         &self.downloads
+    }
+
+    /// The local API over this node, signing with `secret`; `net` is how the
+    /// node reaches the network, for `group.ticket`.
+    pub fn api(&self, secret: &SecretKey, net: &NetConfig) -> Api {
+        Api {
+            node: Arc::clone(&self.node),
+            secret: secret.clone(),
+            net: net.clone(),
+            projection: self.projection.handle(),
+            catalogue: self.catalogue.clone(),
+            blobs: self.blobs.clone(),
+            store: self.store.clone(),
+            search: self.search.clone(),
+            availability: self.availability.clone(),
+            tasks: self.tasks.clone(),
+            downloads: self.downloads.clone(),
+            uploads: self.uploads.uploads.clone(),
+            custody: self.keeping.custody.clone(),
+            coverage: self.keeping.coverage.clone(),
+            probes: self.keeping.probes.clone(),
+            repairs: self.keeping.repairs.clone(),
+            checks: self.keeping.checks.clone(),
+            pins: self.keeping.pins.counts(),
+            storage: self.keeping.storage.clone(),
+            collections: self.collections.clone(),
+            unpublished_own: UnpublishedOwn::default(),
+            unprojected_adds: UnprojectedAdds::default(),
+        }
     }
 
     /// The endpoint everything in this process is served on.
@@ -495,12 +526,10 @@ async fn start_consensus(
 
 /// What custody, and the pin manager keeping it, are computed from.
 struct CustodyInputs<'a> {
+    handles: NodeHandles,
     node: &'a MembershipNode,
-    store: &'a Store,
     projection: &'a Projection,
     catalogue: &'a Catalogue,
-    availability: &'a Availability,
-    blobs: &'a Blobs,
     events: &'a broadcast::Sender<Event>,
     /// For the storage limit and free space, the fetches at once, and the
     /// beat interval.
@@ -621,9 +650,11 @@ fn set_once_the_group_is_known(
     }))
 }
 
-/// Starts following `me`'s custody, and keeping it in the blob store within
-/// the storage limit.
-fn start_keeping(me: MemberId, inputs: &CustodyInputs<'_>) -> Keeping {
+/// Starts following this node's custody, and keeping it in the blob store
+/// within the storage limit.
+fn start_keeping(inputs: &CustodyInputs<'_>) -> Keeping {
+    let handles = &inputs.handles;
+    let me = handles.me;
     // Names the node on every line custody's tasks log, which they inherit
     // from here: a test runs several nodes in one process.
     let _custody = tracing::debug_span!(parent: None, "custody", me = %me.fmt_short()).entered();
@@ -633,33 +664,21 @@ fn start_keeping(me: MemberId, inputs: &CustodyInputs<'_>) -> Keeping {
             dir: inputs.data_dir.blobs_dir(),
             min_free: inputs.config.storage.min_free_percent,
         },
-        StorageSources {
-            me,
-            blobs: inputs.blobs.clone(),
-            store: inputs.store.clone(),
-            holdings: inputs.catalogue.holdings().clone(),
-            availability: inputs.availability.clone(),
-            membership: inputs.node.subscribe(),
-        },
+        handles.clone(),
     );
     let custody = Custody::start(
         me,
         CustodySources {
-            membership: inputs.node.subscribe(),
-            store: inputs.store.clone(),
+            membership: handles.membership.clone(),
+            store: handles.store.clone(),
             events: inputs.events.subscribe(),
             replays: inputs.projection.replays(),
         },
     );
     let pins = PinManager::start(
-        me,
         &custody,
         PinSources {
-            membership: inputs.node.subscribe(),
-            store: inputs.store.clone(),
-            blobs: inputs.blobs.clone(),
-            availability: inputs.availability.clone(),
-            holdings: inputs.catalogue.holdings().clone(),
+            node: handles.clone(),
             events: inputs.events.subscribe(),
             storage: storage.clone(),
             catalogue: inputs.catalogue.clone(),
@@ -668,26 +687,17 @@ fn start_keeping(me: MemberId, inputs: &CustodyInputs<'_>) -> Keeping {
         inputs.config.transfer.max_fetches,
     );
     let coverage = Coverage::start(
-        CoverageSources {
-            custody: custody.clone(),
-            membership: inputs.node.subscribe(),
-            availability: inputs.availability.clone(),
-            holdings: inputs.catalogue.holdings().clone(),
-        },
+        custody.clone(),
+        handles.clone(),
         coverage_every(inputs.config),
     );
     let probes = Probes::start(ProbeSources {
-        me,
+        node: handles.clone(),
         custody: custody.clone(),
         coverage: coverage.clone(),
-        membership: inputs.node.subscribe(),
-        store: inputs.store.clone(),
-        blobs: inputs.blobs.clone(),
-        availability: inputs.availability.clone(),
-        holdings: inputs.catalogue.holdings().clone(),
         catalogue: inputs.catalogue.clone(),
     });
-    let (repairs, checks) = start_repairs(me, inputs, &storage);
+    let (repairs, checks) = start_repairs(inputs, &storage);
     Keeping {
         custody,
         coverage,
@@ -701,19 +711,14 @@ fn start_keeping(me: MemberId, inputs: &CustodyInputs<'_>) -> Keeping {
 
 /// What puts this node's damaged copies right, and what reads its kept
 /// copies back to find them.
-fn start_repairs(me: MemberId, inputs: &CustodyInputs<'_>, storage: &Storage) -> (Repairs, Checks) {
+fn start_repairs(inputs: &CustodyInputs<'_>, storage: &Storage) -> (Repairs, Checks) {
     let repairs = Repairs::start(RepairSources {
-        me,
-        membership: inputs.node.subscribe(),
-        store: inputs.store.clone(),
-        blobs: inputs.blobs.clone(),
-        availability: inputs.availability.clone(),
-        holdings: inputs.catalogue.holdings().clone(),
+        node: inputs.handles.clone(),
         storage: storage.clone(),
         damage: inputs.damage.clone(),
     });
     let checks = Checks::start(CheckSources {
-        blobs: inputs.blobs.clone(),
+        blobs: inputs.handles.blobs.clone(),
         repairs: repairs.clone(),
         progress_file: inputs.data_dir.checks_file(),
         percent_per_week: inputs.config.storage.check_percent_per_week,

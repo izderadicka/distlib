@@ -19,12 +19,13 @@ use std::{
     time::SystemTime,
 };
 
-use distlib_consensus::MembershipState;
 use distlib_core::{ContentHash, ItemId, KeepReason, MemberId, Percent, lock};
-use distlib_net::{Blobs, NetError};
-use distlib_store::{Store, StoreError};
-use distlib_sync::{Availability, Holdings};
-use tokio::sync::{Mutex, Notify, watch};
+use distlib_net::NetError;
+use distlib_store::StoreError;
+use distlib_sync::Availability;
+use tokio::sync::{Mutex, Notify};
+
+use crate::NodeHandles;
 
 /// What this node's blobs may take, and the cache's eviction to stay within it.
 ///
@@ -38,7 +39,7 @@ pub struct Storage {
 struct Inner {
     limit: Option<NonZeroU64>,
     free_space: FreeSpace,
-    sources: StorageSources,
+    node: NodeHandles,
     making_room: Mutex<()>,
     in_flight: std::sync::Mutex<InFlight>,
     room_made: Arc<Notify>,
@@ -57,21 +58,6 @@ impl Inner {
     fn in_flight(&self) -> MutexGuard<'_, InFlight> {
         lock(&self.in_flight)
     }
-}
-
-/// What the storage limit is kept with.
-pub struct StorageSources {
-    /// This node, whose own copy is not one elsewhere.
-    pub me: MemberId,
-    pub blobs: Blobs,
-    /// The last-used times.
-    pub store: Store,
-    /// Told what is evicted.
-    pub holdings: Holdings,
-    /// Who is online, and what they hold.
-    pub availability: Availability,
-    /// For the group's `replicas`.
-    pub membership: watch::Receiver<MembershipState>,
 }
 
 /// How much of the blob store's volume stays free.
@@ -194,14 +180,14 @@ impl InFlight {
 }
 
 impl Storage {
-    /// Keeps the blobs in `sources` under `limit`, no limit when `None`, and
+    /// Keeps `node`'s blobs under `limit`, no limit when `None`, and
     /// their volume `free_space`.
-    pub fn new(limit: Option<NonZeroU64>, free_space: FreeSpace, sources: StorageSources) -> Self {
+    pub fn new(limit: Option<NonZeroU64>, free_space: FreeSpace, node: NodeHandles) -> Self {
         Self {
             inner: Arc::new(Inner {
                 limit,
                 free_space,
-                sources,
+                node,
                 making_room: Mutex::new(()),
                 in_flight: std::sync::Mutex::default(),
                 room_made: Arc::new(Notify::new()),
@@ -331,7 +317,7 @@ impl Storage {
         }
         let (growth, mandatory) = self
             .inner
-            .sources
+            .node
             .blobs
             .read_kept(|kept| {
                 let growth = kept.mandatory_growth(files.iter().copied());
@@ -359,7 +345,7 @@ impl Storage {
     async fn bytes_not_here(&self, files: &[(ContentHash, u64)]) -> Result<u64, StorageError> {
         let mut missing: u64 = 0;
         for &(hash, bytes) in files {
-            if !self.inner.sources.blobs.has(hash).await? {
+            if !self.inner.node.blobs.has(hash).await? {
                 // Sizes come from the catalogue, any member's word.
                 missing = missing.saturating_add(bytes);
             }
@@ -402,14 +388,14 @@ impl Storage {
         let Some(limit) = self.inner.limit else {
             return Ok(Room::Made);
         };
-        let sources = &self.inner.sources;
+        let node = &self.inner.node;
         // Each blob once, however many admissions want it.
         let (in_flight, arriving): (Vec<u64>, BTreeMap<ContentHash, u64>) = {
             let in_flight = self.inner.in_flight();
             let arriving = in_flight.blobs().chain(files.iter().copied()).collect();
             (in_flight.reserved.keys().copied().collect(), arriving)
         };
-        let fits = sources
+        let fits = node
             .blobs
             .read_kept(|kept| {
                 kept.usage().total_bytes() + kept.uncounted_bytes(arriving.clone()) <= limit.get()
@@ -418,15 +404,15 @@ impl Storage {
         if fits {
             return Ok(Room::Made);
         }
-        let last_used = sources.store.last_used().await?;
-        let online = sources.availability.online().borrow().clone();
-        let replicas = usize::from(sources.membership.borrow().settings().replicas.get());
-        let plan = sources
+        let last_used = node.store.last_used().await?;
+        let online = node.availability.online().borrow().clone();
+        let replicas = usize::from(node.membership.borrow().settings().replicas.get());
+        let plan = node
             .blobs
             .read_kept(|kept| {
                 kept.evictions(item, &arriving, limit.get(), |item| {
                     eviction_order(
-                        copies_elsewhere(&sources.availability, item, &online),
+                        copies_elsewhere(&node.availability, item, &online),
                         replicas,
                         last_used.get(&item).copied(),
                     )
@@ -462,11 +448,11 @@ impl Storage {
 
     /// Lets go of `item`'s cached blobs; they go at the next collection.
     async fn evict(&self, item: ItemId) -> Result<(), StorageError> {
-        let blobs = &self.inner.sources.blobs;
+        let blobs = &self.inner.node.blobs;
         for blob in blobs.kept_for(KeepReason::Cache, item).await? {
             blobs.release(KeepReason::Cache, item, blob).await?;
         }
-        self.inner.sources.holdings.forget(item);
+        self.inner.node.holdings.forget(item);
         tracing::info!(%item, "evicted from the cache to stay within the storage limit");
         Ok(())
     }
