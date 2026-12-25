@@ -23,7 +23,7 @@ deliberately diverged from it, and [docs/plan-phases/](docs/plan-phases/) for th
 sequencing plan of the phase currently being built.
 
 > **Status: phases 1–5 complete; phase 6 (hardening and release) in its last steps.**
-> Release candidates are out ([`v0.1.0-rc.3`](https://github.com/izderadicka/distlib/releases)
+> Release candidates are out ([`v0.1.0-rc.5`](https://github.com/izderadicka/distlib/releases)
 > is the latest); `v0.1.0` waits for them to be tried on real machines.
 >
 > - **Membership:** a group can be founded, and members admitted, expelled and handed a
@@ -116,10 +116,10 @@ The image is the node with its UI, and its data directory is `/data`. Name a ver
 
 ```sh
 docker volume create distlib
-docker run --rm -v distlib:/data ghcr.io/izderadicka/distlib:0.1.0-rc.3 init
+docker run --rm -v distlib:/data ghcr.io/izderadicka/distlib:0.1.0-rc.5 init
 docker run -d --name distlib -v distlib:/data \
   -p 127.0.0.1:11280:11280 -p 11204:11204/udp \
-  ghcr.io/izderadicka/distlib:0.1.0-rc.3
+  ghcr.io/izderadicka/distlib:0.1.0-rc.5
 docker exec distlib distlib ui   # the link that opens the UI, signed in
 ```
 
