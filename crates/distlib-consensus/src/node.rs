@@ -1195,18 +1195,12 @@ impl MembershipNode {
                 Err(ProposeError::Rejected(error)) => return Err(NodeError::Event(error)),
                 Err(error) => {
                     tracing::debug!(%member, %error, "a core node did not commit; trying another");
-                    unreached = Some((member, error));
+                    unreached = Some((member.into(), error));
                 }
             }
         }
 
-        match unreached {
-            Some((member, source)) => Err(NodeError::Forward {
-                leader: member.into(),
-                source,
-            }),
-            None => Err(NodeError::NoLeader),
-        }
+        Err(not_committed(unreached))
     }
 
     /// A voter's way to commit: through its own Raft, forwarding if it is not
@@ -1227,11 +1221,8 @@ impl MembershipNode {
                 event,
             )?;
             let forward = match raft.client_write(signed.clone()).await {
-                // The write reached the log; `data` carries the state machine's
-                // verdict on whether the event then took effect. A committed
-                // event whose rules do not hold is skipped rather than fatal
-                // (P1-8), so reporting `Ok` on the strength of the commit alone
-                // would tell the caller something happened when it did not.
+                // Committed, which is not yet applied: `data` is the rules'
+                // verdict, and an event they refuse is skipped (P1-8).
                 Ok(written) => {
                     let index = written.log_id.index;
                     return written.data.map(|()| index).map_err(NodeError::Event);
@@ -1239,74 +1230,29 @@ impl MembershipNode {
                 Err(RaftError::APIError(ClientWriteError::ForwardToLeader(forward))) => forward,
                 Err(other) => return Err(raft_failed(other)),
             };
-
-            match (forward.leader_id, forward.leader_node) {
-                (Some(leader), Some(addr)) => {
-                    match self
-                        .memberlog
-                        .propose_to_leader(leader, &addr, signed.clone())
-                        .await
-                    {
-                        Ok(index) => return Ok(index),
-
-                        // The rules refused it. Every node reaches that verdict
-                        // identically, so asking somebody else cannot change it.
-                        Err(ProposeError::Rejected(error)) => {
-                            return Err(NodeError::Event(error));
-                        }
-
-                        // The hint was stale or the leader unreachable: the
-                        // named node may have lost the term before we dialled
-                        // it, or be dead. Our own Raft learns the new leader
-                        // from the election, so ask it again rather than
-                        // giving up — this is the case PROPOSE_ATTEMPTS exists
-                        // for, and what the previous version got wrong by
-                        // returning here.
-                        //
-                        // **Waiting for somebody else to lead, not for a fixed
-                        // delay.** Asked again at once, Raft names the same
-                        // leader until the election that replaces it has
-                        // reached this node, and each attempt against a dead
-                        // one costs a whole dial timeout — so a fixed delay
-                        // spent the attempts racing the election, and lost it
-                        // on a slow runner with P3-4's longer timeouts. The
-                        // wait ends the moment the leadership moves, and its
-                        // bound is what tells a leader that died from one that
-                        // was briefly out of reach — see `LEADER_CHANGE_WAIT`.
-                        Err(error) => {
-                            tracing::debug!(%error, "forwarding failed; waiting for the leadership to move");
-                            let _ = raft
-                                .wait(Some(LEADER_CHANGE_WAIT))
-                                .metrics(
-                                    |metrics| metrics.current_leader != Some(leader),
-                                    "a leader other than the one that did not answer",
-                                )
-                                .await;
-                            unreached = Some((leader, error));
-                        }
-                    }
-                }
-                // An election is in progress, or this node has not heard from
-                // one yet. There is nobody to forward to, so wait for a leader
-                // and try again rather than failing a proposal that is only
-                // momentarily unroutable.
-                _ => {
-                    raft.wait(Some(LEADERSHIP_TIMEOUT))
-                        .metrics(
-                            |metrics| metrics.current_leader.is_some(),
-                            "a leader to emerge",
-                        )
-                        .await
-                        .map_err(raft_failed)?;
+            let (Some(leader), Some(addr)) = (forward.leader_id, forward.leader_node) else {
+                wait_for_a_leader(raft).await?;
+                continue;
+            };
+            match self
+                .memberlog
+                .propose_to_leader(leader, &addr, signed.clone())
+                .await
+            {
+                Ok(index) => return Ok(index),
+                // Every node reaches the rules' verdict identically, so asking
+                // somebody else cannot change it.
+                Err(ProposeError::Rejected(error)) => return Err(NodeError::Event(error)),
+                // The leader may have lost the term before it was dialled, or
+                // be dead.
+                Err(error) => {
+                    tracing::debug!(%error, "forwarding failed; waiting for the leadership to move");
+                    wait_for_another_leader(raft, leader).await;
+                    unreached = Some((leader, error));
                 }
             }
         }
-        // Out of attempts. Say which of the two happened: a leader we could not
-        // get to commit is a different problem from never finding one.
-        match unreached {
-            Some((leader, source)) => Err(NodeError::Forward { leader, source }),
-            None => Err(NodeError::NoLeader),
-        }
+        Err(not_committed(unreached))
     }
 
     /// Stops consensus and this node's background tasks.
@@ -1355,6 +1301,45 @@ impl MembershipNode {
             tracing::warn!(%error, "raft did not shut down cleanly");
         }
     }
+}
+
+/// Why no attempt committed a proposal: `unreached`, the last node that could
+/// not be got to commit it, or nobody to ask at all.
+fn not_committed(unreached: Option<(RawMemberId, ProposeError)>) -> NodeError {
+    match unreached {
+        Some((leader, source)) => NodeError::Forward { leader, source },
+        None => NodeError::NoLeader,
+    }
+}
+
+/// Waits for an election under way to name a leader.
+async fn wait_for_a_leader(raft: &Raft<TypeConfig>) -> Result<()> {
+    raft.wait(Some(LEADERSHIP_TIMEOUT))
+        .metrics(
+            |metrics| metrics.current_leader.is_some(),
+            "a leader to emerge",
+        )
+        .await
+        .map_err(raft_failed)?;
+    Ok(())
+}
+
+/// Waits until this node's Raft no longer names `leader`, which did not
+/// answer, or for [`LEADER_CHANGE_WAIT`].
+///
+/// Not a fixed delay: asked again at once, Raft names the same leader until
+/// its replacement is elected, and each attempt against a dead one costs a
+/// whole dial timeout.
+async fn wait_for_another_leader(raft: &Raft<TypeConfig>, leader: RawMemberId) {
+    // Timing out means the leader is alive and was only out of reach for a
+    // moment: it is asked again.
+    let _ = raft
+        .wait(Some(LEADER_CHANGE_WAIT))
+        .metrics(
+            |metrics| metrics.current_leader != Some(leader),
+            "a leader other than the one that did not answer",
+        )
+        .await;
 }
 
 /// Everything a node needs in order to change role without restarting.

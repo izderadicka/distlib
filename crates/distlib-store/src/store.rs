@@ -1090,29 +1090,17 @@ fn select_item_rows(columns_from: &str, only: Option<ItemId>) -> (String, Vec<St
 
 /// One `items` row, without its files — the caller attaches those.
 fn row_to_item(row: &Row<'_>) -> rusqlite::Result<StoredItem> {
+    let series_index: Option<f64> = row.get(6)?;
     Ok(StoredItem {
         item: Item {
             id: identifier(row, 0, "id")?,
-            kind: row
-                .get::<_, Option<String>>(1)?
-                .map(|_| from_word(row, 1, "kind"))
-                .transpose()?,
+            kind: optional(row, 1, "kind", from_word)?,
             title: row.get(2)?,
-            authors: row
-                .get::<_, Option<String>>(3)?
-                .map(|_| unjson(row, 3, "authors"))
-                .transpose()?,
-            genres: row
-                .get::<_, Option<String>>(4)?
-                .map(|_| unjson(row, 4, "genres"))
-                .transpose()?,
+            authors: optional(row, 3, "authors", |json| serde_json::from_str(&json))?,
+            genres: optional(row, 4, "genres", |json| serde_json::from_str(&json))?,
             series: row.get::<_, Option<String>>(5)?.map(|name| Series {
                 name,
-                index: row
-                    .get::<_, Option<f64>>(6)
-                    .ok()
-                    .flatten()
-                    .map(|index| index as f32),
+                index: series_index.map(|index| index as f32),
             }),
             year: row.get(7)?,
             lang: row.get(8)?,
@@ -1124,6 +1112,19 @@ fn row_to_item(row: &Row<'_>) -> rusqlite::Result<StoredItem> {
         last_modified: row.get(10)?,
         creator: identifier(row, 11, "creator")?,
     })
+}
+
+/// Reads a text column that may be null, its text through `parse`.
+fn optional<T>(
+    row: &Row<'_>,
+    index: usize,
+    column: &'static str,
+    parse: impl FnOnce(String) -> serde_json::Result<T>,
+) -> rusqlite::Result<Option<T>> {
+    row.get::<_, Option<String>>(index)?
+        .map(parse)
+        .transpose()
+        .map_err(unreadable(index, column))
 }
 
 /// A bookmark read from six columns starting at `first`: member, id,
@@ -1187,13 +1188,9 @@ fn word<T: Serialize>(value: &T) -> rusqlite::Result<String> {
     }
 }
 
-fn from_word<T: DeserializeOwned>(
-    row: &Row<'_>,
-    index: usize,
-    column: &'static str,
-) -> rusqlite::Result<T> {
-    let word = row.get::<_, String>(index)?;
-    serde_json::from_value(serde_json::Value::String(word)).map_err(unreadable(index, column))
+/// The value [`word`] wrote as `word`.
+fn from_word<T: DeserializeOwned>(word: String) -> serde_json::Result<T> {
+    serde_json::from_value(serde_json::Value::String(word))
 }
 
 /// A list field as the JSON the catalogue already writes for it.
