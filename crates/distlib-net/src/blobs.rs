@@ -61,6 +61,7 @@ use iroh_blobs::{
     },
     store::fs::options::{InlineOptions, PathOptions},
 };
+use serde::{Deserialize, Serialize};
 use tokio::{
     io::AsyncWriteExt as _,
     sync::{MappedMutexGuard, MutexGuard, Semaphore, mpsc},
@@ -946,7 +947,8 @@ async fn hash_of_file(
 const CHUNK_BYTES: u64 = 1024;
 
 /// What one [`Blobs::probe`] found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Probed {
     /// The chunk arrived and was verified.
     Passed,

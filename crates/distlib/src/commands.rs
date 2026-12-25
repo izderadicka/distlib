@@ -1,7 +1,7 @@
 //! What each subcommand actually does.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     sync::Arc,
@@ -11,7 +11,14 @@ use std::{
 use anyhow::{Context, Result, bail};
 use distlib_api::{
     Api, Client, ClientError, Server,
-    answers::{ChecksStatus, NodeStatus, ProtocolStatus, StorageStatus},
+    answers::{
+        Added, Approvals, Approved, BookmarkWritten, ChecksStatus, DownloadStarted, Expulsion,
+        FoundBookmarks, Fulfilment, ItemAvailability, ItemBookmark, ItemHit, ItemPage, ItemRecord,
+        ItemWritten, Member, MemberComment, MemberReview, Members, NodeStatus, Pending,
+        PledgeChange, ProposalOutcome, ProtocolRaise, ProtocolStatus, Ratings, Reindexed,
+        StorageStatus, TicketIssued, UnderPledged, WishFulfilled, WishRecord, WishState,
+        WishWritten, Wishes, Withdrawal,
+    },
     tasks::{Downloaded, Outcome, Source},
 };
 use distlib_consensus::{
@@ -19,8 +26,8 @@ use distlib_consensus::{
     UpgradeRequired,
 };
 use distlib_core::{
-    BookmarkId, Config, CoreMember, DataDir, GroupSettings, ItemId, MemberId, NodeAddr, RelayMode,
-    TaskId, Ticket, WishId,
+    BookmarkId, Config, CoreMember, DataDir, FileRecord, GroupId, GroupSettings, ItemId, ItemKind,
+    MemberId, NodeAddr, RelayMode, Series, Ticket, WishId,
     identity::{create_secret_key, load_or_create_secret_key, load_secret_key, member_id},
     token,
 };
@@ -505,7 +512,7 @@ pub async fn admit(paths: &Paths, member: MemberId, name: Option<String>) -> Res
         Some(name) => json!({ "member": member, "name": name }),
         None => json!({ "member": member }),
     };
-    let answer: Value = ask(paths, "group.propose_add", params).await?;
+    let answer: ProposalOutcome = ask(paths, "group.propose_add", params).await?;
     println!("{}", report("admitted", &member.to_string(), &answer));
     Ok(())
 }
@@ -517,18 +524,18 @@ pub async fn expel(
     reason: Option<String>,
     with_evidence: bool,
 ) -> Result<()> {
-    let answer: Value = ask(
+    let answer: Expulsion = ask(
         paths,
         "group.propose_expel",
         json!({ "member": member, "reason": reason, "with_evidence": with_evidence }),
     )
     .await?;
-    println!("{}", report("expelled", &member.to_string(), &answer));
+    println!(
+        "{}",
+        report("expelled", &member.to_string(), &answer.outcome)
+    );
     if with_evidence {
-        println!(
-            "reason      {}",
-            answer["reason"].as_str().unwrap_or_default()
-        );
+        println!("reason      {}", answer.reason);
     }
     Ok(())
 }
@@ -540,60 +547,47 @@ pub async fn expel(
 /// members to agree, and a command that printed `admitted` anyway would report
 /// something that has not happened — leaving the operator to wonder why the
 /// person they admitted still cannot connect.
-fn report(done: &str, subject: &str, answer: &Value) -> String {
-    let proposal = answer["proposal"].as_u64().unwrap_or(0);
-
-    if answer["applied"].as_bool().unwrap_or(false) {
+fn report(done: &str, subject: &str, outcome: &ProposalOutcome) -> String {
+    // The two counts as they are, not subtracted here: that is how a display
+    // comes to say "waiting for 0 more".
+    let Some(Approvals { approvals, needed }) = outcome.waiting else {
         return format!("{done:<12}{subject}");
-    }
-
-    let held = answer["waiting"]["approvals"].as_u64().unwrap_or(0);
-    let needed = answer["waiting"]["needed"].as_u64().unwrap_or(0);
-    // "{held} of {needed}" rather than "{needed - held} more", so there is no
-    // arithmetic here to disagree with the group's. The two numbers come from
-    // the same place and are already comparable; subtracting them locally is
-    // how a display invents "waiting for 0 more".
+    };
     format!(
-        "proposed    {subject}\n            waiting for core approval — {held} of {needed} so \
-         far\n            a core member approves it with `distlib approve {proposal}`"
+        "proposed    {subject}\n            waiting for core approval — {approvals} of {needed} so \
+         far\n            a core member approves it with `distlib approve {}`",
+        outcome.proposal
     )
 }
 
 /// `distlib pending`
 pub async fn pending(paths: &Paths) -> Result<()> {
-    let answer: Value = ask(paths, "group.pending", Value::Null).await?;
-    let names = MemberNames::of(&ask::<Value>(paths, "group.members", Value::Null).await?);
-    let proposals = answer["pending"].as_array().map_or(&[][..], |v| v);
-
-    if proposals.is_empty() {
+    let answer: Pending = ask(paths, "group.pending", Value::Null).await?;
+    if answer.pending.is_empty() {
         println!("nothing is waiting for approval");
         return Ok(());
     }
 
-    for proposal in proposals {
-        println!(
-            "{:<8}{}",
-            proposal["proposal"].as_u64().unwrap_or(0),
-            proposal["what"].as_str().unwrap_or("?")
-        );
-        let yours = if proposal["approved_by_you"].as_bool().unwrap_or(false) {
+    let names = MemberNames::of(ask(paths, "group.members", Value::Null).await?);
+    for proposal in &answer.pending {
+        println!("{:<8}{}", proposal.proposal, proposal.what);
+        let yours = if proposal.approved_by_you {
             " (yours among them)"
         } else {
             ""
         };
         println!(
             "        {} of {} approvals{yours}, proposed by {}",
-            proposal["approvals"].as_array().map_or(0, Vec::len),
-            proposal["needed"].as_u64().unwrap_or(0),
-            names.named(&proposal["proposer"])
+            proposal.approvals.len(),
+            proposal.needed,
+            names.named(&proposal.proposer)
         );
         // "changes" rather than a time, because that is what it counts: the
         // number sits still while the group is quiet and then moves in a
-        // burst. Saying "expires in 12" would promise a duration nothing here
-        // measures.
+        // burst.
         println!(
             "        stops waiting after {} more change(s) to the group",
-            proposal["expires_after_changes"].as_u64().unwrap_or(0)
+            proposal.expires_after_changes
         );
     }
     println!();
@@ -604,30 +598,29 @@ pub async fn pending(paths: &Paths) -> Result<()> {
 
 /// `distlib approve`
 pub async fn approve(paths: &Paths, proposal: u64) -> Result<()> {
-    let answer: Value = ask(paths, "group.approve", json!({ "proposal": proposal })).await?;
+    let answer: Approved = ask(paths, "group.approve", json!({ "proposal": proposal })).await?;
     // Reported on the *proposal*, not on the approval. The approval always
     // commits — it is not itself a proposal — so saying "approved" and stopping
     // would tell an operator a change had happened when it may still be one
     // approval short. `group.approve` answers about the proposal for exactly
     // this reason.
-    let again = if answer["already_approved"].as_bool().unwrap_or(false) {
+    let again = if answer.already_approved {
         " (you had already)"
     } else {
         ""
     };
-    if answer["applied"].as_bool().unwrap_or(false) {
-        println!("approved    {proposal}{again} — it has taken effect");
-    } else {
-        let held = answer["waiting"]["approvals"].as_u64().unwrap_or(0);
-        let needed = answer["waiting"]["needed"].as_u64().unwrap_or(0);
-        println!("approved    {proposal}{again} — {held} of {needed}, still waiting for others");
+    match answer.outcome.waiting {
+        None => println!("approved    {proposal}{again} — it has taken effect"),
+        Some(Approvals { approvals, needed }) => println!(
+            "approved    {proposal}{again} — {approvals} of {needed}, still waiting for others"
+        ),
     }
     Ok(())
 }
 
 /// `distlib withdraw`
 pub async fn withdraw(paths: &Paths, proposal: u64) -> Result<()> {
-    ask::<Value>(paths, "group.withdraw", json!({ "proposal": proposal })).await?;
+    ask::<Withdrawal>(paths, "group.withdraw", json!({ "proposal": proposal })).await?;
     println!("withdrew    {proposal}");
     Ok(())
 }
@@ -657,7 +650,7 @@ pub async fn core_set(
         relay,
         direct: addrs.iter().copied().collect(),
     };
-    let answer: Value = ask(
+    let answer: ProposalOutcome = ask(
         paths,
         "group.propose_core",
         json!({ "change": "set", "member": member, "addr": addr }),
@@ -677,7 +670,7 @@ pub async fn core_set(
 
 /// `distlib core remove`
 pub async fn core_remove(paths: &Paths, member: MemberId) -> Result<()> {
-    let answer: Value = ask(
+    let answer: ProposalOutcome = ask(
         paths,
         "group.propose_core",
         json!({ "change": "remove", "member": member }),
@@ -701,10 +694,10 @@ fn where_it_is(addr: &NodeAddr) -> String {
 
 /// `distlib pledge`
 pub async fn pledge(paths: &Paths, bytes: u64) -> Result<()> {
-    let answer: Value = ask(paths, "group.pledge_set", json!({ "bytes": bytes })).await?;
+    let answer: PledgeChange = ask(paths, "group.pledge_set", json!({ "bytes": bytes })).await?;
     println!("pledged     {bytes} bytes");
-    print_under_pledged(&answer["under_pledged"]);
-    if let Some(warning) = weighs_nothing_warning(bytes, &answer["weight_bytes"]) {
+    print_under_pledged(answer.under_pledged);
+    if let Some(warning) = weighs_nothing_warning(bytes, answer.weight_bytes) {
         println!("{warning}");
     }
     Ok(())
@@ -712,8 +705,8 @@ pub async fn pledge(paths: &Paths, bytes: u64) -> Result<()> {
 
 /// The warning for a pledge below one of the group's weight steps: it counts
 /// as nothing, so the group places no copies on this node.
-fn weighs_nothing_warning(bytes: u64, weight_bytes: &Value) -> Option<String> {
-    (bytes > 0 && weight_bytes.as_u64() == Some(0)).then(|| {
+fn weighs_nothing_warning(bytes: u64, weight_bytes: u64) -> Option<String> {
+    (bytes > 0 && weight_bytes == 0).then(|| {
         "            this pledge weighs nothing: it is below the group's weight_step_bytes \
          (`distlib status` shows it), so this node keeps no copies for the group"
             .to_owned()
@@ -722,47 +715,44 @@ fn weighs_nothing_warning(bytes: u64, weight_bytes: &Value) -> Option<String> {
 
 /// `distlib raise-protocol`
 pub async fn raise_protocol(paths: &Paths) -> Result<()> {
-    let answer: Value = ask(paths, "group.raise_protocol", Value::Null).await?;
-    let to = answer["to"].as_u64().unwrap_or(0);
-    println!(
-        "{}",
-        report("raised", &format!("the group protocol to {to}"), &answer)
-    );
+    let answer: ProtocolRaise = ask(paths, "group.raise_protocol", Value::Null).await?;
+    let subject = format!("the group protocol to {}", answer.to);
+    println!("{}", report("raised", &subject, &answer.outcome));
     Ok(())
 }
 
 /// The warning an add or a pledge answers with when this node pledges less
 /// than what it added requires (phase 5's D8); nothing when it is enough.
-fn print_under_pledged(under_pledged: &Value) {
-    if let Some(warning) = under_pledged_warning(under_pledged) {
-        println!("{warning}");
+fn print_under_pledged(under_pledged: Option<UnderPledged>) {
+    if let Some(under_pledged) = under_pledged {
+        println!("{}", under_pledged_warning(under_pledged));
     }
 }
 
-fn under_pledged_warning(under_pledged: &Value) -> Option<String> {
-    let pledge = under_pledged["pledge_bytes"].as_u64()?;
-    let required = under_pledged["required_pledge_bytes"].as_u64()?;
-    let refused_above = under_pledged["refused_above_bytes"].as_u64()?;
-    Some(format!(
+fn under_pledged_warning(under_pledged: UnderPledged) -> String {
+    let UnderPledged {
+        pledge_bytes: pledge,
+        required_pledge_bytes: required,
+        refused_above_bytes: refused_above,
+    } = under_pledged;
+    format!(
         "WARNING     under-pledged: done even so, but this node pledges {pledge} bytes and \
          what it added requires {required}; adds that would require more than \
          {refused_above} will be refused. Raise it with `distlib pledge {required}`"
-    ))
+    )
 }
 
 /// `distlib admin reindex`: fails, after naming them, when any item did not
 /// project (6g-3).
 pub async fn reindex(paths: &Paths) -> Result<()> {
-    let answer: Value = ask(paths, "admin.reindex", Value::Null).await?;
-    let not_projected = answer["not_projected"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice);
+    let answer: Reindexed = ask(paths, "admin.reindex", Value::Null).await?;
+    let not_projected = answer.not_projected;
     if not_projected.is_empty() {
         println!("reindexed   the read model and search index match the document");
         return Ok(());
     }
-    for item in not_projected {
-        println!("not projected  {}", item.as_str().unwrap_or("?"));
+    for item in &not_projected {
+        println!("not projected  {item}");
     }
     bail!(
         "{} item(s) did not project into the read model; the node's log says why",
@@ -772,72 +762,69 @@ pub async fn reindex(paths: &Paths) -> Result<()> {
 
 /// `distlib search`
 pub async fn search(paths: &Paths, query: &str, limit: usize) -> Result<()> {
-    let answer: Value = ask(
+    let answer: ItemPage = ask(
         paths,
         "library.search",
         json!({ "query": query, "limit": limit }),
     )
     .await?;
-    let hits = answer["results"].as_array().map_or(&[][..], |v| v);
-
-    if hits.is_empty() {
+    if answer.results.is_empty() {
         println!("no matches for {query:?}");
         return Ok(());
     }
 
-    for hit in hits {
+    for ItemHit {
+        summary,
+        held,
+        providers,
+    } in &answer.results
+    {
         println!(
             "{}  {}",
-            hit["item_id"].as_str().unwrap_or("?"),
-            hit["title"].as_str().unwrap_or("(no title)")
+            summary.item_id,
+            or_untitled(summary.title.as_deref())
         );
-        println!("  {}", availability(&hit["held"], &hit["providers"]));
-        if let Some(authors) = hit["authors"].as_array().filter(|list| !list.is_empty()) {
-            println!("  {}", join_strings(authors));
-        }
+        println!("  {}", availability(*held, *providers));
+        print_list("  ", summary.authors.as_deref());
     }
     Ok(())
 }
 
 /// `distlib item`
 pub async fn item(paths: &Paths, item_id: ItemId) -> Result<()> {
-    let answer: Value = ask(paths, "library.item", json!({ "item_id": item_id })).await?;
-    let names = MemberNames::of(&ask::<Value>(paths, "group.members", Value::Null).await?);
-    print_item_description(item_id, &answer, &names);
+    let answer: ItemRecord = ask(paths, "library.item", json!({ "item_id": item_id })).await?;
+    let names = MemberNames::of(ask(paths, "group.members", Value::Null).await?);
+    print_item_description(&answer, &names);
     print_ratings_reviews_and_bookmarks(&answer, &names);
-    print_item_availability(&answer["availability"], &names);
-    print_item_files(&answer["files"]);
+    print_item_availability(&answer.availability, &names);
+    print_item_files(&answer.files);
     Ok(())
 }
 
 /// The group's members by id, so a member is printed by name and id.
-struct MemberNames(HashMap<String, String>);
+struct MemberNames(HashMap<MemberId, String>);
 
 impl MemberNames {
-    /// From a `group.members` answer.
-    fn of(members: &Value) -> Self {
-        let names = members["members"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|member| {
-                Some((
-                    member["member"].as_str()?.to_owned(),
-                    member["name"].as_str()?.to_owned(),
-                ))
-            })
-            .collect();
-        Self(names)
+    fn of(members: Members) -> Self {
+        Self(
+            members
+                .members
+                .into_iter()
+                .map(|member| (member.member, member.name))
+                .collect(),
+        )
     }
 
     /// `member` by name and id, or by id alone when it has no name here.
-    fn named(&self, member: &Value) -> String {
-        let id = member.as_str().unwrap_or("?");
-        named(id, self.0.get(id).map_or("", String::as_str))
+    fn named(&self, member: &MemberId) -> String {
+        named(
+            &member.to_string(),
+            self.0.get(member).map_or("", String::as_str),
+        )
     }
 
     /// Each of `members`, named, separated by commas.
-    fn join(&self, members: &[Value]) -> String {
+    fn join(&self, members: &[MemberId]) -> String {
         members
             .iter()
             .map(|member| self.named(member))
@@ -846,119 +833,107 @@ impl MemberNames {
     }
 }
 
-/// The item's own fields: what it is, who made it, and what it is about.
-fn print_item_description(item_id: ItemId, answer: &Value, names: &MemberNames) {
-    println!("id          {item_id}");
-    println!("kind        {}", answer["kind"].as_str().unwrap_or("?"));
-    println!(
-        "title       {}",
-        answer["title"].as_str().unwrap_or("(no title)")
-    );
-    if let Some(authors) = answer["authors"].as_array().filter(|list| !list.is_empty()) {
-        println!("authors     {}", join_strings(authors));
+/// An item's title, or what stands for it when it has none.
+fn or_untitled(title: Option<&str>) -> &str {
+    title.unwrap_or("(no title)")
+}
+
+/// `values` on one line after `label`; nothing when there are none.
+fn print_list(label: &str, values: Option<&[String]>) {
+    if let Some(values) = values.filter(|values| !values.is_empty()) {
+        println!("{label}{}", values.join(", "));
     }
-    if let Some(series) = answer["series"].as_object() {
+}
+
+/// The item's own fields: what it is, who made it, and what it is about.
+fn print_item_description(item: &ItemRecord, names: &MemberNames) {
+    let summary = &item.summary;
+    println!("id          {}", summary.item_id);
+    match summary.kind {
+        Some(kind) => println!("kind        {kind}"),
+        None => println!("kind        ?"),
+    }
+    println!("title       {}", or_untitled(summary.title.as_deref()));
+    print_list("authors     ", summary.authors.as_deref());
+    if let Some(Series { name, index }) = &summary.series {
         println!(
-            "series      {} #{}",
-            series["name"].as_str().unwrap_or("?"),
-            series["index"]
-                .as_f64()
-                .map_or_else(|| "?".to_owned(), |index| index.to_string())
+            "series      {name} #{}",
+            index.map_or_else(|| "?".to_owned(), |index| index.to_string())
         );
     }
-    if let Some(genres) = answer["genres"].as_array().filter(|list| !list.is_empty()) {
-        println!("genres      {}", join_strings(genres));
-    }
-    if let Some(year) = answer["year"].as_i64() {
+    print_list("genres      ", summary.genres.as_deref());
+    if let Some(year) = summary.year {
         println!("year        {year}");
     }
-    if let Some(lang) = answer["lang"].as_str() {
+    if let Some(lang) = &item.lang {
         println!("language    {lang}");
     }
-    if let Some(description) = answer["description"].as_str() {
+    if let Some(description) = &item.description {
         println!("description {description}");
     }
-    println!("added by    {}", names.named(&answer["added_by"]));
-    if let Some(line) = custodians_line(answer, names) {
+    println!("added by    {}", names.named(&item.added_by));
+    if let Some(line) = custodians_line(item.custodians.as_deref(), names) {
         println!("{line}");
     }
 }
 
 /// Who keeps the item for the group, once anybody does.
-fn custodians_line(answer: &Value, names: &MemberNames) -> Option<String> {
-    answer["custodians"]
-        .as_array()
-        .filter(|list| !list.is_empty())
+fn custodians_line(custodians: Option<&[MemberId]>, names: &MemberNames) -> Option<String> {
+    custodians
+        .filter(|custodians| !custodians.is_empty())
         .map(|custodians| format!("custodians  {}", names.join(custodians)))
 }
 
 /// What members have said about the item.
-fn print_ratings_reviews_and_bookmarks(answer: &Value, names: &MemberNames) {
-    let ratings = &answer["ratings"];
-    match ratings["average"].as_f64() {
+fn print_ratings_reviews_and_bookmarks(item: &ItemRecord, names: &MemberNames) {
+    let Ratings {
+        average,
+        count,
+        mine,
+    } = item.ratings;
+    match average {
         Some(average) => println!(
-            "rating      {average:.1} from {}{}",
-            ratings["count"],
-            ratings["mine"]
-                .as_u64()
-                .map_or_else(String::new, |mine| format!(" (yours {mine})"))
+            "rating      {average:.1} from {count}{}",
+            mine.map_or_else(String::new, |mine| format!(" (yours {})", mine.get()))
         ),
         None => println!("rating      none yet"),
     }
-    let reviews = answer["reviews"].as_array().map_or(&[][..], |v| v);
-    println!("reviews     {}", reviews.len());
-    for review in reviews {
-        println!(
-            "  {}  {}",
-            names.named(&review["member"]),
-            review["review"].as_str().unwrap_or("?")
-        );
+    println!("reviews     {}", item.reviews.len());
+    for MemberReview { member, review } in &item.reviews {
+        println!("  {}  {}", names.named(member), review.as_str());
     }
-
-    let bookmarks = answer["bookmarks"].as_array().map_or(&[][..], |v| v);
-    println!("bookmarks   {}", bookmarks.len());
-    for bookmark in bookmarks {
+    println!("bookmarks   {}", item.bookmarks.len());
+    for bookmark in &item.bookmarks {
         println!(
             "  {}  at {}  {}  ({})",
-            names.named(&bookmark["member"]),
-            bookmark["position"].as_str().unwrap_or("?"),
-            bookmark["note"].as_str().unwrap_or(""),
-            bookmark["bookmark_id"].as_str().unwrap_or("?")
+            names.named(&bookmark.member),
+            bookmark.position,
+            bookmark.note,
+            bookmark.bookmark_id
         );
     }
 }
 
 /// Who holds the item's content, online or not known to be.
-fn print_item_availability(found: &Value, names: &MemberNames) {
-    println!(
-        "available   {}",
-        availability(&found["held"], &found["providers"])
-    );
-    for (label, members) in [
-        ("online", &found["holders"]),
-        ("unknown", &found["unknown"]),
-    ] {
-        for member in members.as_array().map_or(&[][..], |members| members) {
+fn print_item_availability(found: &ItemAvailability, names: &MemberNames) {
+    println!("available   {}", availability(found.held, found.providers));
+    for (label, members) in [("online", &found.holders), ("unknown", &found.unknown)] {
+        for member in members {
             println!("  {label:<9} {}", names.named(member));
         }
     }
 }
 
-fn print_item_files(files: &Value) {
-    let files = files.as_object();
-    println!("files       {}", files.map_or(0, serde_json::Map::len));
-    for (filename, file) in files.into_iter().flatten() {
-        println!(
-            "  {}  {filename} ({} bytes)",
-            file["blob"].as_str().unwrap_or("?"),
-            file["size"].as_u64().unwrap_or(0)
-        );
+fn print_item_files(files: &BTreeMap<String, FileRecord>) {
+    println!("files       {}", files.len());
+    for (filename, file) in files {
+        println!("  {}  {filename} ({} bytes)", file.blob, file.size);
     }
 }
 
 /// `distlib rate`. `None` clears this member's rating.
 pub async fn rate(paths: &Paths, item_id: ItemId, rating: Option<u8>) -> Result<()> {
-    ask::<Value>(
+    ask::<ItemWritten>(
         paths,
         "community.rate",
         json!({ "item_id": item_id, "rating": rating }),
@@ -973,7 +948,7 @@ pub async fn rate(paths: &Paths, item_id: ItemId, rating: Option<u8>) -> Result<
 
 /// `distlib review`. `None` clears this member's review.
 pub async fn review(paths: &Paths, item_id: ItemId, text: Option<String>) -> Result<()> {
-    ask::<Value>(
+    ask::<ItemWritten>(
         paths,
         "community.review",
         json!({ "item_id": item_id, "review": &text }),
@@ -995,13 +970,13 @@ pub async fn bookmark(
     position: String,
     note: String,
 ) -> Result<()> {
-    let answer: Value = ask(
+    let answer: BookmarkWritten = ask(
         paths,
         "community.bookmark",
         json!({ "item_id": item_id, "bookmark_id": edit, "position": position, "note": note }),
     )
     .await?;
-    let bookmark_id = answer["bookmark_id"].as_str().unwrap_or("?");
+    let bookmark_id = answer.bookmark_id;
     match edit {
         Some(_) => println!("edited bookmark {bookmark_id} on {item_id}"),
         None => println!("bookmarked {item_id} as {bookmark_id}"),
@@ -1015,7 +990,7 @@ pub async fn delete_bookmark(
     item_id: ItemId,
     bookmark_id: BookmarkId,
 ) -> Result<()> {
-    ask::<Value>(
+    ask::<BookmarkWritten>(
         paths,
         "community.bookmark_delete",
         json!({ "item_id": item_id, "bookmark_id": bookmark_id }),
@@ -1038,33 +1013,34 @@ pub async fn bookmarks(
     } else {
         member
     };
-    let answer: Value = ask(
+    let answer: FoundBookmarks = ask(
         paths,
         "community.bookmarks",
         json!({ "q": query, "member": member, "item_id": item }),
     )
     .await?;
-    let bookmarks = answer["bookmarks"].as_array().map_or(&[][..], |v| v);
-    if bookmarks.is_empty() {
+    if answer.bookmarks.is_empty() {
         println!("no bookmarks");
     }
-    for bookmark in bookmarks {
-        println!(
-            "{}  {}",
-            bookmark["item_id"].as_str().unwrap_or("?"),
-            bookmark["title"].as_str().unwrap_or("(no title)")
-        );
+    for ItemBookmark {
+        bookmark,
+        item_id,
+        title,
+        member_name,
+    } in &answer.bookmarks
+    {
+        println!("{item_id}  {}", or_untitled(title.as_deref()));
         println!(
             "  at {}  by {}  ({})",
-            bookmark["position"].as_str().unwrap_or("?"),
+            bookmark.position,
             named(
-                bookmark["member"].as_str().unwrap_or("?"),
-                bookmark["member_name"].as_str().unwrap_or_default()
+                &bookmark.member.to_string(),
+                member_name.as_deref().unwrap_or_default()
             ),
-            bookmark["bookmark_id"].as_str().unwrap_or("?")
+            bookmark.bookmark_id
         );
-        if let Some(note) = bookmark["note"].as_str().filter(|note| !note.is_empty()) {
-            println!("  {note}");
+        if !bookmark.note.is_empty() {
+            println!("  {}", bookmark.note);
         }
     }
     Ok(())
@@ -1078,71 +1054,67 @@ pub async fn wish_create(
     authors: Vec<String>,
     description: Option<String>,
 ) -> Result<()> {
-    let answer: Value = ask(
+    let answer: WishWritten = ask(
         paths,
         "community.wish_create",
         json!({
             "title": title,
-            "kind": kind.map(kind_str),
+            "kind": kind.map(ItemKind::from),
             "authors": authors,
             "description": description,
         }),
     )
     .await?;
-    println!(
-        "wished      {}  {title}",
-        answer["wish_id"].as_str().unwrap_or("?")
-    );
+    println!("wished      {}  {title}", answer.wish_id);
     Ok(())
 }
 
 /// `distlib wish list`
 pub async fn wish_list(paths: &Paths, open: bool, fulfilled: bool) -> Result<()> {
     let status = match (open, fulfilled) {
-        (true, _) => Some("open"),
-        (_, true) => Some("fulfilled"),
+        (true, _) => Some(WishState::Open),
+        (_, true) => Some(WishState::Fulfilled),
         _ => None,
     };
-    let answer: Value = ask(paths, "community.wish_list", json!({ "status": status })).await?;
-    let wishes = answer["wishes"].as_array().map_or(&[][..], |v| v);
-    if wishes.is_empty() {
+    let answer: Wishes = ask(paths, "community.wish_list", json!({ "status": status })).await?;
+    if answer.wishes.is_empty() {
         println!("no wishes");
     }
-    for wish in wishes {
-        println!(
-            "{}  {}  [{}]",
-            wish["wish_id"].as_str().unwrap_or("?"),
-            wish["title"].as_str().unwrap_or("?"),
-            wish["status"].as_str().unwrap_or("?")
-        );
-        println!("  by {}", wish["creator"].as_str().unwrap_or("?"));
-        if let Some(authors) = wish["authors"].as_array().filter(|list| !list.is_empty()) {
-            println!("  {}", join_strings(authors));
-        }
-        if let Some(description) = wish["description"].as_str() {
-            println!("  {description}");
-        }
-        for fulfilment in wish["fulfilled_by"].as_array().map_or(&[][..], |v| v) {
-            println!(
-                "  fulfilled by {} with {}",
-                fulfilment["member"].as_str().unwrap_or("?"),
-                fulfilment["item_id"].as_str().unwrap_or("?")
-            );
-        }
-        for comment in wish["comments"].as_array().map_or(&[][..], |v| v) {
-            println!(
-                "  {}: {}",
-                comment["member"].as_str().unwrap_or("?"),
-                comment["comment"].as_str().unwrap_or("?")
-            );
-        }
+    for wish in &answer.wishes {
+        print_wish(wish);
     }
     Ok(())
 }
 
+fn print_wish(wish: &WishRecord) {
+    println!(
+        "{}  {}  [{}]",
+        wish.wish_id,
+        wish.title.as_deref().unwrap_or("?"),
+        match wish.status {
+            WishState::Open => "open",
+            WishState::Fulfilled => "fulfilled",
+        }
+    );
+    println!("  by {}", wish.creator);
+    print_list("  ", wish.authors.as_deref());
+    if let Some(description) = &wish.description {
+        println!("  {description}");
+    }
+    for Fulfilment {
+        member, item_id, ..
+    } in &wish.fulfilled_by
+    {
+        println!("  fulfilled by {member} with {item_id}");
+    }
+    for MemberComment { member, comment } in &wish.comments {
+        println!("  {member}: {}", comment.as_str());
+    }
+}
+
 /// `distlib wish comment`. `None` clears this member's comment.
 pub async fn wish_comment(paths: &Paths, wish_id: WishId, text: Option<String>) -> Result<()> {
-    ask::<Value>(
+    ask::<WishWritten>(
         paths,
         "community.wish_comment",
         json!({ "wish_id": wish_id, "comment": &text }),
@@ -1157,7 +1129,7 @@ pub async fn wish_comment(paths: &Paths, wish_id: WishId, text: Option<String>) 
 
 /// `distlib wish fulfill`
 pub async fn wish_fulfill(paths: &Paths, wish_id: WishId, item_id: ItemId) -> Result<()> {
-    ask::<Value>(
+    ask::<WishFulfilled>(
         paths,
         "community.wish_fulfill",
         json!({ "wish_id": wish_id, "item_id": item_id }),
@@ -1210,11 +1182,11 @@ pub async fn add(paths: &Paths, args: AddArgs) -> Result<()> {
         .series
         .map(|name| json!({ "name": name, "index": args.series_index }));
 
-    let answer: Value = ask(
+    let answer: Added = ask(
         paths,
         "library.add",
         json!({
-            "kind": kind_str(args.kind),
+            "kind": ItemKind::from(args.kind),
             "files": files,
             "title": args.title,
             "authors": args.authors,
@@ -1227,14 +1199,17 @@ pub async fn add(paths: &Paths, args: AddArgs) -> Result<()> {
     )
     .await?;
 
-    let item_id = answer["item_id"].as_str().unwrap_or("?");
-    let title = answer["title"].as_str().unwrap_or("(no title)");
-    if answer["created"].as_bool().unwrap_or(false) {
-        println!("added       {item_id}  {title}");
-    } else {
-        println!("exists      {item_id}  {title}");
-    }
-    print_under_pledged(&answer["under_pledged"]);
+    println!(
+        "{}{}  {}",
+        if answer.created {
+            "added       "
+        } else {
+            "exists      "
+        },
+        answer.item_id,
+        or_untitled(answer.title.as_deref())
+    );
+    print_under_pledged(answer.under_pledged);
     Ok(())
 }
 
@@ -1258,21 +1233,22 @@ pub async fn download(
     // answers, so the download's ending cannot happen in a window before
     // anybody was listening for it.
     let events = client.watch().await.map_err(advice)?;
-    let started = client
-        .call(
+    let started: DownloadStarted = client
+        .ask(
             "library.download",
             json!({ "item_id": item_id, "dest": dest, "file": file }),
         )
         .await
         .map_err(advice)?;
-    let task_id: TaskId = serde_json::from_value(started["task_id"].clone())
-        .context("the node answered without a task id")?;
-    let state = client.until_ended(events, task_id).await.map_err(advice)?;
+    let state = client
+        .until_ended(events, started.task_id)
+        .await
+        .map_err(advice)?;
 
     let files = written(state.outcome)?;
     println!(
         "downloaded  {item_id}  {}",
-        state.title.as_deref().unwrap_or("(no title)")
+        or_untitled(state.title.as_deref())
     );
     for file in files {
         println!(
@@ -1301,51 +1277,25 @@ fn written(outcome: Outcome) -> Result<Vec<Downloaded>> {
     }
 }
 
-/// [`Kind`] as `library.add` spells it — §5.2's `type`, in `ItemKind`'s own
-/// lowercase serde form.
-fn kind_str(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Ebook => "ebook",
-        Kind::Audiobook => "audiobook",
-        Kind::Video => "video",
-        Kind::Other => "other",
-    }
-}
-
-/// A hit's or an item's `held` and `providers`, in a phrase: "held here, 2
-/// online", "none online", "online holders unknown".
-fn availability(held: &Value, providers: &Value) -> String {
-    let online = match providers.as_u64() {
+/// Who has an item, in a phrase: "held here, 2 online", "none online",
+/// "online holders unknown".
+fn availability(held: bool, providers: Option<usize>) -> String {
+    let online = match providers {
         Some(0) => "none online".to_owned(),
         Some(count) => format!("{count} online"),
         None => "online holders unknown".to_owned(),
     };
-    if held.as_bool() == Some(true) {
+    if held {
         format!("held here, {online}")
     } else {
         online
     }
 }
 
-/// A JSON array of strings, comma-joined — `authors` and `genres` render the
-/// same way in both `distlib search` and `distlib item`, so there is one
-/// place that decides how.
-fn join_strings(values: &[Value]) -> String {
-    values
-        .iter()
-        .filter_map(Value::as_str)
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 /// `distlib ticket`
 pub async fn ticket(paths: &Paths) -> Result<()> {
-    let answer: Value = ask(paths, "group.ticket", Value::Null).await?;
-    let ticket = answer["ticket"]
-        .as_str()
-        .context("the api did not return a ticket")?;
-
-    println!("{ticket}");
+    let answer: TicketIssued = ask(paths, "group.ticket", Value::Null).await?;
+    println!("{}", answer.ticket);
     println!();
     println!("Send this to somebody you have already admitted with `distlib admit`.");
     println!("It says where the group is, not who may join it — until their");
@@ -1463,8 +1413,8 @@ pub async fn members(paths: &Paths) -> Result<()> {
     // The running node first, its database second. Only one of the two can
     // answer at a time — the node holds the database exclusively — so this
     // works whether or not it is up, which is the whole point of asking twice.
-    let listing = match live_members(paths).await {
-        Ok(listing) => listing,
+    let listing = match ask::<Members>(paths, "group.members", Value::Null).await {
+        Ok(answer) => Listing::from(answer),
         Err(error) => {
             tracing::debug!(?error, "the api did not answer; reading the database");
             stored_members(paths)?
@@ -1576,12 +1526,9 @@ fn print_stored_status(paths: &Paths, me: MemberId) {
 }
 
 /// A membership, however it was obtained.
-///
-/// The two sources describe the same thing in different shapes; converting both
-/// to this is what keeps one renderer rather than two that drift.
 #[derive(Default)]
 struct Listing {
-    group: Option<String>,
+    group: Option<GroupId>,
     members: Vec<Listed>,
 }
 
@@ -1594,32 +1541,23 @@ struct Listed {
     red: bool,
 }
 
-/// The membership as the running node has it.
-async fn live_members(paths: &Paths) -> Result<Listing> {
-    let answer: Value = ask(paths, "group.members", Value::Null).await?;
-    let members = answer["members"]
-        .as_array()
-        .context("the api did not return a member list")?
-        .iter()
-        .map(live_member)
-        .collect();
-
-    Ok(Listing {
-        group: answer["group"].as_str().map(str::to_owned),
-        members,
-    })
+impl From<Members> for Listing {
+    fn from(answer: Members) -> Self {
+        Self {
+            group: answer.group,
+            members: answer.members.iter().map(Listed::from).collect(),
+        }
+    }
 }
 
-/// One entry of `group.members`, as listed.
-fn live_member(member: &Value) -> Listed {
-    Listed {
-        name: named(
-            member["member"].as_str().unwrap_or_default(),
-            member["name"].as_str().unwrap_or_default(),
-        ),
-        core: member["core"].as_bool().unwrap_or(false),
-        coverage: serde_json::from_value(member["coverage"].clone()).unwrap_or_default(),
-        red: member["red"].as_bool().unwrap_or(false),
+impl From<&Member> for Listed {
+    fn from(member: &Member) -> Self {
+        Self {
+            name: named(&member.member.to_string(), &member.name),
+            core: member.core,
+            coverage: member.coverage,
+            red: member.red,
+        }
     }
 }
 
@@ -1627,7 +1565,7 @@ fn live_member(member: &Value) -> Listed {
 fn stored_members(paths: &Paths) -> Result<Listing> {
     let membership = stored_membership(paths)?.unwrap_or_default();
     Ok(Listing {
-        group: membership.group_id().map(|group| group.to_string()),
+        group: membership.group_id(),
         members: membership
             .members()
             .map(|member| Listed {
@@ -2299,13 +2237,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_under_pledged_answer_warns_with_the_pledge_needed_and_an_enough_one_does_not() {
-        let warning = under_pledged_warning(&json!({
-            "pledge_bytes": 100,
-            "required_pledge_bytes": 120,
-            "refused_above_bytes": 200
-        }))
-        .expect("an under-pledged answer warns");
+    fn an_under_pledged_answer_warns_with_the_pledge_needed() {
+        let warning = under_pledged_warning(UnderPledged {
+            pledge_bytes: 100,
+            required_pledge_bytes: 120,
+            refused_above_bytes: 200,
+        });
         assert!(warning.contains("done even so"), "{warning}");
         assert!(warning.contains("pledges 100 bytes"), "{warning}");
         assert!(
@@ -2313,17 +2250,15 @@ mod tests {
             "{warning}"
         );
         assert!(warning.contains("`distlib pledge 120`"), "{warning}");
-        assert_eq!(under_pledged_warning(&Value::Null), None);
     }
 
     #[test]
     fn a_pledge_that_weighs_nothing_warns_and_one_that_weighs_or_withdraws_does_not() {
-        let warning =
-            weighs_nothing_warning(5, &json!(0)).expect("a pledge weighing nothing warns");
+        let warning = weighs_nothing_warning(5, 0).expect("a pledge weighing nothing warns");
         assert!(warning.contains("weighs nothing"), "{warning}");
         assert!(warning.contains("weight_step_bytes"), "{warning}");
-        assert_eq!(weighs_nothing_warning(5, &json!(5)), None);
-        assert_eq!(weighs_nothing_warning(0, &json!(0)), None);
+        assert_eq!(weighs_nothing_warning(5, 5), None);
+        assert_eq!(weighs_nothing_warning(0, 0), None);
     }
 
     #[test]
@@ -2494,12 +2429,14 @@ mod tests {
 
     #[test]
     fn custodians_are_a_line_only_once_there_are_any() {
-        let names = MemberNames::of(&json!({ "members": [{ "member": "abc", "name": "dave" }] }));
+        let dave = an_id(4);
+        let names = names_of(&[(dave, "dave")]);
         assert_eq!(
-            custodians_line(&json!({ "custodians": ["abc"] }), &names).as_deref(),
-            Some("custodians  dave (abc)")
+            custodians_line(Some(&[dave]), &names),
+            Some(format!("custodians  dave ({dave})"))
         );
-        assert_eq!(custodians_line(&json!({ "custodians": [] }), &names), None);
+        assert_eq!(custodians_line(Some(&[]), &names), None);
+        assert_eq!(custodians_line(None, &names), None);
     }
 
     /// Without relays there is none to wait for: founding goes ahead at once,
@@ -2530,40 +2467,59 @@ mod tests {
 
     #[test]
     fn a_live_member_carries_its_coverage_when_judged() {
-        let judged = live_member(&json!({
-            "member": "abc", "name": "carol", "core": false,
-            "coverage": { "expected": 4, "announced": 3 },
-        }));
+        let carol = an_id(3);
+        let line = |name: &str, coverage, red| {
+            member_line(&Listed::from(&Member {
+                coverage,
+                red,
+                ..member(carol, name)
+            }))
+        };
+        let coverage = MemberCoverage {
+            expected: 4,
+            announced: 3,
+        };
         assert_eq!(
-            judged.coverage,
-            Some(MemberCoverage {
-                expected: 4,
-                announced: 3
-            })
+            line("carol", Some(coverage), false),
+            format!("  carol ({carol})  coverage 3 of 4")
         );
-        let unjudged = live_member(&json!({ "member": "abc", "coverage": null }));
-        assert_eq!(unjudged.coverage, None);
-        assert_eq!(member_line(&judged), "  carol (abc)  coverage 3 of 4");
-        assert_eq!(member_line(&unjudged), "  abc");
-        let red = live_member(&json!({ "member": "abc", "red": true }));
+        assert_eq!(line("", None, false), format!("  {carol}"));
         assert_eq!(
-            member_line(&red),
-            "  abc  red: failed probes by two or more members"
+            line("", None, true),
+            format!("  {carol}  red: failed probes by two or more members")
         );
     }
 
     #[test]
     fn an_item_names_its_members_and_gives_the_id_of_one_it_does_not_know() {
-        let names = MemberNames::of(&json!({ "members": [
-            { "member": "abc", "name": "dave" },
-            { "member": "def", "name": "erin" },
-        ] }));
-        assert_eq!(names.named(&json!("abc")), "dave (abc)");
-        assert_eq!(names.named(&json!("xyz")), "xyz");
+        let [dave, erin, unknown] = [4, 5, 6].map(an_id);
+        let names = names_of(&[(dave, "dave"), (erin, "erin")]);
+        assert_eq!(names.named(&dave), format!("dave ({dave})"));
+        assert_eq!(names.named(&unknown), unknown.to_string());
         assert_eq!(
-            names.join(&[json!("def"), json!("abc")]),
-            "erin (def), dave (abc)"
+            names.join(&[erin, dave]),
+            format!("erin ({erin}), dave ({dave})")
         );
+    }
+
+    /// A member as `group.members` lists it, with nothing to say about it.
+    fn member(member: MemberId, name: &str) -> Member {
+        Member {
+            member,
+            name: name.to_owned(),
+            pledge_bytes: 0,
+            required_pledge_bytes: 0,
+            core: false,
+            coverage: None,
+            red: false,
+        }
+    }
+
+    fn names_of(members: &[(MemberId, &str)]) -> MemberNames {
+        MemberNames::of(Members {
+            members: members.iter().map(|(id, name)| member(*id, name)).collect(),
+            ..Members::default()
+        })
     }
 
     #[test]
@@ -2614,12 +2570,12 @@ mod tests {
     #[test]
     fn availability_is_one_phrase() {
         for (held, providers, phrase) in [
-            (true, json!(2), "held here, 2 online"),
-            (false, json!(1), "1 online"),
-            (false, json!(0), "none online"),
-            (true, Value::Null, "held here, online holders unknown"),
+            (true, Some(2), "held here, 2 online"),
+            (false, Some(1), "1 online"),
+            (false, Some(0), "none online"),
+            (true, None, "held here, online holders unknown"),
         ] {
-            assert_eq!(availability(&json!(held), &providers), phrase);
+            assert_eq!(availability(held, providers), phrase);
         }
     }
 
@@ -2839,24 +2795,21 @@ mod tests {
         );
     }
 
+    fn outcome(proposal: u64, waiting: Option<(usize, usize)>) -> ProposalOutcome {
+        ProposalOutcome {
+            changed_at: 0,
+            proposal,
+            applied: waiting.is_none(),
+            waiting: waiting.map(|(approvals, needed)| Approvals { approvals, needed }),
+        }
+    }
+
     #[test]
     fn a_proposal_that_took_effect_reads_differently_from_one_that_is_waiting() {
-        let applied = report(
-            "admitted",
-            "alice",
-            &json!({ "proposal": 12, "applied": true, "waiting": Value::Null }),
-        );
+        let applied = report("admitted", "alice", &outcome(12, None));
         assert_eq!(applied, "admitted    alice");
 
-        let waiting = report(
-            "admitted",
-            "alice",
-            &json!({
-                "proposal": 12,
-                "applied": false,
-                "waiting": { "approvals": 1, "needed": 3 },
-            }),
-        );
+        let waiting = report("admitted", "alice", &outcome(12, Some((1, 3))));
         assert!(
             !waiting.contains("admitted"),
             "it has not been admitted: {waiting}"
@@ -2879,15 +2832,7 @@ mod tests {
     /// arithmetic it had no business doing.
     #[test]
     fn a_waiting_line_states_the_counts_rather_than_deriving_one() {
-        let waiting = report(
-            "expelled",
-            "bob",
-            &json!({
-                "proposal": 3,
-                "applied": false,
-                "waiting": { "approvals": 5, "needed": 2 },
-            }),
-        );
+        let waiting = report("expelled", "bob", &outcome(3, Some((5, 2))));
         assert!(!waiting.contains("waiting for 0"), "{waiting}");
         assert!(waiting.contains("5 of 2"), "{waiting}");
     }
