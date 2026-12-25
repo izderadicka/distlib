@@ -2,9 +2,10 @@
 
 use std::collections::BTreeSet;
 
-use distlib_core::{ItemId, MemberId};
+use distlib_core::{Item, ItemId, MemberId};
 use distlib_sync::{Availability, Holdings, availability::ask_order};
-use serde_json::{Value, json};
+
+use crate::answers::{ItemAvailability, ItemHit, ItemSummary};
 
 /// Who is online, and whose holdings this node cannot tell yet — read once
 /// per answer, so every hit on a page is counted against the same moment.
@@ -33,28 +34,35 @@ impl<'a> Seen<'a> {
     }
 
     /// Whether this node holds every file of `item`.
-    pub(crate) fn held(&self, item: &ItemId) -> bool {
+    fn held(&self, item: &ItemId) -> bool {
         self.holdings.holds(*item)
     }
 
     /// How many online members hold `item` — `None` while any online
     /// member's holdings are unknown, since the count could then be short.
-    pub(crate) fn providers(&self, item: &ItemId) -> Option<usize> {
+    fn providers(&self, item: &ItemId) -> Option<usize> {
         counted(&self.holders(item), &self.unknown)
     }
 
-    /// Everything, as `library.item` shows it: also who the online holders
-    /// are, whose holdings are why `providers` is `null`, and who is online,
-    /// this node left out as everywhere here.
-    pub(crate) fn of(&self, item: &ItemId) -> Value {
+    /// `item` as `library.search` and `library.list` show it.
+    pub(crate) fn hit(&self, item: &Item) -> ItemHit {
+        ItemHit {
+            summary: ItemSummary::from(item),
+            held: self.held(&item.id),
+            providers: self.providers(&item.id),
+        }
+    }
+
+    /// Everything, as `library.item` shows it.
+    pub(crate) fn of(&self, item: &ItemId) -> ItemAvailability {
         let holders = self.holders(item);
-        json!({
-            "held": self.held(item),
-            "providers": counted(&holders, &self.unknown),
-            "holders": holders,
-            "unknown": self.unknown,
-            "online": self.online,
-        })
+        ItemAvailability {
+            held: self.held(item),
+            providers: counted(&holders, &self.unknown),
+            holders,
+            unknown: self.unknown.clone(),
+            online: self.online.clone(),
+        }
     }
 
     /// Whom to ask for `item`'s files, best first: see

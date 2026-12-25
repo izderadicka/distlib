@@ -32,6 +32,7 @@ blake3 = { workspace = true }
 futures-lite = { workspace = true }
 # A staging file of its own for each repair, removed when it is dropped.
 tempfile = { workspace = true }
+serde = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 

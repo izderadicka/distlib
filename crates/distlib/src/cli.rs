@@ -3,7 +3,7 @@
 use std::{net::SocketAddr, path::PathBuf};
 
 use clap::{ArgAction, Parser, Subcommand};
-use distlib_core::{BookmarkId, ItemId, MemberId, WishId};
+use distlib_core::{BookmarkId, ItemId, ItemKind, MemberId, WishId};
 
 /// Distributed community media library for closed, trusted groups.
 #[derive(Debug, Parser)]
@@ -423,7 +423,7 @@ pub enum Command {
 
 /// `distlib add --kind ...`
 ///
-/// A small enum of clap's own rather than [`distlib_core::ItemKind`]: this
+/// A small enum of clap's own rather than [`ItemKind`]: this
 /// crate is the only one that needs `ItemKind` to be choosable on a command
 /// line, and giving the domain type a `clap` dependency for one caller would
 /// run the wrong way — vocabulary crates do not know about the CLI that
@@ -434,6 +434,17 @@ pub enum Kind {
     Audiobook,
     Video,
     Other,
+}
+
+impl From<Kind> for ItemKind {
+    fn from(kind: Kind) -> Self {
+        match kind {
+            Kind::Ebook => Self::Ebook,
+            Kind::Audiobook => Self::Audiobook,
+            Kind::Video => Self::Video,
+            Kind::Other => Self::Other,
+        }
+    }
 }
 
 /// `distlib admin <...>`

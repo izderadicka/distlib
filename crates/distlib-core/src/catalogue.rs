@@ -27,6 +27,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt,
     str::FromStr as _,
 };
 
@@ -48,6 +49,17 @@ pub enum ItemKind {
     Audiobook,
     Video,
     Other,
+}
+
+impl fmt::Display for ItemKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Ebook => "ebook",
+            Self::Audiobook => "audiobook",
+            Self::Video => "video",
+            Self::Other => "other",
+        })
+    }
 }
 
 /// Where an item sits in a series.

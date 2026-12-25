@@ -25,22 +25,27 @@ use distlib_custody::{
     Checks, Coverage, Custody, PinCounts, Probes, Repairs, Reservation, Room, Storage, Suspect,
     evidence_reason, suspects,
 };
-use distlib_net::{Blobs, NetError, blobs::Probed};
-use distlib_store::{
-    BookmarkFilter, ProjectionHandle, SearchIndex, Store, StoredBookmark, StoredItem,
-};
+use distlib_net::{Blobs, NetError};
+use distlib_store::{BookmarkFilter, ProjectionHandle, SearchIndex, Store};
 use distlib_sync::{Availability, Catalogue, ImportedFile, SyncError};
 use iroh::SecretKey;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::watch;
 use tracing::Instrument as _;
 
 use crate::{
-    answers::{NodeStatus, ProtocolStatus, StorageStatus, SyncStatus},
+    answers::{
+        Added, Approvals, Approved, BookmarkRecord, BookmarkWritten, Checked, DownloadStarted,
+        DownloadTarget, Expulsion, FailedProbe, FoundBookmarks, ItemBookmark, ItemPage, ItemRecord,
+        ItemSummary, ItemWritten, Member, MemberReview, Members, NodeStatus, Pending,
+        PendingProposal, PledgeChange, ProposalOutcome, ProtocolRaise, ProtocolStatus, Ratings,
+        Reindexed, StorageStatus, SuspectMember, Suspects, SyncStatus, TicketIssued, UnderPledged,
+        WishFulfilled, WishRecord, WishState, WishWritten, Wishes, Withdrawal,
+    },
     availability::Seen,
     rpc::Error,
-    tasks::{self, Downloaded, Source, Tasks},
+    tasks::{self, Downloaded, Source, TaskState, Tasks},
     uploads::{Staged, UploadError, UploadId, Uploaded, Uploads},
 };
 
@@ -167,35 +172,35 @@ impl Api {
     async fn dispatch(&self, method: &str, params: Option<Value>) -> Result<Value, Error> {
         match method {
             "node.status" => answer(self.status().await?),
-            "group.members" => self.members().await,
-            "group.propose_add" => self.propose_add(parse(params)?).await,
-            "group.propose_expel" => self.propose_expel(parse(params)?).await,
-            "group.propose_core" => self.propose_core(parse(params)?).await,
-            "group.pending" => self.pending(),
-            "group.approve" => self.approve(parse(params)?).await,
-            "group.withdraw" => self.withdraw(parse(params)?).await,
-            "group.raise_protocol" => self.raise_protocol().await,
-            "group.pledge_set" => self.pledge_set(parse(params)?).await,
-            "group.ticket" => self.ticket(),
-            "group.suspects" => self.suspects().await,
-            "group.check" => self.check(parse(params)?).await,
-            "admin.reindex" => self.reindex().await,
-            "library.search" => self.search(parse(params)?).await,
-            "library.list" => self.list(parse(params)?).await,
-            "library.item" => self.item(parse(params)?).await,
-            "library.add" => self.add(parse(params)?).await,
-            "library.download" => self.download(parse(params)?).await,
-            "library.task" => self.task(parse(params)?),
-            "library.edit_metadata" => self.edit_metadata(parse(params)?).await,
-            "community.rate" => self.rate(parse(params)?).await,
-            "community.review" => self.review(parse(params)?).await,
-            "community.bookmark" => self.bookmark(parse(params)?).await,
-            "community.bookmark_delete" => self.bookmark_delete(parse(params)?).await,
-            "community.bookmarks" => self.bookmarks(parse(params)?).await,
-            "community.wish_create" => self.wish_create(parse(params)?).await,
-            "community.wish_list" => self.wish_list(parse(params)?).await,
-            "community.wish_comment" => self.wish_comment(parse(params)?).await,
-            "community.wish_fulfill" => self.wish_fulfill(parse(params)?).await,
+            "group.members" => answer(self.members().await?),
+            "group.propose_add" => answer(self.propose_add(parse(params)?).await?),
+            "group.propose_expel" => answer(self.propose_expel(parse(params)?).await?),
+            "group.propose_core" => answer(self.propose_core(parse(params)?).await?),
+            "group.pending" => answer(self.pending()),
+            "group.approve" => answer(self.approve(parse(params)?).await?),
+            "group.withdraw" => answer(self.withdraw(parse(params)?).await?),
+            "group.raise_protocol" => answer(self.raise_protocol().await?),
+            "group.pledge_set" => answer(self.pledge_set(parse(params)?).await?),
+            "group.ticket" => answer(self.ticket()?),
+            "group.suspects" => answer(self.suspects().await?),
+            "group.check" => answer(self.check(parse(params)?).await?),
+            "admin.reindex" => answer(self.reindex().await?),
+            "library.search" => answer(self.search(parse(params)?).await?),
+            "library.list" => answer(self.list(parse(params)?).await?),
+            "library.item" => answer(self.item(parse(params)?).await?),
+            "library.add" => answer(self.add(parse(params)?).await?),
+            "library.download" => answer(self.download(parse(params)?).await?),
+            "library.task" => answer(self.task(parse(params)?)?),
+            "library.edit_metadata" => answer(self.edit_metadata(parse(params)?).await?),
+            "community.rate" => answer(self.rate(parse(params)?).await?),
+            "community.review" => answer(self.review(parse(params)?).await?),
+            "community.bookmark" => answer(self.bookmark(parse(params)?).await?),
+            "community.bookmark_delete" => answer(self.bookmark_delete(parse(params)?).await?),
+            "community.bookmarks" => answer(self.bookmarks(parse(params)?).await?),
+            "community.wish_create" => answer(self.wish_create(parse(params)?).await?),
+            "community.wish_list" => answer(self.wish_list(parse(params)?).await?),
+            "community.wish_comment" => answer(self.wish_comment(parse(params)?).await?),
+            "community.wish_fulfill" => answer(self.wish_fulfill(parse(params)?).await?),
             other => Err(Error::method_not_found(other)),
         }
     }
@@ -276,7 +281,7 @@ impl Api {
     /// Not a credential. Anyone may ask for one, and holding it grants nothing
     /// — admission is a committed `MemberAdded`, and until that exists a
     /// ticket-holder is refused at the allowlist like anybody else.
-    fn ticket(&self) -> Result<Value, Error> {
+    fn ticket(&self) -> Result<TicketIssued, Error> {
         let membership = self.node.membership();
         let group = membership
             .group_id()
@@ -289,11 +294,14 @@ impl Api {
             relay_urls: self.net.relay_urls.clone(),
         };
 
-        Ok(json!({ "ticket": ticket.to_string(), "group": group }))
+        Ok(TicketIssued {
+            ticket: ticket.to_string(),
+            group,
+        })
     }
 
     /// `group.members` — the membership as this node has it.
-    async fn members(&self) -> Result<Value, Error> {
+    async fn members(&self) -> Result<Members, Error> {
         let added = self.store.added_bytes().await?;
         let membership = self.node.membership();
         let red: HashSet<MemberId> = self
@@ -304,30 +312,28 @@ impl Api {
             .map(|suspect| suspect.member)
             .collect();
         let settings = membership.settings();
-        let members: Vec<Value> = membership
+        let members = membership
             .members()
             .map(|record| {
-                let added = added.get(&record.member_id).copied().unwrap_or(0);
-                json!({
-                    "member": record.member_id,
-                    "name": record.display_name,
-                    "pledge_bytes": record.pledge_bytes,
-                    "required_pledge_bytes": settings.required_pledge(added),
-                    "core": membership.is_core(&record.member_id),
-                    // Null while it is not judged: offline, or what it holds
-                    // not known yet.
-                    "coverage": self.coverage.of(&record.member_id),
-                    // Failures from at least two probers within the window.
-                    "red": red.contains(&record.member_id),
-                })
+                let member = record.member_id;
+                let added = added.get(&member).copied().unwrap_or(0);
+                Member {
+                    member,
+                    name: record.display_name.clone(),
+                    pledge_bytes: record.pledge_bytes,
+                    required_pledge_bytes: settings.required_pledge(added),
+                    core: membership.is_core(&member),
+                    coverage: self.coverage.of(&member),
+                    red: red.contains(&member),
+                }
             })
             .collect();
 
-        Ok(json!({
-            "group": membership.group_id(),
-            "changed_at": membership.changed_at(),
-            "members": members,
-        }))
+        Ok(Members {
+            group: membership.group_id(),
+            changed_at: membership.changed_at(),
+            members,
+        })
     }
 
     /// The members with probe failures that count (D12); none before the
@@ -343,9 +349,13 @@ impl Api {
 
     /// `group.suspects` — the members with probe failures that count, the
     /// most probers first (D12), each with every prober's latest failure.
-    async fn suspects(&self) -> Result<Value, Error> {
+    async fn suspects(&self) -> Result<Suspects, Error> {
         let membership = self.node.membership();
-        let name = |member: &MemberId| membership.member(member).map(|record| &record.display_name);
+        let name = |member: &MemberId| {
+            membership
+                .member(member)
+                .map(|record| record.display_name.clone())
+        };
         let mut listed = Vec::new();
         for suspect in self.suspects_now(&membership).await? {
             let mut failures = Vec::with_capacity(suspect.failures.len());
@@ -355,41 +365,34 @@ impl Api {
                     .item(recorded.item)
                     .await?
                     .and_then(|stored| stored.item.title);
-                failures.push(json!({
-                    "prober": recorded.prober,
-                    "prober_name": name(&recorded.prober),
-                    "item": recorded.item,
-                    "title": title,
-                    "blob": recorded.failure.blob,
-                    "chunk": recorded.failure.chunk,
-                    "in_a_row": recorded.failure.in_a_row,
-                    "written": recorded.written,
-                }));
+                failures.push(FailedProbe {
+                    prober: recorded.prober,
+                    prober_name: name(&recorded.prober),
+                    item: recorded.item,
+                    title,
+                    blob: recorded.failure.blob,
+                    chunk: recorded.failure.chunk,
+                    in_a_row: recorded.failure.in_a_row,
+                    written: recorded.written,
+                });
             }
-            listed.push(json!({
-                "member": suspect.member,
-                "name": name(&suspect.member),
-                "red": suspect.is_red(),
-                "failures": failures,
-            }));
+            listed.push(SuspectMember {
+                member: suspect.member,
+                name: name(&suspect.member),
+                red: suspect.is_red(),
+                failures,
+            });
         }
-        Ok(json!({ "suspects": listed }))
+        Ok(Suspects { suspects: listed })
     }
 
     /// `group.check` — probes a member now, from this node (D12's check now):
     /// `outcome` is `passed`, `failed`, `unreachable`, or null with nothing
     /// of it to probe.
-    async fn check(&self, params: Check) -> Result<Value, Error> {
-        let outcome = self
-            .probes
-            .check(params.member)
-            .await?
-            .map(|probed| match probed {
-                Probed::Passed => "passed",
-                Probed::Failed => "failed",
-                Probed::Unreachable => "unreachable",
-            });
-        Ok(json!({ "outcome": outcome }))
+    async fn check(&self, params: Check) -> Result<Checked, Error> {
+        Ok(Checked {
+            outcome: self.probes.check(params.member).await?,
+        })
     }
 
     /// `group.pending` — the changes waiting for approvals (§4.4 step 2).
@@ -404,32 +407,29 @@ impl Api {
     /// `approved_by_you` because the list is the same for everyone who asks,
     /// and the one thing that differs — whether *this* member has already
     /// agreed — is what decides whether there is anything left for them to do.
-    fn pending(&self) -> Result<Value, Error> {
+    fn pending(&self) -> Pending {
         let membership = self.node.membership();
         let me = self.node.id();
-        let pending: Vec<Value> = membership
+        let pending = membership
             .pending()
             .map(|(proposal, entry)| {
                 let approvals: Vec<_> = membership.approvals_counting(entry).collect();
-                json!({
-                    "proposal": proposal,
-                    "proposer": entry.proposer(),
-                    "what": describe(entry.event(), &membership),
-                    "approved_by_you": approvals.contains(&me),
-                    "approvals": approvals,
-                    "needed": membership.approvals_needed(entry.event()),
-                    // A count of further *changes*, not a duration: it only
-                    // moves when the group commits something. Named so a
-                    // caller cannot read it as time.
-                    "expires_after_changes": membership.expires_after(proposal),
-                })
+                PendingProposal {
+                    proposal,
+                    proposer: entry.proposer(),
+                    what: describe(entry.event(), &membership),
+                    approved_by_you: approvals.contains(&me),
+                    approvals,
+                    needed: membership.approvals_needed(entry.event()),
+                    expires_after_changes: membership.expires_after(proposal),
+                }
             })
             .collect();
 
-        Ok(json!({
-            "changed_at": membership.changed_at(),
-            "pending": pending,
-        }))
+        Pending {
+            changed_at: membership.changed_at(),
+            pending,
+        }
     }
 
     /// `group.approve` — agree to a pending proposal (§4.4 step 2).
@@ -444,10 +444,10 @@ impl Api {
     /// A repeat is committed, not refused — the fold accepts it on purpose, see
     /// `MembershipState::approve` — but answered with `already_approved`, read
     /// before committing since afterwards the two cases look the same.
-    async fn approve(&self, params: Proposal) -> Result<Value, Error> {
+    async fn approve(&self, params: Proposal) -> Result<Approved, Error> {
         let me = self.node.id();
         let membership = self.node.membership();
-        let already = membership
+        let already_approved = membership
             .pending()
             .find(|(index, _)| *index == params.proposal)
             .is_some_and(|(_, entry)| membership.approvals_counting(entry).any(|a| a == me));
@@ -456,9 +456,10 @@ impl Api {
             proposal: params.proposal,
         })
         .await?;
-        let mut answer = self.outcome(params.proposal);
-        answer["already_approved"] = json!(already);
-        Ok(answer)
+        Ok(Approved {
+            outcome: self.outcome(params.proposal),
+            already_approved,
+        })
     }
 
     /// `group.raise_protocol` — propose raising the group one protocol up
@@ -467,7 +468,7 @@ impl Api {
     /// Refused here, before anything is proposed, while a core member does not
     /// speak it: the fold would refuse it too, and a refused proposal is still
     /// an entry in the log.
-    async fn raise_protocol(&self) -> Result<Value, Error> {
+    async fn raise_protocol(&self) -> Result<ProtocolRaise, Error> {
         let membership = self.node.membership();
         let to = membership.protocol() + 1;
         if let Some(member) = membership.core_not_speaking(to).next() {
@@ -477,9 +478,10 @@ impl Api {
             };
             return Err(refused.into());
         }
-        let mut answer = self.propose(MembershipEvent::ProtocolRaised { to }).await?;
-        answer["to"] = json!(to);
-        Ok(answer)
+        Ok(ProtocolRaise {
+            outcome: self.propose(MembershipEvent::ProtocolRaised { to }).await?,
+            to,
+        })
     }
 
     /// `group.withdraw` — take back a proposal of your own.
@@ -487,7 +489,7 @@ impl Api {
     /// No member parameter, for the same reason `group.pledge_set` has none:
     /// only the proposer may withdraw, so accepting one would only produce
     /// proposals the group refuses.
-    async fn withdraw(&self, params: Proposal) -> Result<Value, Error> {
+    async fn withdraw(&self, params: Proposal) -> Result<Withdrawal, Error> {
         self.commit(MembershipEvent::Withdrawn {
             proposal: params.proposal,
         })
@@ -495,15 +497,15 @@ impl Api {
         // Not `outcome`: a withdrawn proposal is not pending, and reporting
         // that as "applied" would say the change had taken effect when the
         // point of withdrawing was that it will not.
-        Ok(json!({
-            "changed_at": self.node.membership().changed_at(),
-            "proposal": params.proposal,
-            "withdrawn": true,
-        }))
+        Ok(Withdrawal {
+            changed_at: self.node.membership().changed_at(),
+            proposal: params.proposal,
+            withdrawn: true,
+        })
     }
 
     /// `group.propose_add` — admit a member (§4.3).
-    async fn propose_add(&self, params: ProposeAdd) -> Result<Value, Error> {
+    async fn propose_add(&self, params: ProposeAdd) -> Result<ProposalOutcome, Error> {
         self.propose(MembershipEvent::MemberAdded {
             member: MemberProfile {
                 member_id: params.member,
@@ -519,7 +521,7 @@ impl Api {
     /// `group.propose_expel` — remove a member (§4.4). With `with_evidence`,
     /// the reason names the member's probe failures that count (D12), after
     /// the reason given, if any; the answer says the reason recorded.
-    async fn propose_expel(&self, params: ProposeExpel) -> Result<Value, Error> {
+    async fn propose_expel(&self, params: ProposeExpel) -> Result<Expulsion, Error> {
         let ProposeExpel {
             member,
             reason,
@@ -542,14 +544,13 @@ impl Api {
         } else {
             reason.ok_or_else(|| Error::invalid_params("an expulsion needs a reason"))?
         };
-        let mut answer = self
+        let outcome = self
             .propose(MembershipEvent::MemberExpelled {
                 member,
                 reason: reason.clone(),
             })
             .await?;
-        answer["reason"] = json!(reason);
-        Ok(answer)
+        Ok(Expulsion { outcome, reason })
     }
 
     /// `group.propose_core` — move, add or drop one core node (§4.2).
@@ -576,7 +577,7 @@ impl Api {
     /// expulsion; they stay a member.
     ///
     /// [`ConsensusError::StaleProposal`]: distlib_consensus::ConsensusError::StaleProposal
-    async fn propose_core(&self, params: ProposeCore) -> Result<Value, Error> {
+    async fn propose_core(&self, params: ProposeCore) -> Result<ProposalOutcome, Error> {
         let membership = self.node.membership();
         let mut core = membership.core().clone();
 
@@ -617,7 +618,7 @@ impl Api {
     ///
     /// Refused when what this node added requires more than twice the
     /// pledge (D8), and one below the group's minimum, before proposing.
-    async fn pledge_set(&self, params: PledgeSet) -> Result<Value, Error> {
+    async fn pledge_set(&self, params: PledgeSet) -> Result<PledgeChange, Error> {
         // The space for own items and the cache is what the limit leaves.
         if let Some(limit) = self.storage.limit()
             && params.bytes >= limit.get()
@@ -642,21 +643,23 @@ impl Api {
         if requirement.standing() == PledgeStanding::FarUnder {
             return Err(Error::invalid_params(requirement.far_under("this pledge")));
         }
-        let weight = self
+        let weight_bytes = self
             .node
             .membership()
             .settings()
             .weight_rule()
             .weight(params.bytes);
-        let mut answer = self
+        let outcome = self
             .propose(MembershipEvent::PledgeChanged {
                 member: self.node.id(),
                 pledge_bytes: params.bytes,
             })
             .await?;
-        answer["under_pledged"] = requirement.under_pledged();
-        answer["weight_bytes"] = weight.into();
-        Ok(answer)
+        Ok(PledgeChange {
+            outcome,
+            under_pledged: requirement.under_pledged(),
+            weight_bytes,
+        })
     }
 
     /// This node's pledge, and what it would be required to pledge with
@@ -698,9 +701,10 @@ impl Api {
     /// which for a settled catalogue is the point: a caller asking to reindex
     /// wants to know it is done, not that it was queued, and which items did
     /// not project (6g-3).
-    async fn reindex(&self) -> Result<Value, Error> {
-        let not_projected = self.projection.reindex().await?;
-        Ok(json!({ "not_projected": not_projected }))
+    async fn reindex(&self) -> Result<Reindexed, Error> {
+        Ok(Reindexed {
+            not_projected: self.projection.reindex().await?,
+        })
     }
 
     /// `library.search` — ranks items in the search index for `query`, then
@@ -717,7 +721,7 @@ impl Api {
     /// **Paged by `offset` and `limit`**, and answers with `total`, the
     /// number of matches in all (3a-6). **No `filters`**, though the plan's
     /// own sketch names them — see [`Search`]'s doc comment.
-    async fn search(&self, params: Search) -> Result<Value, Error> {
+    async fn search(&self, params: Search) -> Result<ItemPage, Error> {
         let page = self
             .search
             .search_page(&params.query, params.offset, params.limit.min(MAX_PAGE))
@@ -731,10 +735,13 @@ impl Api {
             // never uses the answer to — `library.item` is where a caller
             // reads those.
             if let Some(stored) = self.store.item_fields(id).await? {
-                results.push(hit(&stored, &seen));
+                results.push(seen.hit(&stored.item));
             }
         }
-        Ok(json!({ "results": results, "total": page.total }))
+        Ok(ItemPage {
+            results,
+            total: page.total,
+        })
     }
 
     /// `library.list` — every item, a page at a time, for browsing (3a-6).
@@ -745,14 +752,20 @@ impl Api {
     /// the number of items in all. An offset past the end is an empty page,
     /// not an error: it is where a caller who asked for one page too many
     /// honestly is.
-    async fn list(&self, params: List) -> Result<Value, Error> {
+    async fn list(&self, params: List) -> Result<ItemPage, Error> {
         let page = self
             .store
             .page(params.offset, params.limit.min(MAX_PAGE))
             .await?;
         let seen = self.seen();
-        let results: Vec<Value> = page.items.iter().map(|stored| hit(stored, &seen)).collect();
-        Ok(json!({ "results": results, "total": page.total }))
+        Ok(ItemPage {
+            results: page
+                .items
+                .iter()
+                .map(|stored| seen.hit(&stored.item))
+                .collect(),
+            total: page.total,
+        })
     }
 
     /// `library.item` — the full record the read model holds for one item;
@@ -760,37 +773,32 @@ impl Api {
     /// `unknown` members behind them, and who is `online`; and current
     /// members' `ratings`,
     /// `reviews` and `bookmarks`.
-    async fn item(&self, params: ItemParams) -> Result<Value, Error> {
+    async fn item(&self, params: ItemParams) -> Result<ItemRecord, Error> {
         let stored = self
             .store
             .item(params.item_id)
             .await?
             .ok_or_else(|| Error::failed(format!("no such item: {}", params.item_id)))?;
 
-        let mut record = summary(&stored);
-        record["lang"] = json!(stored.item.lang);
-        record["description"] = json!(stored.item.description);
-        record["files"] = json!(stored.item.files);
-        // Whoever wrote its file list first, member or not any more.
-        record["added_by"] = json!(stored.creator);
-        // Null until custody has been computed.
-        record["custodians"] = json!(self.custody.custodians(&stored.custody_item()));
-        record["last_modified"] = json!(stored.last_modified);
-        record["availability"] = self.seen().of(&params.item_id);
-        record["ratings"] = ratings_summary(&stored.ratings, self.node.id());
-        record["reviews"] = stored
-            .reviews
-            .iter()
-            .map(|(member, review)| json!({ "member": member, "review": review }))
-            .collect();
-        record["bookmarks"] = self
-            .store
-            .bookmarks_of(params.item_id)
-            .await?
-            .iter()
-            .map(bookmark_json)
-            .collect();
-        Ok(record)
+        let custodians = self.custody.custodians(&stored.custody_item());
+        let bookmarks = self.store.bookmarks_of(params.item_id).await?;
+        Ok(ItemRecord {
+            summary: ItemSummary::from(&stored.item),
+            lang: stored.item.lang,
+            description: stored.item.description,
+            files: stored.item.files,
+            added_by: stored.creator,
+            custodians,
+            last_modified: stored.last_modified,
+            availability: self.seen().of(&params.item_id),
+            ratings: Ratings::of(&stored.ratings, self.node.id()),
+            reviews: stored
+                .reviews
+                .into_iter()
+                .map(|(member, review)| MemberReview { member, review })
+                .collect(),
+            bookmarks: bookmarks.iter().map(BookmarkRecord::from).collect(),
+        })
     }
 
     /// Who is online and what they hold, as of now.
@@ -812,7 +820,7 @@ impl Api {
     /// rather than the read model, since the document is what gets written.
     /// Editing an item nobody added would create one out of nothing but
     /// metadata — no files, and an id nothing fingerprints to.
-    async fn edit_metadata(&self, params: EditMetadata) -> Result<Value, Error> {
+    async fn edit_metadata(&self, params: EditMetadata) -> Result<ItemWritten, Error> {
         let EditMetadata { item_id, fields } = params;
         let mut edit = Item::new(item_id);
         edit.set(fields);
@@ -823,37 +831,37 @@ impl Api {
         }
         self.refuse_unknown_item(item_id).await?;
         self.catalogue.write(&edit).await?;
-        Ok(json!({ "item_id": item_id }))
+        Ok(ItemWritten { item_id })
     }
 
     /// `community.rate` — rates an item as this node's member, or clears that
     /// rating with `rating: null`. `library.item` shows it once projected.
-    async fn rate(&self, params: Rate) -> Result<Value, Error> {
+    async fn rate(&self, params: Rate) -> Result<ItemWritten, Error> {
         let Rate { item_id, rating } = params;
         self.refuse_unknown_item(item_id).await?;
         match rating {
             Some(rating) => self.catalogue.rate(item_id, rating).await,
             None => self.catalogue.clear_rating(item_id).await,
         }?;
-        Ok(json!({ "item_id": item_id }))
+        Ok(ItemWritten { item_id })
     }
 
     /// `community.review` — reviews an item as this node's member, or clears
     /// that review with `review: null`.
-    async fn review(&self, params: ReviewParams) -> Result<Value, Error> {
+    async fn review(&self, params: ReviewParams) -> Result<ItemWritten, Error> {
         let ReviewParams { item_id, review } = params;
         self.refuse_unknown_item(item_id).await?;
         match review {
             Some(review) => self.catalogue.review(item_id, &review).await,
             None => self.catalogue.clear_review(item_id).await,
         }?;
-        Ok(json!({ "item_id": item_id }))
+        Ok(ItemWritten { item_id })
     }
 
     /// `community.bookmark` — leaves a bookmark on an item as this node's
     /// member, or edits one of its own when `bookmark_id` names it. An edit
     /// keeps when the bookmark was made.
-    async fn bookmark(&self, params: BookmarkParams) -> Result<Value, Error> {
+    async fn bookmark(&self, params: BookmarkParams) -> Result<BookmarkWritten, Error> {
         let BookmarkParams {
             item_id,
             bookmark_id,
@@ -869,26 +877,32 @@ impl Api {
         self.catalogue
             .bookmark(item_id, bookmark_id, &bookmark)
             .await?;
-        Ok(json!({ "item_id": item_id, "bookmark_id": bookmark_id }))
+        Ok(BookmarkWritten {
+            item_id,
+            bookmark_id,
+        })
     }
 
     /// `community.bookmark_delete` — deletes one of this node's member's
     /// bookmarks.
-    async fn bookmark_delete(&self, params: BookmarkDelete) -> Result<Value, Error> {
+    async fn bookmark_delete(&self, params: BookmarkDelete) -> Result<BookmarkWritten, Error> {
         let BookmarkDelete {
             item_id,
             bookmark_id,
         } = params;
         self.own_bookmark(item_id, bookmark_id).await?;
         self.catalogue.delete_bookmark(item_id, bookmark_id).await?;
-        Ok(json!({ "item_id": item_id, "bookmark_id": bookmark_id }))
+        Ok(BookmarkWritten {
+            item_id,
+            bookmark_id,
+        })
     }
 
     /// `community.bookmarks` — current members' bookmarks, newest first,
     /// narrowed by `q` (text in the note, the item's title or the member's
     /// name), `member` and `item_id`. "Mine" is `member` set to this node's
     /// own (D13).
-    async fn bookmarks(&self, params: Bookmarks) -> Result<Value, Error> {
+    async fn bookmarks(&self, params: Bookmarks) -> Result<FoundBookmarks, Error> {
         let Bookmarks { q, member, item_id } = params;
         let found = self
             .store
@@ -898,22 +912,14 @@ impl Api {
                 item: item_id,
             })
             .await?;
-        let bookmarks: Vec<Value> = found
-            .iter()
-            .map(|listed| {
-                let mut value = bookmark_json(&listed.stored);
-                value["item_id"] = json!(listed.item);
-                value["title"] = json!(listed.item_title);
-                value["member_name"] = json!(listed.member_name);
-                value
-            })
-            .collect();
-        Ok(json!({ "bookmarks": bookmarks }))
+        Ok(FoundBookmarks {
+            bookmarks: found.into_iter().map(ItemBookmark::from).collect(),
+        })
     }
 
     /// `community.wish_create` — wishes for something as this node's member: a
     /// new wish, with this member as its creator (D10).
-    async fn wish_create(&self, params: WishCreate) -> Result<Value, Error> {
+    async fn wish_create(&self, params: WishCreate) -> Result<WishWritten, Error> {
         let WishCreate {
             kind,
             title,
@@ -933,13 +939,13 @@ impl Api {
             status: WishStatus::Open,
         })?;
         self.catalogue.wish(wish_id, &entry).await?;
-        Ok(json!({ "wish_id": wish_id }))
+        Ok(WishWritten { wish_id })
     }
 
     /// `community.wish_list` — every wish the read model holds, resolved
     /// (D10), newest first, with its comments; `status` keeps only the open
     /// or the fulfilled ones.
-    async fn wish_list(&self, params: WishList) -> Result<Value, Error> {
+    async fn wish_list(&self, params: WishList) -> Result<Wishes, Error> {
         let mut wishes: Vec<(WishId, ResolvedWish, BTreeMap<MemberId, Comment>)> = self
             .store
             .all_wishes()
@@ -948,10 +954,10 @@ impl Api {
             .filter_map(|(id, stored)| {
                 Some((id, ResolvedWish::resolve(&stored.entries)?, stored.comments))
             })
-            .filter(|(_, wish, _)| match params.status {
-                None => true,
-                Some(WishListStatus::Open) => !wish.is_fulfilled(),
-                Some(WishListStatus::Fulfilled) => wish.is_fulfilled(),
+            .filter(|(_, wish, _)| {
+                params
+                    .status
+                    .is_none_or(|status| status == WishState::of(wish))
             })
             .collect();
         wishes.sort_by_key(|(_, wish, _)| Reverse(wish.wished.created_at));
@@ -967,29 +973,30 @@ impl Api {
                 }
             }
         }
-        let wishes: Vec<Value> = wishes
-            .iter()
-            .map(|(id, wish, comments)| wish_json(*id, wish, comments, &titles))
-            .collect();
-        Ok(json!({ "wishes": wishes }))
+        Ok(Wishes {
+            wishes: wishes
+                .into_iter()
+                .map(|(id, wish, comments)| WishRecord::of(id, wish, comments, &titles))
+                .collect(),
+        })
     }
 
     /// `community.wish_comment` — comments on a wish as this node's member,
     /// replacing its earlier comment, or clears it with `comment: null`.
-    async fn wish_comment(&self, params: WishCommentParams) -> Result<Value, Error> {
+    async fn wish_comment(&self, params: WishCommentParams) -> Result<WishWritten, Error> {
         let WishCommentParams { wish_id, comment } = params;
         self.known_wish_entries(wish_id).await?;
         match comment {
             Some(comment) => self.catalogue.wish_comment(wish_id, &comment).await,
             None => self.catalogue.clear_wish_comment(wish_id).await,
         }?;
-        Ok(json!({ "wish_id": wish_id }))
+        Ok(WishWritten { wish_id })
     }
 
     /// `community.wish_fulfill` — says, as this node's member, that `item_id`
     /// answers the wish. Written into this member's own entry, so a creator
     /// fulfilling their own wish keeps what they wished for.
-    async fn wish_fulfill(&self, params: WishFulfill) -> Result<Value, Error> {
+    async fn wish_fulfill(&self, params: WishFulfill) -> Result<WishFulfilled, Error> {
         let WishFulfill { wish_id, item_id } = params;
         let entries = self.known_wish_entries(wish_id).await?;
         self.refuse_unknown_item(item_id).await?;
@@ -1009,7 +1016,7 @@ impl Api {
             ..mine
         })?;
         self.catalogue.wish(wish_id, &entry).await?;
-        Ok(json!({ "wish_id": wish_id, "item_id": item_id }))
+        Ok(WishFulfilled { wish_id, item_id })
     }
 
     /// Every member's entry for `wish_id` in this node's document, or a
@@ -1055,7 +1062,7 @@ impl Api {
     ///
     /// Every file imported is kept as this node's own, whether or not the
     /// item was new: whoever adds files means to share them.
-    async fn add(&self, params: Add) -> Result<Value, Error> {
+    async fn add(&self, params: Add) -> Result<Added, Error> {
         // Taken first, so a refused call still deletes its uploads, when
         // `_staged` is dropped.
         let (uploaded, _staged) = self.take_uploads(&params.uploads)?;
@@ -1088,25 +1095,30 @@ impl Api {
             }
             (growth, requirement, admitted)
         };
+        let created = existing.is_none();
         let written = self.keep_and_write(item, &imported, existing, params).await;
         if written.is_err() && growth > 0 {
             self.unprojected_adds.0.lock().await.remove(&id);
         }
-        let mut answer = written?;
-        answer["under_pledged"] = requirement.under_pledged();
+        let title = written?;
         self.recheck_holdings(id).await;
-        Ok(answer)
+        Ok(Added {
+            item_id: id,
+            created,
+            title,
+            under_pledged: requirement.under_pledged(),
+        })
     }
 
     /// Keeps `imported` as this node's own, then writes `item` unless it is
-    /// `existing` already, and answers `library.add` with what it did.
+    /// `existing` already; answers with its title.
     async fn keep_and_write(
         &self,
         item: Item,
         imported: &[ImportedFile],
         existing: Option<Item>,
         params: Add,
-    ) -> Result<Value, Error> {
+    ) -> Result<Option<String>, Error> {
         let id = item.id;
         // Kept before the item is written, so the catalogue never names files
         // nothing keeps (#185). An add that fails or stops in between leaves
@@ -1119,11 +1131,7 @@ impl Api {
             Some(existing) => {
                 // Nothing written, so the tags above go on disk here.
                 self.catalogue.flush().await?;
-                Ok(json!({
-                    "item_id": id,
-                    "created": false,
-                    "title": existing.title,
-                }))
+                Ok(existing.title)
             }
             None => self.write_new_item(item, params).await,
         }
@@ -1252,8 +1260,9 @@ impl Api {
         missing
     }
 
-    /// Writes `item` as a new item, with every field `params` gives.
-    async fn write_new_item(&self, mut item: Item, params: Add) -> Result<Value, Error> {
+    /// Writes `item` as a new item, with every field `params` gives; answers
+    /// with its title.
+    async fn write_new_item(&self, mut item: Item, params: Add) -> Result<Option<String>, Error> {
         item.kind = Some(params.kind);
         item.title = params.title;
         item.authors = (!params.authors.is_empty()).then_some(params.authors);
@@ -1263,11 +1272,7 @@ impl Api {
         item.lang = params.lang;
         item.description = params.description;
         self.catalogue.write(&item).await?;
-        Ok(json!({
-            "item_id": item.id,
-            "created": true,
-            "title": item.title,
-        }))
+        Ok(item.title)
     }
 
     /// `library.download` — fetch an item's files from whoever has them, and
@@ -1281,7 +1286,7 @@ impl Api {
     ///
     /// Nothing is overwritten, and a failed download leaves the files it
     /// finished: asking again fetches only what is missing.
-    async fn download(&self, params: Download) -> Result<Value, Error> {
+    async fn download(&self, params: Download) -> Result<DownloadStarted, Error> {
         // The members serving it would refuse its content anyway (5b-5b).
         let membership = self.node.membership();
         if !membership.pledges_the_minimum(&self.node.id()) {
@@ -1315,19 +1320,19 @@ impl Api {
             targets.len() as u64,
             bytes,
         );
-        let answer = json!({
-            "task_id": task.id(),
-            "item_id": params.item_id,
-            "title": item.title,
-            "files": targets
+        let answer = DownloadStarted {
+            task_id: task.id(),
+            item_id: params.item_id,
+            title: item.title,
+            files: targets
                 .iter()
-                .map(|target| json!({
-                    "file": target.record.blob,
-                    "filename": target.filename,
-                    "path": target.path,
-                }))
-                .collect::<Vec<_>>(),
-        });
+                .map(|target| DownloadTarget {
+                    file: target.record.blob,
+                    filename: target.filename.clone(),
+                    path: target.path.clone(),
+                })
+                .collect(),
+        };
         let providers = self.providers_of(&params.item_id);
         self.finish_download_in_background(params.item_id, targets, providers, task, reserved);
         Ok(answer)
@@ -1554,12 +1559,10 @@ impl Api {
     ///
     /// A task this node never started, or finished long enough ago to have
     /// been pruned, is refused alike: either way there is nothing to report.
-    fn task(&self, params: TaskParams) -> Result<Value, Error> {
-        let state = self
-            .tasks
+    fn task(&self, params: TaskParams) -> Result<TaskState, Error> {
+        self.tasks
             .get(params.task_id)
-            .ok_or_else(|| Error::failed(format!("no such task: {}", params.task_id)))?;
-        serde_json::to_value(state).map_err(|error| Error::failed_because(&error))
+            .ok_or_else(|| Error::failed(format!("no such task: {}", params.task_id)))
     }
 
     /// Asks a core node where the providers are.
@@ -1708,7 +1711,7 @@ impl Api {
     ///
     /// `changed_at` stays for the caller about to propose again: it is the view
     /// their next proposal will be checked against.
-    async fn propose(&self, event: MembershipEvent) -> Result<Value, Error> {
+    async fn propose(&self, event: MembershipEvent) -> Result<ProposalOutcome, Error> {
         let proposal = self.commit(event).await?;
         Ok(self.outcome(proposal))
     }
@@ -1729,107 +1732,23 @@ impl Api {
     /// `MembershipNode::propose` returns once the entry is applied *here*.
     /// Before that, a node that was not the leader found nothing pending under
     /// the index and reported a waiting proposal as applied.
-    fn outcome(&self, proposal: u64) -> Value {
+    fn outcome(&self, proposal: u64) -> ProposalOutcome {
         let membership = self.node.membership();
         let waiting = membership
             .pending()
             .find(|(index, _)| *index == proposal)
-            .map(|(_, entry)| {
-                json!({
-                    "approvals": membership.approvals_counting(entry).count(),
-                    "needed": membership.approvals_needed(entry.event()),
-                })
+            .map(|(_, entry)| Approvals {
+                approvals: membership.approvals_counting(entry).count(),
+                needed: membership.approvals_needed(entry.event()),
             });
 
-        json!({
-            "changed_at": membership.changed_at(),
-            "proposal": proposal,
-            "applied": waiting.is_none(),
-            "waiting": waiting,
-        })
+        ProposalOutcome {
+            changed_at: membership.changed_at(),
+            proposal,
+            applied: waiting.is_none(),
+            waiting,
+        }
     }
-}
-
-/// One bookmark as `library.item` and `community.bookmarks` give it.
-fn bookmark_json(stored: &StoredBookmark) -> Value {
-    json!({
-        "member": stored.member,
-        "bookmark_id": stored.id,
-        "position": stored.bookmark.position(),
-        "note": stored.bookmark.note(),
-        "created_at": stored.bookmark.created_at(),
-        "last_modified": stored.last_modified,
-    })
-}
-
-/// One wish as `community.wish_list` gives it, each fulfilling item with its
-/// title from `titles`.
-fn wish_json(
-    id: WishId,
-    wish: &ResolvedWish,
-    comments: &BTreeMap<MemberId, Comment>,
-    titles: &BTreeMap<ItemId, Option<String>>,
-) -> Value {
-    let wished = &wish.wished;
-    json!({
-        "wish_id": id,
-        "creator": wish.creator,
-        "kind": wished.kind,
-        "title": wished.title,
-        "authors": wished.authors,
-        "description": wished.description,
-        "created_at": wished.created_at,
-        "status": if wish.is_fulfilled() { "fulfilled" } else { "open" },
-        "fulfilled_by": wish
-            .fulfilled_by
-            .iter()
-            .map(|(member, item_id)| {
-                let title = titles.get(item_id).cloned().flatten();
-                json!({ "member": member, "item_id": item_id, "title": title })
-            })
-            .collect::<Vec<_>>(),
-        "comments": comments
-            .iter()
-            .map(|(member, comment)| json!({ "member": member, "comment": comment }))
-            .collect::<Vec<_>>(),
-    })
-}
-
-/// A search or list hit: the summary, `held` and `providers`.
-fn hit(stored: &StoredItem, seen: &Seen<'_>) -> Value {
-    let mut hit = summary(stored);
-    hit["held"] = json!(seen.held(&stored.item.id));
-    hit["providers"] = json!(seen.providers(&stored.item.id));
-    hit
-}
-
-/// The fields shown for a search hit — a summary, not `library.item`'s full
-/// record. Also that record's starting point, patched with the fields a
-/// summary leaves out, so the two answers cannot say different things about
-/// the fields they share.
-fn summary(stored: &StoredItem) -> Value {
-    let item = &stored.item;
-    json!({
-        "item_id": item.id,
-        "kind": item.kind,
-        "title": item.title,
-        "authors": item.authors,
-        "genres": item.genres,
-        "series": item.series,
-        "year": item.year,
-    })
-}
-
-/// `library.item`'s `ratings`: the average of current members' ratings, how
-/// many there are, and this node's member's own.
-fn ratings_summary(ratings: &BTreeMap<MemberId, Rating>, me: MemberId) -> Value {
-    let (total, count) = ratings
-        .values()
-        .fold((0_u32, 0_u32), |(total, count), rating| {
-            (total + u32::from(rating.get()), count + 1)
-        });
-    let average = (count > 0).then(|| f64::from(total) / f64::from(count));
-    json!({ "average": average, "count": count, "mine": ratings.get(&me) })
 }
 
 /// A pledge against what it is required to be (D8).
@@ -1853,17 +1772,9 @@ impl Requirement {
         )
     }
 
-    /// The warning for an answer: the pledge, what it should be and where
-    /// adds start being refused, or null when it is enough.
-    fn under_pledged(self) -> Value {
-        match self.standing() {
-            PledgeStanding::Enough => Value::Null,
-            PledgeStanding::Under | PledgeStanding::FarUnder => json!({
-                "pledge_bytes": self.pledge_bytes,
-                "required_pledge_bytes": self.required_pledge_bytes,
-                "refused_above_bytes": PledgeStanding::refused_above(self.pledge_bytes),
-            }),
-        }
+    /// The warning for an answer; `None` when the pledge is enough.
+    fn under_pledged(self) -> Option<UnderPledged> {
+        UnderPledged::of(self.pledge_bytes, self.required_pledge_bytes)
     }
 }
 
@@ -2362,15 +2273,7 @@ struct WishCreate {
 #[serde(deny_unknown_fields)]
 struct WishList {
     #[serde(default)]
-    status: Option<WishListStatus>,
-}
-
-/// Which wishes `community.wish_list` keeps.
-#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum WishListStatus {
-    Open,
-    Fulfilled,
+    status: Option<WishState>,
 }
 
 /// `community.wish_comment`'s params.
