@@ -14,7 +14,7 @@ use std::{
 
 use axum::body::Body;
 use distlib_consensus::{
-    ConsensusError, MemberProfile, MembershipEvent, MembershipNode, MembershipState, PROTOCOL_MAX,
+    ConsensusError, MemberProfile, MembershipEvent, MembershipNode, MembershipState,
 };
 use distlib_core::{
     Bookmark, BookmarkId, Comment, ContentHash, FileRecord, Item, ItemFields, ItemId, ItemKind,
@@ -22,15 +22,14 @@ use distlib_core::{
     Series, TaskId, Ticket, Wish, WishFields, WishId, WishStatus, lock, micros_since_epoch,
 };
 use distlib_custody::{
-    CheckStatus, Checks, Coverage, Custody, PinCounts, Probes, Repairs, Reservation, Room, Storage,
-    Suspect, evidence_reason, suspects,
+    Checks, Coverage, Custody, PinCounts, Probes, Repairs, Reservation, Room, Storage, Suspect,
+    evidence_reason, suspects,
 };
 use distlib_net::{Blobs, NetError, blobs::Probed};
 use distlib_store::{
-    BookmarkFilter, ProjectionHandle, ReadModelStatus, SearchIndex, Store, StoredBookmark,
-    StoredItem,
+    BookmarkFilter, ProjectionHandle, SearchIndex, Store, StoredBookmark, StoredItem,
 };
-use distlib_sync::{Availability, Catalogue, ImportedFile, SyncError, SyncState};
+use distlib_sync::{Availability, Catalogue, ImportedFile, SyncError};
 use iroh::SecretKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -38,6 +37,7 @@ use tokio::sync::watch;
 use tracing::Instrument as _;
 
 use crate::{
+    answers::{NodeStatus, ProtocolStatus, StorageStatus, SyncStatus},
     availability::Seen,
     rpc::Error,
     tasks::{self, Downloaded, Source, Tasks},
@@ -166,7 +166,7 @@ impl Api {
 
     async fn dispatch(&self, method: &str, params: Option<Value>) -> Result<Value, Error> {
         match method {
-            "node.status" => self.status().await,
+            "node.status" => answer(self.status().await?),
             "group.members" => self.members().await,
             "group.propose_add" => self.propose_add(parse(params)?).await,
             "group.propose_expel" => self.propose_expel(parse(params)?).await,
@@ -201,20 +201,17 @@ impl Api {
     }
 
     /// `node.status` — who this node is and where it stands in its group.
-    async fn status(&self) -> Result<Value, Error> {
+    async fn status(&self) -> Result<NodeStatus, Error> {
         let storage = self.storage().await?;
         let membership = self.node.membership();
         let me = self.node.id();
 
-        // Only a voter has a Raft to report on. A follower answers `null` for
-        // both rather than inventing a state, since "this node is following"
-        // is a different thing from "this node is a follower of a term".
         let (raft, leader) = match self.node.raft() {
             Some(raft) => {
                 let metrics = raft.metrics();
                 let metrics = metrics.borrow();
                 (
-                    Some(format!("{:?}", metrics.state)),
+                    Some(metrics.state),
                     metrics
                         .current_leader
                         .and_then(|id| MemberId::try_from(id).ok()),
@@ -223,64 +220,50 @@ impl Api {
             None => (None, None),
         };
 
-        Ok(json!({
-            "member": me,
-            "group": membership.group_id(),
-            // Derived, not configured — the log decides who votes.
-            "core": membership.is_core(&me),
-            "members": membership.len(),
-            "core_group": membership.core().keys().collect::<Vec<_>>(),
-            // The log index this membership last changed at: what a proposal is
-            // checked against, so a caller can see whether it is looking at a
-            // current view.
-            "changed_at": membership.changed_at(),
-            "raft": raft,
-            "leader": leader,
-            // How far a follower has read the log. Null on a voter, which gets
-            // the log pushed to it rather than fetching it.
-            "followed_upto": (!self.node.is_core()).then(|| self.node.followed_upto()),
-            // A count, not a listing. Status is a summary and every other field
-            // in it is one line; `group.pending` is where the detail lives.
-            "pending": membership.pending().count(),
-            // Fixed at founding, so null until there is a group.
-            "settings": membership.group_id().map(|_| membership.settings()),
-            "protocol": membership.group_id().map(|_| protocol(&membership)),
-            // Null while this node follows the log; why it stopped once the
-            // group speaks a protocol this build does not (5d-8).
-            "upgrade_required": self.node.upgrade_required(),
-            // Null until custody has been computed.
-            "custody": self.custody.status(),
-            "pins": *self.pins.borrow(),
-            "repairs": self.repairs.counts(),
-            "checks": checks_block(self.checks.status()),
-            "storage": storage,
-            "sync": sync_block(&self.catalogue.sync_status().borrow()),
-            "beats_dropped": self.availability.beats_dropped(),
-            "read_model": read_model_block(self.projection.status()),
-        }))
+        Ok(NodeStatus {
+            member: me,
+            group: membership.group_id(),
+            core: membership.is_core(&me),
+            members: membership.len(),
+            core_group: membership.core().keys().copied().collect(),
+            changed_at: membership.changed_at(),
+            raft,
+            leader,
+            followed_upto: (!self.node.is_core()).then(|| self.node.followed_upto()),
+            pending: membership.pending().count(),
+            settings: membership.group_id().map(|_| membership.settings().clone()),
+            protocol: membership
+                .group_id()
+                .map(|_| ProtocolStatus::of(&membership)),
+            upgrade_required: self.node.upgrade_required(),
+            custody: self.custody.status(),
+            pins: *self.pins.borrow(),
+            repairs: self.repairs.counts(),
+            checks: self.checks.status().into(),
+            storage,
+            sync: SyncStatus::from(&*self.catalogue.sync_status().borrow()),
+            beats_dropped: self.availability.beats_dropped(),
+            read_model: self.projection.status(),
+        })
     }
 
     /// The bytes this node keeps, by reason, against its storage limit.
-    async fn storage(&self) -> Result<Value, Error> {
+    async fn storage(&self) -> Result<StorageStatus, Error> {
         let usage = self.blobs.usage().await?;
         let unpublished_own_items = self.recheck_unpublished_own().await;
-        Ok(json!({
-            "limit_bytes": self.storage.limit(),
-            // `null` until the node's first count of them is done (6g-8b1).
-            "own_bytes": usage.map(|usage| usage.own_bytes),
-            "custody_bytes": usage.map(|usage| usage.custody_bytes),
-            "emergency_bytes": usage.map(|usage| usage.emergency_bytes),
-            "cache_bytes": usage.map(|usage| usage.cache_bytes),
-            // What is not cache over the limit on its own: nothing left to evict.
-            "mandatory_over_limit": usage.is_some_and(|usage| self
-                .storage
-                .limit()
-                .is_some_and(|limit| usage.mandatory_bytes() > limit.get())),
-            "last_collection_at": self.collections.borrow().map(micros_since_epoch),
-            // Kept, not let go of; one the catalogue gains since is not counted.
-            // `null` until the catalogue has been checked for them (6g-8f).
-            "unpublished_own_items": unpublished_own_items,
-        }))
+        let limit = self.storage.limit();
+        Ok(StorageStatus {
+            limit_bytes: limit,
+            own_bytes: usage.map(|usage| usage.own_bytes),
+            custody_bytes: usage.map(|usage| usage.custody_bytes),
+            emergency_bytes: usage.map(|usage| usage.emergency_bytes),
+            cache_bytes: usage.map(|usage| usage.cache_bytes),
+            mandatory_over_limit: usage
+                .zip(limit)
+                .is_some_and(|(usage, limit)| usage.mandatory_bytes() > limit.get()),
+            last_collection_at: self.collections.borrow().map(micros_since_epoch),
+            unpublished_own_items,
+        })
     }
 
     /// `group.ticket` — directions for somebody who has been admitted (§4.3).
@@ -1767,45 +1750,6 @@ impl Api {
     }
 }
 
-/// `node.status`'s group protocol (5d-7): the group's, the newest this build
-/// speaks, and the core members that do not speak the next one yet — what
-/// `group.raise_protocol` waits for.
-fn protocol(membership: &MembershipState) -> Value {
-    let next = membership.protocol() + 1;
-    json!({
-        "group": membership.protocol(),
-        "supported": PROTOCOL_MAX,
-        "core_not_speaking_next": membership.core_not_speaking(next).collect::<Vec<_>>(),
-    })
-}
-
-/// `node.status`'s view of the catalogue's swarm (C14): who this node is a
-/// gossip neighbour of, and how its last sync round with each peer went.
-///
-/// Times in microseconds since the epoch, like `last_modified`. A clock that
-/// reads before 1970 gives 0 rather than an error: it is a display, and the
-/// rest of the status is worth more than refusing over it.
-fn sync_block(sync: &SyncState) -> Value {
-    let last_sync: Vec<Value> = sync
-        .last_sync
-        .iter()
-        .map(|(member, last)| {
-            let finished = micros_since_epoch(last.finished);
-            json!({ "member": member, "finished": finished, "ok": last.ok })
-        })
-        .collect();
-    json!({ "neighbours": sync.neighbours, "last_sync": last_sync })
-}
-
-/// How far the checks of kept copies have got: when the pass under way began
-/// and when the last whole one ended, each null until there is one.
-fn checks_block(status: CheckStatus) -> Value {
-    json!({
-        "pass_started_at": status.pass_started.map(micros_since_epoch),
-        "last_pass_finished_at": status.last_pass_finished.map(micros_since_epoch),
-    })
-}
-
 /// One bookmark as `library.item` and `community.bookmarks` give it.
 fn bookmark_json(stored: &StoredBookmark) -> Value {
     json!({
@@ -1937,15 +1881,6 @@ fn files_or_uploads<'a>(
             "library.add takes files or uploads, not both",
         )),
     }
-}
-
-/// Status's `read_model`: whether its projection stopped, and how many
-/// items did not project (6g-3).
-fn read_model_block(status: ReadModelStatus) -> Value {
-    json!({
-        "stopped": status.stopped,
-        "items_not_projected": status.items_not_projected,
-    })
 }
 
 /// The files of `item_id` a download asks for, by name: the one `file`
@@ -2492,9 +2427,14 @@ fn parse<T: for<'de> Deserialize<'de>>(params: Option<Value>) -> Result<T, Error
         .map_err(|error| Error::invalid_params_because(&error))
 }
 
+/// A method's answer, as the JSON a caller gets.
+fn answer(answer: impl Serialize) -> Result<Value, Error> {
+    serde_json::to_value(answer).map_err(|error| Error::failed_because(&error))
+}
+
 #[cfg(test)]
 mod tests {
-    use std::{net::SocketAddr, time::Duration};
+    use std::net::SocketAddr;
 
     use distlib_consensus::{SignedEvent, Timestamp};
     use distlib_core::GroupSettings;
@@ -2513,27 +2453,6 @@ mod tests {
         unpublished.found(BTreeSet::from([item(1), item(2)]));
         unpublished.forget(&BTreeSet::from([item(1), item(3)]));
         assert_eq!(unpublished.items(), Some(BTreeSet::from([item(2)])));
-    }
-
-    #[test]
-    fn the_checks_block_has_its_golden_encoding() {
-        let at = |micros| SystemTime::UNIX_EPOCH + Duration::from_micros(micros);
-        let status = CheckStatus {
-            pass_started: Some(at(1_700_000_000_000_000)),
-            last_pass_finished: None,
-        };
-        assert_eq!(
-            checks_block(status).to_string(),
-            r#"{"last_pass_finished_at":null,"pass_started_at":1700000000000000}"#
-        );
-        let status = CheckStatus {
-            last_pass_finished: Some(at(1_600_000_000_000_000)),
-            ..status
-        };
-        assert_eq!(
-            checks_block(status).to_string(),
-            r#"{"last_pass_finished_at":1600000000000000,"pass_started_at":1700000000000000}"#
-        );
     }
 
     /// A group founded by `founders`: each a key, a display name and an

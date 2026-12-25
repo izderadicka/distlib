@@ -11,10 +11,12 @@ use std::{
 use anyhow::{Context, Result, bail};
 use distlib_api::{
     Api, Client, ClientError, Server,
+    answers::{ChecksStatus, NodeStatus, ProtocolStatus, StorageStatus},
     tasks::{Downloaded, Outcome, Source},
 };
 use distlib_consensus::{
     MemberProfile, MemberRecord, MembershipNode, MembershipState, RaftStopped, StateMachineStore,
+    UpgradeRequired,
 };
 use distlib_core::{
     BookmarkId, Config, CoreMember, DataDir, GroupSettings, ItemId, MemberId, NodeAddr, RelayMode,
@@ -22,12 +24,14 @@ use distlib_core::{
     identity::{create_secret_key, load_or_create_secret_key, load_secret_key, member_id},
     token,
 };
-use distlib_custody::MemberCoverage;
+use distlib_custody::{CustodyStatus, MemberCoverage, PinCounts, RepairCounts};
 use distlib_net::{AllowlistHooks, allowlist, build_endpoint, ping};
+use distlib_store::ReadModelStatus;
 
 use crate::{Runtime, StoreFailed, cli::Kind};
 use iroh::{Endpoint, EndpointAddr, RelayUrl, SecretKey, TransportAddr, Watcher as _};
 use secrecy::ExposeSecret as _;
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 /// How long `status --online`, and founding, wait to reach a relay before
@@ -476,10 +480,10 @@ fn api(paths: &Paths, config: &Config) -> Result<Client> {
 }
 
 /// Calls `method` on this node, turning the failures into advice.
-async fn ask(paths: &Paths, method: &str, params: Value) -> Result<Value> {
+async fn ask<T: DeserializeOwned>(paths: &Paths, method: &str, params: Value) -> Result<T> {
     let config = load_config(&paths.config_file)?;
     api(paths, &config)?
-        .call(method, params)
+        .ask(method, params)
         .await
         .map_err(advice)
 }
@@ -501,7 +505,7 @@ pub async fn admit(paths: &Paths, member: MemberId, name: Option<String>) -> Res
         Some(name) => json!({ "member": member, "name": name }),
         None => json!({ "member": member }),
     };
-    let answer = ask(paths, "group.propose_add", params).await?;
+    let answer: Value = ask(paths, "group.propose_add", params).await?;
     println!("{}", report("admitted", &member.to_string(), &answer));
     Ok(())
 }
@@ -513,7 +517,7 @@ pub async fn expel(
     reason: Option<String>,
     with_evidence: bool,
 ) -> Result<()> {
-    let answer = ask(
+    let answer: Value = ask(
         paths,
         "group.propose_expel",
         json!({ "member": member, "reason": reason, "with_evidence": with_evidence }),
@@ -557,8 +561,8 @@ fn report(done: &str, subject: &str, answer: &Value) -> String {
 
 /// `distlib pending`
 pub async fn pending(paths: &Paths) -> Result<()> {
-    let answer = ask(paths, "group.pending", Value::Null).await?;
-    let names = MemberNames::of(&ask(paths, "group.members", Value::Null).await?);
+    let answer: Value = ask(paths, "group.pending", Value::Null).await?;
+    let names = MemberNames::of(&ask::<Value>(paths, "group.members", Value::Null).await?);
     let proposals = answer["pending"].as_array().map_or(&[][..], |v| v);
 
     if proposals.is_empty() {
@@ -600,7 +604,7 @@ pub async fn pending(paths: &Paths) -> Result<()> {
 
 /// `distlib approve`
 pub async fn approve(paths: &Paths, proposal: u64) -> Result<()> {
-    let answer = ask(paths, "group.approve", json!({ "proposal": proposal })).await?;
+    let answer: Value = ask(paths, "group.approve", json!({ "proposal": proposal })).await?;
     // Reported on the *proposal*, not on the approval. The approval always
     // commits — it is not itself a proposal — so saying "approved" and stopping
     // would tell an operator a change had happened when it may still be one
@@ -623,7 +627,7 @@ pub async fn approve(paths: &Paths, proposal: u64) -> Result<()> {
 
 /// `distlib withdraw`
 pub async fn withdraw(paths: &Paths, proposal: u64) -> Result<()> {
-    ask(paths, "group.withdraw", json!({ "proposal": proposal })).await?;
+    ask::<Value>(paths, "group.withdraw", json!({ "proposal": proposal })).await?;
     println!("withdrew    {proposal}");
     Ok(())
 }
@@ -653,7 +657,7 @@ pub async fn core_set(
         relay,
         direct: addrs.iter().copied().collect(),
     };
-    let answer = ask(
+    let answer: Value = ask(
         paths,
         "group.propose_core",
         json!({ "change": "set", "member": member, "addr": addr }),
@@ -673,7 +677,7 @@ pub async fn core_set(
 
 /// `distlib core remove`
 pub async fn core_remove(paths: &Paths, member: MemberId) -> Result<()> {
-    let answer = ask(
+    let answer: Value = ask(
         paths,
         "group.propose_core",
         json!({ "change": "remove", "member": member }),
@@ -697,7 +701,7 @@ fn where_it_is(addr: &NodeAddr) -> String {
 
 /// `distlib pledge`
 pub async fn pledge(paths: &Paths, bytes: u64) -> Result<()> {
-    let answer = ask(paths, "group.pledge_set", json!({ "bytes": bytes })).await?;
+    let answer: Value = ask(paths, "group.pledge_set", json!({ "bytes": bytes })).await?;
     println!("pledged     {bytes} bytes");
     print_under_pledged(&answer["under_pledged"]);
     if let Some(warning) = weighs_nothing_warning(bytes, &answer["weight_bytes"]) {
@@ -718,7 +722,7 @@ fn weighs_nothing_warning(bytes: u64, weight_bytes: &Value) -> Option<String> {
 
 /// `distlib raise-protocol`
 pub async fn raise_protocol(paths: &Paths) -> Result<()> {
-    let answer = ask(paths, "group.raise_protocol", Value::Null).await?;
+    let answer: Value = ask(paths, "group.raise_protocol", Value::Null).await?;
     let to = answer["to"].as_u64().unwrap_or(0);
     println!(
         "{}",
@@ -749,7 +753,7 @@ fn under_pledged_warning(under_pledged: &Value) -> Option<String> {
 /// `distlib admin reindex`: fails, after naming them, when any item did not
 /// project (6g-3).
 pub async fn reindex(paths: &Paths) -> Result<()> {
-    let answer = ask(paths, "admin.reindex", Value::Null).await?;
+    let answer: Value = ask(paths, "admin.reindex", Value::Null).await?;
     let not_projected = answer["not_projected"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
@@ -768,7 +772,7 @@ pub async fn reindex(paths: &Paths) -> Result<()> {
 
 /// `distlib search`
 pub async fn search(paths: &Paths, query: &str, limit: usize) -> Result<()> {
-    let answer = ask(
+    let answer: Value = ask(
         paths,
         "library.search",
         json!({ "query": query, "limit": limit }),
@@ -797,8 +801,8 @@ pub async fn search(paths: &Paths, query: &str, limit: usize) -> Result<()> {
 
 /// `distlib item`
 pub async fn item(paths: &Paths, item_id: ItemId) -> Result<()> {
-    let answer = ask(paths, "library.item", json!({ "item_id": item_id })).await?;
-    let names = MemberNames::of(&ask(paths, "group.members", Value::Null).await?);
+    let answer: Value = ask(paths, "library.item", json!({ "item_id": item_id })).await?;
+    let names = MemberNames::of(&ask::<Value>(paths, "group.members", Value::Null).await?);
     print_item_description(item_id, &answer, &names);
     print_ratings_reviews_and_bookmarks(&answer, &names);
     print_item_availability(&answer["availability"], &names);
@@ -954,7 +958,7 @@ fn print_item_files(files: &Value) {
 
 /// `distlib rate`. `None` clears this member's rating.
 pub async fn rate(paths: &Paths, item_id: ItemId, rating: Option<u8>) -> Result<()> {
-    ask(
+    ask::<Value>(
         paths,
         "community.rate",
         json!({ "item_id": item_id, "rating": rating }),
@@ -969,7 +973,7 @@ pub async fn rate(paths: &Paths, item_id: ItemId, rating: Option<u8>) -> Result<
 
 /// `distlib review`. `None` clears this member's review.
 pub async fn review(paths: &Paths, item_id: ItemId, text: Option<String>) -> Result<()> {
-    ask(
+    ask::<Value>(
         paths,
         "community.review",
         json!({ "item_id": item_id, "review": &text }),
@@ -991,7 +995,7 @@ pub async fn bookmark(
     position: String,
     note: String,
 ) -> Result<()> {
-    let answer = ask(
+    let answer: Value = ask(
         paths,
         "community.bookmark",
         json!({ "item_id": item_id, "bookmark_id": edit, "position": position, "note": note }),
@@ -1011,7 +1015,7 @@ pub async fn delete_bookmark(
     item_id: ItemId,
     bookmark_id: BookmarkId,
 ) -> Result<()> {
-    ask(
+    ask::<Value>(
         paths,
         "community.bookmark_delete",
         json!({ "item_id": item_id, "bookmark_id": bookmark_id }),
@@ -1034,7 +1038,7 @@ pub async fn bookmarks(
     } else {
         member
     };
-    let answer = ask(
+    let answer: Value = ask(
         paths,
         "community.bookmarks",
         json!({ "q": query, "member": member, "item_id": item }),
@@ -1074,7 +1078,7 @@ pub async fn wish_create(
     authors: Vec<String>,
     description: Option<String>,
 ) -> Result<()> {
-    let answer = ask(
+    let answer: Value = ask(
         paths,
         "community.wish_create",
         json!({
@@ -1099,7 +1103,7 @@ pub async fn wish_list(paths: &Paths, open: bool, fulfilled: bool) -> Result<()>
         (_, true) => Some("fulfilled"),
         _ => None,
     };
-    let answer = ask(paths, "community.wish_list", json!({ "status": status })).await?;
+    let answer: Value = ask(paths, "community.wish_list", json!({ "status": status })).await?;
     let wishes = answer["wishes"].as_array().map_or(&[][..], |v| v);
     if wishes.is_empty() {
         println!("no wishes");
@@ -1138,7 +1142,7 @@ pub async fn wish_list(paths: &Paths, open: bool, fulfilled: bool) -> Result<()>
 
 /// `distlib wish comment`. `None` clears this member's comment.
 pub async fn wish_comment(paths: &Paths, wish_id: WishId, text: Option<String>) -> Result<()> {
-    ask(
+    ask::<Value>(
         paths,
         "community.wish_comment",
         json!({ "wish_id": wish_id, "comment": &text }),
@@ -1153,7 +1157,7 @@ pub async fn wish_comment(paths: &Paths, wish_id: WishId, text: Option<String>) 
 
 /// `distlib wish fulfill`
 pub async fn wish_fulfill(paths: &Paths, wish_id: WishId, item_id: ItemId) -> Result<()> {
-    ask(
+    ask::<Value>(
         paths,
         "community.wish_fulfill",
         json!({ "wish_id": wish_id, "item_id": item_id }),
@@ -1206,7 +1210,7 @@ pub async fn add(paths: &Paths, args: AddArgs) -> Result<()> {
         .series
         .map(|name| json!({ "name": name, "index": args.series_index }));
 
-    let answer = ask(
+    let answer: Value = ask(
         paths,
         "library.add",
         json!({
@@ -1336,7 +1340,7 @@ fn join_strings(values: &[Value]) -> String {
 
 /// `distlib ticket`
 pub async fn ticket(paths: &Paths) -> Result<()> {
-    let answer = ask(paths, "group.ticket", Value::Null).await?;
+    let answer: Value = ask(paths, "group.ticket", Value::Null).await?;
     let ticket = answer["ticket"]
         .as_str()
         .context("the api did not return a ticket")?;
@@ -1484,67 +1488,55 @@ pub async fn members(paths: &Paths) -> Result<()> {
 }
 
 /// What a running node says about itself.
-fn print_live_status(live: &Value) {
+fn print_live_status(live: &NodeStatus) {
     // First, so it is not lost among the lines that look healthy.
-    if let Some(warning) = upgrade_required_warning(&live["upgrade_required"]) {
-        println!("{warning}");
+    if let Some(upgrade_required) = live.upgrade_required {
+        println!("{}", upgrade_required_warning(upgrade_required));
     }
-    match live["group"].as_str() {
+    match live.group {
         Some(group) => println!("group       {group}"),
         None => println!("group       none yet"),
     }
     println!(
         "members     {} ({} core)",
-        live["members"].as_u64().unwrap_or(0),
-        live["core_group"].as_array().map_or(0, Vec::len)
+        live.members,
+        live.core_group.len()
     );
     println!(
         "role        {}",
-        if live["core"].as_bool().unwrap_or(false) {
-            "core member"
-        } else {
-            "member"
-        }
+        if live.core { "core member" } else { "member" }
     );
-    // Only a running node has these, which is the reason to have asked it. A
-    // follower has no Raft state to report — it does not vote — so it says how
-    // far it has read instead of pretending to a term it has no part in.
-    match live["raft"].as_str() {
+    // Only a voter has a Raft role; a follower says how far it has read.
+    match live.raft {
         Some(state) => {
-            println!("Raft role   {state}");
-            if let Some(leader) = live["leader"].as_str() {
+            println!("Raft role   {state:?}");
+            if let Some(leader) = live.leader {
                 println!("Raft leader {leader}");
             }
         }
         None => println!(
             "follows     the log to index {}",
-            live["followed_upto"].as_u64().unwrap_or(0)
+            live.followed_upto.unwrap_or(0)
         ),
     }
-    // Only when there is something, so a group with nothing under discussion
-    // does not carry a line saying so.
-    match live["pending"].as_u64().unwrap_or(0) {
-        0 => {}
-        pending => println!("pending     {pending} awaiting approval — see `distlib pending`"),
+    if live.pending > 0 {
+        println!(
+            "pending     {} awaiting approval — see `distlib pending`",
+            live.pending
+        );
     }
-    if let Some(lines) = settings_lines(&live["settings"]) {
-        println!("{lines}");
-    }
-    if let Some(lines) = protocol_lines(&live["protocol"]) {
-        println!("{lines}");
-    }
-    print_custody(&live["custody"]);
-    if let Some(lines) = pins_lines(&live["pins"]) {
-        println!("{lines}");
-    }
-    if let Some(lines) = repairs_lines(&live["repairs"]) {
-        println!("{lines}");
-    }
-    if let Some(line) = checks_line(&live["checks"], SystemTime::now()) {
-        println!("{line}");
-    }
-    print_storage(&live["storage"]);
-    if let Some(line) = read_model_line(&live["read_model"]) {
+    let lines = [
+        live.settings.as_ref().and_then(settings_lines),
+        live.protocol.as_ref().map(protocol_lines),
+        live.custody.as_ref().map(custody_line),
+        pins_lines(live.pins),
+        repairs_lines(live.repairs),
+        checks_line(live.checks, SystemTime::now()),
+        Some(storage_line(&live.storage)),
+        unpublished_own_warning(live.storage.unpublished_own_items.unwrap_or(0)),
+        read_model_line(live.read_model),
+    ];
+    for line in lines.into_iter().flatten() {
         println!("{line}");
     }
     println!("node        running");
@@ -1564,10 +1556,7 @@ fn print_stored_status(paths: &Paths, me: MemberId) {
                     "not a member of this group"
                 };
                 println!("role        {role}");
-                if let Some(lines) = serde_json::to_value(membership.settings())
-                    .ok()
-                    .and_then(|settings| settings_lines(&settings))
-                {
+                if let Some(lines) = settings_lines(membership.settings()) {
                     println!("{lines}");
                 }
             } else {
@@ -1607,7 +1596,7 @@ struct Listed {
 
 /// The membership as the running node has it.
 async fn live_members(paths: &Paths) -> Result<Listing> {
-    let answer = ask(paths, "group.members", Value::Null).await?;
+    let answer: Value = ask(paths, "group.members", Value::Null).await?;
     let members = answer["members"]
         .as_array()
         .context("the api did not return a member list")?
@@ -1702,7 +1691,7 @@ pub async fn status(paths: &Paths, online: bool) -> Result<()> {
     // The running node knows more than its database does — it can say which
     // Raft state it is in and who the leader is — so ask it first and read the
     // files only when nothing answers.
-    match ask(paths, "node.status", Value::Null).await {
+    match ask::<NodeStatus>(paths, "node.status", Value::Null).await {
         Ok(live) => print_live_status(&live),
         Err(error) => {
             tracing::debug!(?error, "the api did not answer; reading the database");
@@ -2030,57 +2019,60 @@ fn print_group(membership: &MembershipState) -> bool {
 }
 
 /// The group protocol (5d-7), and, once this build speaks a newer one, what
-/// raising to it waits for. `None` before there is a group.
-fn protocol_lines(protocol: &Value) -> Option<String> {
-    let group = protocol["group"].as_u64()?;
-    let supported = protocol["supported"].as_u64()?;
+/// raising to it waits for.
+fn protocol_lines(protocol: &ProtocolStatus) -> String {
+    let ProtocolStatus {
+        group,
+        supported,
+        core_not_speaking_next: waiting,
+    } = protocol;
     if supported <= group {
-        return Some(format!("protocol    {group}"));
+        return format!("protocol    {group}");
     }
-    let waiting: Vec<String> = protocol["core_not_speaking_next"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(|member| member.chars().take(12).collect())
-        .collect();
     let next = group + 1;
     let raise = if waiting.is_empty() {
         format!("every core member speaks {next}: raise it with `distlib raise-protocol`")
     } else {
+        let waiting: Vec<String> = waiting
+            .iter()
+            .map(|member| member.to_string().chars().take(12).collect())
+            .collect();
         format!(
             "raising to {next} waits for core members {}",
             waiting.join(", ")
         )
     };
-    Some(format!(
-        "protocol    {group}; this node speaks up to {supported}\n            {raise}"
-    ))
+    format!("protocol    {group}; this node speaks up to {supported}\n            {raise}")
 }
 
-/// Why this node stopped following the log, once it has (5d-8).
-fn upgrade_required_warning(upgrade_required: &Value) -> Option<String> {
-    let at = upgrade_required["at"].as_u64()?;
-    let why = match upgrade_required["reason"].as_str() {
-        Some("protocol") => format!(
-            "the group speaks protocol {}, which this build does not",
-            upgrade_required["group"]
+/// Why this node stopped following the log (5d-8).
+fn upgrade_required_warning(upgrade_required: UpgradeRequired) -> String {
+    let (why, at) = match upgrade_required {
+        UpgradeRequired::Protocol { group, at } => (
+            format!("the group speaks protocol {group}, which this build does not"),
+            at,
         ),
-        Some("spoke_newer") => format!(
-            "this node said it speaks protocol {}, which this build does not: a newer build ran it before",
-            upgrade_required["protocol"]
+        UpgradeRequired::SpokeNewer { protocol, at } => (
+            format!(
+                "this node said it speaks protocol {protocol}, which this build does not: a newer build ran it before"
+            ),
+            at,
         ),
-        _ => "the core nodes send log entries this build cannot read".to_owned(),
+        UpgradeRequired::Undecodable { at } => (
+            "the core nodes send log entries this build cannot read".to_owned(),
+            at,
+        ),
     };
-    Some(format!(
+    format!(
         "UPGRADE REQUIRED: {why}.\n            \
          This node stopped following the log at index {at}; upgrade distlib to resume."
-    ))
+    )
 }
 
 /// The group's settings, one `key = value` line each, as `[group]` spells
-/// them. None before the group is founded.
-fn settings_lines(settings: &Value) -> Option<String> {
+/// them.
+fn settings_lines(settings: &impl Serialize) -> Option<String> {
+    let settings = serde_json::to_value(settings).ok()?;
     let lines: Vec<String> = settings
         .as_object()?
         .iter()
@@ -2093,54 +2085,48 @@ fn settings_lines(settings: &Value) -> Option<String> {
     Some(lines.join("\n"))
 }
 
-/// This node's custody and the group's load, once computed.
-fn print_custody(custody: &Value) {
-    if custody.is_null() {
-        return;
-    }
-    let load = custody["load_factor"].as_f64().map_or_else(
+/// This node's custody and the group's load.
+fn custody_line(custody: &CustodyStatus) -> String {
+    let load = custody.load_factor.map_or_else(
         || "none".to_owned(),
         |load| format!("{:.0} %", load * 100.0),
     );
-    println!(
+    format!(
         "custody     {} items, {} bytes{}; group load {load}",
-        custody["items"],
-        custody["bytes"],
+        custody.items,
+        custody.bytes,
         past_the_pledge(custody)
-    );
+    )
 }
 
 /// Custody past this node's pledge, which it keeps all the same, as a
 /// clause: none while custody fits.
-fn past_the_pledge(custody: &Value) -> String {
-    let pledge = custody["pledge_bytes"].as_u64().unwrap_or(0);
-    if custody["bytes"].as_u64().unwrap_or(0) <= pledge {
+fn past_the_pledge(custody: &CustodyStatus) -> String {
+    if custody.bytes <= custody.pledge_bytes {
         return String::new();
     }
-    format!(", past the pledge of {pledge} bytes")
+    format!(", past the pledge of {} bytes", custody.pledge_bytes)
 }
 
 /// Where the items this node keeps stand, and a warning if custody waits for
 /// room. None while it keeps nothing.
-fn pins_lines(pins: &Value) -> Option<String> {
-    let count = |state: &str| pins[state].as_u64().unwrap_or(0);
-    let states = [
-        "kept",
-        "fetching",
-        "queued",
-        "failed",
-        "waiting_for_room",
-        "releasing",
-    ];
-    if states.iter().all(|state| count(state) == 0) {
+fn pins_lines(pins: PinCounts) -> Option<String> {
+    if pins == PinCounts::default() {
         return None;
     }
-    let counts: Vec<String> = states
-        .iter()
-        .map(|state| format!("{} {}", count(state), state.replace('_', " ")))
-        .collect();
-    let line = format!("pins        {}", counts.join(", "));
-    Some(match waiting_for_room_warning(count("waiting_for_room")) {
+    let PinCounts {
+        queued,
+        fetching,
+        failed,
+        waiting_for_room,
+        kept,
+        releasing,
+    } = pins;
+    let line = format!(
+        "pins        {kept} kept, {fetching} fetching, {queued} queued, {failed} failed, \
+         {waiting_for_room} waiting for room, {releasing} releasing"
+    );
+    Some(match waiting_for_room_warning(waiting_for_room) {
         Some(warning) => format!("{line}\n{warning}"),
         None => line,
     })
@@ -2148,12 +2134,11 @@ fn pins_lines(pins: &Value) -> Option<String> {
 
 /// Damaged copies found and put right, and a warning while any waits. None
 /// before any was found.
-fn repairs_lines(repairs: &Value) -> Option<String> {
-    let damaged = repairs["damaged"].as_u64().unwrap_or(0);
-    let repaired = repairs["repaired"].as_u64().unwrap_or(0);
-    if damaged == 0 && repaired == 0 {
+fn repairs_lines(repairs: RepairCounts) -> Option<String> {
+    if repairs == RepairCounts::default() {
         return None;
     }
+    let RepairCounts { damaged, repaired } = repairs;
     let line = format!("repairs     {damaged} damaged, {repaired} repaired");
     Some(if damaged > 0 {
         format!(
@@ -2167,14 +2152,14 @@ fn repairs_lines(repairs: &Value) -> Option<String> {
 
 /// A warning when the read model is behind the catalogue: its projection
 /// stopped, or items did not project (6g-3). None while it is in step.
-fn read_model_line(read_model: &Value) -> Option<String> {
-    if read_model["stopped"].as_bool().unwrap_or(false) {
+fn read_model_line(read_model: ReadModelStatus) -> Option<String> {
+    if read_model.stopped {
         return Some(
             "WARNING     the read model stopped following the catalogue; restart the node"
                 .to_owned(),
         );
     }
-    match read_model["items_not_projected"].as_u64().unwrap_or(0) {
+    match read_model.items_not_projected {
         0 => None,
         items => Some(format!(
             "WARNING     {items} item(s) did not project into the read model; the node's log \
@@ -2185,17 +2170,15 @@ fn read_model_line(read_model: &Value) -> Option<String> {
 
 /// How long ago the last whole pass of the checks of kept copies ended, and
 /// the one under way began. None before the first began.
-fn checks_line(checks: &Value, now: SystemTime) -> Option<String> {
-    let ago = |field: &str| {
-        checks[field].as_u64().map(|micros| {
-            let at = UNIX_EPOCH + Duration::from_micros(micros);
-            now.duration_since(at).unwrap_or_default().as_secs()
-        })
+fn checks_line(checks: ChecksStatus, now: SystemTime) -> Option<String> {
+    let seconds_ago = |micros| {
+        let at = UNIX_EPOCH + Duration::from_micros(micros);
+        now.duration_since(at).unwrap_or_default().as_secs()
     };
-    let started = ago("pass_started_at")?;
-    let finished = ago("last_pass_finished_at").map_or_else(
+    let started = seconds_ago(checks.pass_started_at?);
+    let finished = checks.last_pass_finished_at.map_or_else(
         || "none finished yet".to_owned(),
-        |secs| format!("last finished {secs} s ago"),
+        |micros| format!("last finished {} s ago", seconds_ago(micros)),
     );
     Some(format!(
         "checks      a pass began {started} s ago, {finished}"
@@ -2204,7 +2187,7 @@ fn checks_line(checks: &Value, now: SystemTime) -> Option<String> {
 
 /// The warning for custody that does not fit within the storage limit, if
 /// any waits.
-fn waiting_for_room_warning(waiting: u64) -> Option<String> {
+fn waiting_for_room_warning(waiting: usize) -> Option<String> {
     (waiting > 0).then(|| {
         format!(
             "WARNING     {waiting} items this node is custodian of wait for room within the \
@@ -2213,42 +2196,37 @@ fn waiting_for_room_warning(waiting: u64) -> Option<String> {
     })
 }
 
-/// The bytes this node keeps, by reason, and its limit if it has one.
-fn print_storage(storage: &Value) {
-    println!("{}", storage_line(storage));
-    if let Some(warning) =
-        unpublished_own_warning(storage["unpublished_own_items"].as_u64().unwrap_or(0))
-    {
-        println!("{warning}");
-    }
-}
-
-/// The bytes this node keeps, or that they are still being counted, as they
-/// are for a while after a start.
-fn storage_line(storage: &Value) -> String {
-    let limit = storage["limit_bytes"]
-        .as_u64()
+/// The bytes this node keeps, by reason, or that they are still being
+/// counted, as they are for a while after a start; and its limit if it has
+/// one.
+fn storage_line(storage: &StorageStatus) -> String {
+    let limit = storage
+        .limit_bytes
         .map_or_else(|| "no limit".to_owned(), |limit| format!("limit {limit}"));
-    if storage["own_bytes"].is_null() {
+    let StorageStatus {
+        own_bytes: Some(own),
+        custody_bytes: Some(custody),
+        emergency_bytes: Some(emergency),
+        cache_bytes: Some(cache),
+        ..
+    } = storage
+    else {
         return format!("storage     counting…; {limit}");
-    }
-    let over = if storage["mandatory_over_limit"].as_bool().unwrap_or(false) {
+    };
+    let over = if storage.mandatory_over_limit {
         " — what is not cache is over the limit on its own"
     } else {
         ""
     };
     format!(
-        "storage     {} own, {} custody, {} emergency, {} cache bytes; {limit}{over}",
-        storage["own_bytes"],
-        storage["custody_bytes"],
-        storage["emergency_bytes"],
-        storage["cache_bytes"]
+        "storage     {own} own, {custody} custody, {emergency} emergency, {cache} cache bytes; \
+         {limit}{over}"
     )
 }
 
 /// The warning for own items the catalogue lacks, whose files are kept, if
 /// there are any (#225).
-fn unpublished_own_warning(items: u64) -> Option<String> {
+fn unpublished_own_warning(items: usize) -> Option<String> {
     (items > 0).then(|| {
         format!(
             "WARNING     {items} own items the catalogue lacks keep their files: an add that \
@@ -2316,6 +2294,8 @@ fn display_path(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU64;
+
     use super::*;
 
     #[test]
@@ -2348,54 +2328,45 @@ mod tests {
 
     #[test]
     fn the_protocol_says_what_a_raise_waits_for_only_once_this_build_speaks_more() {
-        let protocol = |supported, waiting: &[&str]| {
-            protocol_lines(&json!({
-                "group": 1,
-                "supported": supported,
-                "core_not_speaking_next": waiting,
-            }))
+        let protocol = |supported, waiting: &[MemberId]| {
+            protocol_lines(&ProtocolStatus {
+                group: 1,
+                supported,
+                core_not_speaking_next: waiting.to_vec(),
+            })
         };
-        let carol = "c".repeat(64);
+        let carol = an_id(3);
+        let short_id: String = carol.to_string().chars().take(12).collect();
 
-        assert_eq!(protocol(1, &[&carol]).as_deref(), Some("protocol    1"));
+        assert_eq!(protocol(1, &[carol]), "protocol    1");
         assert_eq!(
-            protocol(2, &[&carol]).as_deref(),
-            Some(
+            protocol(2, &[carol]),
+            format!(
                 "protocol    1; this node speaks up to 2\n            \
-                 raising to 2 waits for core members cccccccccccc"
+                 raising to 2 waits for core members {short_id}"
             )
         );
         assert_eq!(
-            protocol(2, &[]).as_deref(),
-            Some(
-                "protocol    1; this node speaks up to 2\n            \
-                 every core member speaks 2: raise it with `distlib raise-protocol`"
-            )
+            protocol(2, &[]),
+            "protocol    1; this node speaks up to 2\n            \
+             every core member speaks 2: raise it with `distlib raise-protocol`"
         );
-        assert_eq!(protocol_lines(&Value::Null), None, "no group yet");
     }
 
     #[test]
     fn upgrade_required_says_why_and_where_the_node_stopped() {
         assert_eq!(
-            upgrade_required_warning(&json!({ "reason": "protocol", "group": 2, "at": 7 }))
-                .as_deref(),
-            Some(
-                "UPGRADE REQUIRED: the group speaks protocol 2, which this build does not.\n            \
-                 This node stopped following the log at index 7; upgrade distlib to resume."
-            )
+            upgrade_required_warning(UpgradeRequired::Protocol { group: 2, at: 7 }),
+            "UPGRADE REQUIRED: the group speaks protocol 2, which this build does not.\n            \
+             This node stopped following the log at index 7; upgrade distlib to resume."
         );
-        let warning = upgrade_required_warning(&json!({ "reason": "undecodable", "at": 7 }))
-            .expect("an unreadable log warns");
+        let warning = upgrade_required_warning(UpgradeRequired::Undecodable { at: 7 });
         assert!(warning.contains("cannot read"), "{warning}");
-        let warning =
-            upgrade_required_warning(&json!({ "reason": "spoke_newer", "protocol": 2, "at": 7 }))
-                .expect("a rolled-back node warns");
+        let warning = upgrade_required_warning(UpgradeRequired::SpokeNewer { protocol: 2, at: 7 });
         assert!(
             warning.contains("this node said it speaks protocol 2"),
             "{warning}"
         );
-        assert_eq!(upgrade_required_warning(&Value::Null), None, "following");
     }
 
     #[test]
@@ -2407,18 +2378,19 @@ mod tests {
 
     #[test]
     fn storage_is_said_to_be_counted_until_it_is() {
-        let storage = |bytes: Value| {
-            storage_line(&json!({
-                "limit_bytes": 900,
-                "own_bytes": bytes,
-                "custody_bytes": bytes,
-                "emergency_bytes": bytes,
-                "cache_bytes": bytes,
-            }))
+        let storage = |bytes| {
+            storage_line(&StorageStatus {
+                limit_bytes: NonZeroU64::new(900),
+                own_bytes: bytes,
+                custody_bytes: bytes,
+                emergency_bytes: bytes,
+                cache_bytes: bytes,
+                ..StorageStatus::default()
+            })
         };
-        assert_eq!(storage(Value::Null), "storage     counting…; limit 900");
+        assert_eq!(storage(None), "storage     counting…; limit 900");
         assert_eq!(
-            storage(json!(7)),
+            storage(Some(7)),
             "storage     7 own, 7 custody, 7 emergency, 7 cache bytes; limit 900"
         );
     }
@@ -2432,27 +2404,37 @@ mod tests {
 
     #[test]
     fn pins_are_a_line_once_anything_is_kept_and_warn_when_custody_waits_for_room() {
-        assert_eq!(pins_lines(&json!({})), None);
+        assert_eq!(pins_lines(PinCounts::default()), None);
         assert_eq!(
-            pins_lines(&json!({ "kept": 3, "failed": 1 })).as_deref(),
+            pins_lines(PinCounts {
+                kept: 3,
+                failed: 1,
+                ..PinCounts::default()
+            })
+            .as_deref(),
             Some(
                 "pins        3 kept, 0 fetching, 0 queued, 1 failed, 0 waiting for room, \
                  0 releasing"
             )
         );
-        let waiting = pins_lines(&json!({ "waiting_for_room": 2 })).expect("two waiting");
+        let waiting = pins_lines(PinCounts {
+            waiting_for_room: 2,
+            ..PinCounts::default()
+        })
+        .expect("two waiting");
         let warning = waiting_for_room_warning(2).expect("two waiting warn");
         assert!(waiting.ends_with(&format!("\n{warning}")), "{waiting}");
     }
 
     #[test]
     fn repairs_are_a_line_once_any_was_found_and_warn_while_any_waits() {
-        assert_eq!(repairs_lines(&json!({ "damaged": 0, "repaired": 0 })), None);
+        let lines = |damaged, repaired| repairs_lines(RepairCounts { damaged, repaired });
+        assert_eq!(lines(0, 0), None);
         assert_eq!(
-            repairs_lines(&json!({ "damaged": 0, "repaired": 2 })).as_deref(),
+            lines(0, 2).as_deref(),
             Some("repairs     0 damaged, 2 repaired")
         );
-        let waiting = repairs_lines(&json!({ "damaged": 1, "repaired": 0 })).expect("one waits");
+        let waiting = lines(1, 0).expect("one waits");
         assert!(
             waiting.starts_with("repairs     1 damaged, 0 repaired\nWARNING     1 damaged"),
             "{waiting}"
@@ -2461,8 +2443,11 @@ mod tests {
 
     #[test]
     fn a_read_model_behind_the_catalogue_is_a_warning() {
-        let line = |stopped, items| {
-            read_model_line(&json!({ "stopped": stopped, "items_not_projected": items }))
+        let line = |stopped, items_not_projected| {
+            read_model_line(ReadModelStatus {
+                stopped,
+                items_not_projected,
+            })
         };
         assert_eq!(line(false, 0), None);
         assert!(
@@ -2480,18 +2465,21 @@ mod tests {
     #[test]
     fn checks_are_a_line_once_a_pass_began_saying_how_long_ago() {
         let now = UNIX_EPOCH + Duration::from_secs(1_000);
-        let micros = |secs: u64| secs * 1_000_000;
-        assert_eq!(checks_line(&json!({ "pass_started_at": null }), now), None);
+        let line = |started: Option<u64>, finished: Option<u64>| {
+            let micros = |secs| secs * 1_000_000;
+            let checks = ChecksStatus {
+                pass_started_at: started.map(micros),
+                last_pass_finished_at: finished.map(micros),
+            };
+            checks_line(checks, now)
+        };
+        assert_eq!(line(None, None), None);
         assert_eq!(
-            checks_line(&json!({ "pass_started_at": micros(990) }), now).as_deref(),
+            line(Some(990), None).as_deref(),
             Some("checks      a pass began 10 s ago, none finished yet")
         );
         assert_eq!(
-            checks_line(
-                &json!({ "pass_started_at": micros(990), "last_pass_finished_at": micros(900) }),
-                now
-            )
-            .as_deref(),
+            line(Some(990), Some(900)).as_deref(),
             Some("checks      a pass began 10 s ago, last finished 100 s ago")
         );
     }
@@ -2502,7 +2490,6 @@ mod tests {
             settings_lines(&json!({ "cap_bytes": 5, "replicas": 3 })).as_deref(),
             Some("settings    cap_bytes = 5\n            replicas = 3")
         );
-        assert_eq!(settings_lines(&Value::Null), None, "no group yet");
     }
 
     #[test]
@@ -2595,14 +2582,17 @@ mod tests {
 
     #[test]
     fn custody_past_the_pledge_is_a_clause_only_when_it_is_past() {
+        let custody = |bytes| CustodyStatus {
+            items: 1,
+            bytes,
+            pledge_bytes: 200,
+            load_factor: None,
+        };
         assert_eq!(
-            past_the_pledge(&json!({ "bytes": 300, "pledge_bytes": 200 })),
+            past_the_pledge(&custody(300)),
             ", past the pledge of 200 bytes"
         );
-        assert_eq!(
-            past_the_pledge(&json!({ "bytes": 200, "pledge_bytes": 200 })),
-            ""
-        );
+        assert_eq!(past_the_pledge(&custody(200)), "");
     }
 
     #[test]

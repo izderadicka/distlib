@@ -18,6 +18,7 @@ use hyper::{
 };
 use hyper_util::{client::legacy::Client as Hyper, rt::TokioExecutor};
 use secrecy::{ExposeSecret as _, SecretString};
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::{
@@ -123,10 +124,8 @@ impl Client {
 
     /// `library.task`, read as the type the node writes it as.
     pub async fn task(&self, task_id: TaskId) -> Result<TaskState, ClientError> {
-        let state = self
-            .call("library.task", json!({ "task_id": task_id }))
-            .await?;
-        serde_json::from_value(state).map_err(|error| ClientError::Malformed(error.to_string()))
+        self.ask("library.task", json!({ "task_id": task_id }))
+            .await
     }
 
     /// Waits for download `task_id` to end, and answers with how it ended.
@@ -189,7 +188,18 @@ impl Client {
         self.watch().await
     }
 
-    /// Calls `method` and returns its result.
+    /// Calls `method` and reads its result as the type the node writes it as:
+    /// see [`crate::answers`].
+    pub async fn ask<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<T, ClientError> {
+        let answer = self.call(method, params).await?;
+        serde_json::from_value(answer).map_err(|error| ClientError::Malformed(error.to_string()))
+    }
+
+    /// Calls `method` and returns its result as JSON.
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, ClientError> {
         let unreachable = |error: &dyn std::fmt::Display| self.unreachable(error);
 

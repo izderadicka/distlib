@@ -3,11 +3,11 @@
 use std::collections::{HashMap, HashSet};
 
 use distlib_core::{CustodyGroup, CustodyItem, ItemId, MemberId};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 /// What `node.status` says about this node's custody.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CustodyStatus {
     /// How many items this node is custodian of.
     pub items: usize,

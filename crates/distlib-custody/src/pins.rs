@@ -15,7 +15,7 @@ use distlib_core::{ContentHash, CustodyGroup, Event, ItemId, KeepReason, MemberI
 use distlib_net::{Blobs, NetError};
 use distlib_store::StoreError;
 use distlib_sync::{Catalogue, SyncError, availability::ask_order};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::{
     sync::{
         Notify, OwnedSemaphorePermit, Semaphore,
@@ -59,7 +59,7 @@ pub struct PinSources {
 }
 
 /// How many items the pin manager has in each state, for `node.status`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinCounts {
     pub queued: usize,
     pub fetching: usize,
