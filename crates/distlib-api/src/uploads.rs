@@ -118,7 +118,8 @@ pub enum UploadError {
     Unknown(UploadId),
     #[error(transparent)]
     Storage(#[from] StorageError),
-    #[error("{}: {source}", path.display())]
+    /// Its cause, an [`io::Error`], says what went wrong.
+    #[error("{}", path.display())]
     Io { path: PathBuf, source: io::Error },
 }
 

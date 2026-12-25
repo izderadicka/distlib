@@ -10,6 +10,12 @@
 //! expected and is refused as an invalid request, which is the honest answer —
 //! better than accepting one and silently running only its first element.
 
+use distlib_consensus::{ConsensusError, node::NodeError};
+use distlib_core::{CoreError, with_causes};
+use distlib_custody::{ProbeError, StorageError};
+use distlib_net::NetError;
+use distlib_store::StoreError;
+use distlib_sync::SyncError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -102,11 +108,108 @@ impl Error {
         Self::new(-32000, message)
     }
 
+    /// The method failed because of `error`, whose causes the message names.
+    pub fn failed_because(error: &dyn std::error::Error) -> Self {
+        Self::failed(with_causes(error))
+    }
+
+    /// The params were wrong as `error` and its causes say.
+    pub fn invalid_params_because(error: &dyn std::error::Error) -> Self {
+        Self::invalid_params(with_causes(error))
+    }
+
     fn new(code: i32, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
             data: None,
         }
+    }
+}
+
+/// Too long a text, or a rating out of range, is the caller's mistake.
+impl From<CoreError> for Error {
+    fn from(error: CoreError) -> Self {
+        match error {
+            CoreError::TextTooLong { .. } | CoreError::InvalidRating { .. } => {
+                Self::invalid_params_because(&error)
+            }
+            other => Self::failed_because(&other),
+        }
+    }
+}
+
+impl From<ConsensusError> for Error {
+    fn from(error: ConsensusError) -> Self {
+        Self::failed_because(&error)
+    }
+}
+
+impl From<NodeError> for Error {
+    fn from(error: NodeError) -> Self {
+        Self::failed_because(&error)
+    }
+}
+
+/// A malformed query is the caller's mistake.
+impl From<StoreError> for Error {
+    fn from(error: StoreError) -> Self {
+        match error {
+            StoreError::Query { .. } => Self::invalid_params_because(&error),
+            other => Self::failed_because(&other),
+        }
+    }
+}
+
+/// So is a local file to add that cannot be read.
+impl From<SyncError> for Error {
+    fn from(error: SyncError) -> Self {
+        match error {
+            SyncError::LocalFile { .. } => Self::invalid_params_because(&error),
+            other => Self::failed_because(&other),
+        }
+    }
+}
+
+impl From<NetError> for Error {
+    fn from(error: NetError) -> Self {
+        Self::failed_because(&error)
+    }
+}
+
+impl From<StorageError> for Error {
+    fn from(error: StorageError) -> Self {
+        Self::failed_because(&error)
+    }
+}
+
+/// Asking a node to probe itself is the caller's mistake.
+impl From<ProbeError> for Error {
+    fn from(error: ProbeError) -> Self {
+        match error {
+            ProbeError::Itself => Self::invalid_params_because(&error),
+            other => Self::failed_because(&other),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failure_says_why() {
+        // What iroh-docs answers when a delete's timestamp is not the latest.
+        let refused = SyncError::Docs {
+            doing: "deleted from",
+            source: "A newer entry exists for either this entry's key or a prefix of the key."
+                .into(),
+        };
+
+        assert_eq!(
+            Error::from(refused).message,
+            "the catalogue could not be deleted from: \
+             A newer entry exists for either this entry's key or a prefix of the key."
+        );
     }
 }

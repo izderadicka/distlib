@@ -287,22 +287,22 @@ async fn upload(
             let (status, answer) = match error {
                 UploadError::TooLarge { .. } => (
                     StatusCode::PAYLOAD_TOO_LARGE,
-                    Error::invalid_params(error.to_string()),
+                    Error::invalid_params_because(&error),
                 ),
                 UploadError::Filename(_)
                 | UploadError::LongerThanDeclared { .. }
                 | UploadError::Broken(_)
                 | UploadError::Unknown(_) => (
                     StatusCode::BAD_REQUEST,
-                    Error::invalid_params(error.to_string()),
+                    Error::invalid_params_because(&error),
                 ),
                 UploadError::Storage(StorageError::NoSpace { .. }) => (
                     StatusCode::INSUFFICIENT_STORAGE,
-                    Error::failed(error.to_string()),
+                    Error::failed_because(&error),
                 ),
                 UploadError::Io { .. } | UploadError::Storage(_) => (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Error::failed(error.to_string()),
+                    Error::failed_because(&error),
                 ),
             };
             refused(status, answer)

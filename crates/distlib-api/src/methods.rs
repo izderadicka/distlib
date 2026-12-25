@@ -7,8 +7,6 @@
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashSet},
-    error::Error as _,
-    iter,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
     time::{SystemTime, UNIX_EPOCH},
@@ -24,13 +22,13 @@ use distlib_core::{
     Series, TaskId, Ticket, Wish, WishFields, WishId, WishStatus,
 };
 use distlib_custody::{
-    CheckStatus, Checks, Coverage, Custody, PinCounts, ProbeError, Probes, Repairs, Reservation,
-    Room, Storage, StorageError, Suspect, evidence_reason, suspects,
+    CheckStatus, Checks, Coverage, Custody, PinCounts, Probes, Repairs, Reservation, Room, Storage,
+    Suspect, evidence_reason, suspects,
 };
 use distlib_net::{Blobs, NetError, blobs::Probed};
 use distlib_store::{
-    BookmarkFilter, ProjectionHandle, ReadModelStatus, SearchIndex, Store, StoreError,
-    StoredBookmark, StoredItem,
+    BookmarkFilter, ProjectionHandle, ReadModelStatus, SearchIndex, Store, StoredBookmark,
+    StoredItem,
 };
 use distlib_sync::{Availability, Catalogue, ImportedFile, SyncError, SyncState};
 use iroh::SecretKey;
@@ -264,7 +262,7 @@ impl Api {
 
     /// The bytes this node keeps, by reason, against its storage limit.
     async fn storage(&self) -> Result<Value, Error> {
-        let usage = self.blobs.usage().await.map_err(net_error)?;
+        let usage = self.blobs.usage().await?;
         let unpublished_own_items = self.recheck_unpublished_own().await;
         Ok(json!({
             "limit_bytes": self.storage.limit(),
@@ -313,7 +311,7 @@ impl Api {
 
     /// `group.members` — the membership as this node has it.
     async fn members(&self) -> Result<Value, Error> {
-        let added = self.store.added_bytes().await.map_err(query_error)?;
+        let added = self.store.added_bytes().await?;
         let membership = self.node.membership();
         let red: HashSet<MemberId> = self
             .suspects_now(&membership)
@@ -355,7 +353,7 @@ impl Api {
         let failures = match self.catalogue.probe_failures().await {
             Ok(failures) => failures,
             Err(SyncError::NoGroupYet) => return Ok(Vec::new()),
-            Err(error) => return Err(sync_error(error)),
+            Err(error) => return Err(error.into()),
         };
         Ok(suspects(failures, membership, SystemTime::now()))
     }
@@ -372,8 +370,7 @@ impl Api {
                 let title = self
                     .store
                     .item(recorded.item)
-                    .await
-                    .map_err(query_error)?
+                    .await?
                     .and_then(|stored| stored.item.title);
                 failures.push(json!({
                     "prober": recorded.prober,
@@ -403,8 +400,7 @@ impl Api {
         let outcome = self
             .probes
             .check(params.member)
-            .await
-            .map_err(probe_error)?
+            .await?
             .map(|probed| match probed {
                 Probed::Passed => "passed",
                 Probed::Failed => "failed",
@@ -496,7 +492,7 @@ impl Api {
                 member,
                 protocol: to,
             };
-            return Err(Error::failed(refused.to_string()));
+            return Err(refused.into());
         }
         let mut answer = self.propose(MembershipEvent::ProtocolRaised { to }).await?;
         answer["to"] = json!(to);
@@ -653,7 +649,7 @@ impl Api {
         self.node
             .membership()
             .check_pledge(params.bytes)
-            .map_err(|error| Error::invalid_params(error.to_string()))?;
+            .map_err(|error| Error::invalid_params_because(&error))?;
         let requirement = Requirement {
             pledge_bytes: params.bytes,
             ..self
@@ -692,13 +688,12 @@ impl Api {
         let projected = self
             .store
             .projected(unprojected.keys().copied().collect())
-            .await
-            .map_err(query_error)?;
+            .await?;
         unprojected.retain(|item, _| !projected.contains(item));
         // Read after: an add projected between the two counts twice, which
         // asks too much for a moment rather than too little.
         let me = self.node.id();
-        let added = self.store.added_bytes().await.map_err(query_error)?;
+        let added = self.store.added_bytes().await?;
         let added = added
             .get(&me)
             .copied()
@@ -721,11 +716,7 @@ impl Api {
     /// wants to know it is done, not that it was queued, and which items did
     /// not project (6g-3).
     async fn reindex(&self) -> Result<Value, Error> {
-        let not_projected = self
-            .projection
-            .reindex()
-            .await
-            .map_err(|error| Error::failed(error.to_string()))?;
+        let not_projected = self.projection.reindex().await?;
         Ok(json!({ "not_projected": not_projected }))
     }
 
@@ -747,8 +738,7 @@ impl Api {
         let page = self
             .search
             .search_page(&params.query, params.offset, params.limit.min(MAX_PAGE))
-            .await
-            .map_err(query_error)?;
+            .await?;
 
         let seen = self.seen();
         let mut results = Vec::with_capacity(page.items.len());
@@ -757,12 +747,7 @@ impl Api {
             // every file row along with it would be a query this response
             // never uses the answer to — `library.item` is where a caller
             // reads those.
-            if let Some(stored) = self
-                .store
-                .item_fields(id)
-                .await
-                .map_err(|error| Error::failed(error.to_string()))?
-            {
+            if let Some(stored) = self.store.item_fields(id).await? {
                 results.push(hit(&stored, &seen));
             }
         }
@@ -781,8 +766,7 @@ impl Api {
         let page = self
             .store
             .page(params.offset, params.limit.min(MAX_PAGE))
-            .await
-            .map_err(|error| Error::failed(error.to_string()))?;
+            .await?;
         let seen = self.seen();
         let results: Vec<Value> = page.items.iter().map(|stored| hit(stored, &seen)).collect();
         Ok(json!({ "results": results, "total": page.total }))
@@ -797,8 +781,7 @@ impl Api {
         let stored = self
             .store
             .item(params.item_id)
-            .await
-            .map_err(|error| Error::failed(error.to_string()))?
+            .await?
             .ok_or_else(|| Error::failed(format!("no such item: {}", params.item_id)))?;
 
         let mut record = summary(&stored);
@@ -820,8 +803,7 @@ impl Api {
         record["bookmarks"] = self
             .store
             .bookmarks_of(params.item_id)
-            .await
-            .map_err(|error| Error::failed(error.to_string()))?
+            .await?
             .iter()
             .map(bookmark_json)
             .collect();
@@ -857,7 +839,7 @@ impl Api {
             ));
         }
         self.refuse_unknown_item(item_id).await?;
-        self.catalogue.write(&edit).await.map_err(sync_error)?;
+        self.catalogue.write(&edit).await?;
         Ok(json!({ "item_id": item_id }))
     }
 
@@ -869,8 +851,7 @@ impl Api {
         match rating {
             Some(rating) => self.catalogue.rate(item_id, rating).await,
             None => self.catalogue.clear_rating(item_id).await,
-        }
-        .map_err(sync_error)?;
+        }?;
         Ok(json!({ "item_id": item_id }))
     }
 
@@ -882,8 +863,7 @@ impl Api {
         match review {
             Some(review) => self.catalogue.review(item_id, &review).await,
             None => self.catalogue.clear_review(item_id).await,
-        }
-        .map_err(sync_error)?;
+        }?;
         Ok(json!({ "item_id": item_id }))
     }
 
@@ -900,17 +880,12 @@ impl Api {
         self.refuse_unknown_item(item_id).await?;
         let (bookmark_id, created_at) = match bookmark_id {
             Some(id) => (id, self.own_bookmark(item_id, id).await?.created_at()),
-            None => (
-                BookmarkId::random().map_err(|error| Error::failed(error.to_string()))?,
-                micros_since_epoch(SystemTime::now()),
-            ),
+            None => (BookmarkId::random()?, micros_since_epoch(SystemTime::now())),
         };
-        let bookmark = Bookmark::new(position, note, created_at)
-            .map_err(|error| Error::invalid_params(error.to_string()))?;
+        let bookmark = Bookmark::new(position, note, created_at)?;
         self.catalogue
             .bookmark(item_id, bookmark_id, &bookmark)
-            .await
-            .map_err(sync_error)?;
+            .await?;
         Ok(json!({ "item_id": item_id, "bookmark_id": bookmark_id }))
     }
 
@@ -922,10 +897,7 @@ impl Api {
             bookmark_id,
         } = params;
         self.own_bookmark(item_id, bookmark_id).await?;
-        self.catalogue
-            .delete_bookmark(item_id, bookmark_id)
-            .await
-            .map_err(sync_error)?;
+        self.catalogue.delete_bookmark(item_id, bookmark_id).await?;
         Ok(json!({ "item_id": item_id, "bookmark_id": bookmark_id }))
     }
 
@@ -942,8 +914,7 @@ impl Api {
                 member,
                 item: item_id,
             })
-            .await
-            .map_err(|error| Error::failed(error.to_string()))?;
+            .await?;
         let bookmarks: Vec<Value> = found
             .iter()
             .map(|listed| {
@@ -969,7 +940,7 @@ impl Api {
         if title.trim().is_empty() {
             return Err(Error::invalid_params("a wish needs a title"));
         }
-        let wish_id = WishId::random().map_err(|error| Error::failed(error.to_string()))?;
+        let wish_id = WishId::random()?;
         let entry = Wish::new(WishFields {
             kind,
             title: Some(title),
@@ -977,12 +948,8 @@ impl Api {
             description,
             created_at: Some(micros_since_epoch(SystemTime::now())),
             status: WishStatus::Open,
-        })
-        .map_err(|error| Error::invalid_params(error.to_string()))?;
-        self.catalogue
-            .wish(wish_id, &entry)
-            .await
-            .map_err(sync_error)?;
+        })?;
+        self.catalogue.wish(wish_id, &entry).await?;
         Ok(json!({ "wish_id": wish_id }))
     }
 
@@ -993,8 +960,7 @@ impl Api {
         let mut wishes: Vec<(WishId, ResolvedWish, BTreeMap<MemberId, Comment>)> = self
             .store
             .all_wishes()
-            .await
-            .map_err(|error| Error::failed(error.to_string()))?
+            .await?
             .into_iter()
             .filter_map(|(id, stored)| {
                 Some((id, ResolvedWish::resolve(&stored.entries)?, stored.comments))
@@ -1013,11 +979,7 @@ impl Api {
         for (_, wish, _) in &wishes {
             for item_id in wish.fulfilled_by.values() {
                 if !titles.contains_key(item_id) {
-                    let stored = self
-                        .store
-                        .item_fields(*item_id)
-                        .await
-                        .map_err(|error| Error::failed(error.to_string()))?;
+                    let stored = self.store.item_fields(*item_id).await?;
                     titles.insert(*item_id, stored.and_then(|stored| stored.item.title));
                 }
             }
@@ -1037,8 +999,7 @@ impl Api {
         match comment {
             Some(comment) => self.catalogue.wish_comment(wish_id, &comment).await,
             None => self.catalogue.clear_wish_comment(wish_id).await,
-        }
-        .map_err(sync_error)?;
+        }?;
         Ok(json!({ "wish_id": wish_id }))
     }
 
@@ -1063,19 +1024,15 @@ impl Api {
         let entry = Wish::new(WishFields {
             status: WishStatus::Fulfilled { item_id },
             ..mine
-        })
-        .map_err(|error| Error::invalid_params(error.to_string()))?;
-        self.catalogue
-            .wish(wish_id, &entry)
-            .await
-            .map_err(sync_error)?;
+        })?;
+        self.catalogue.wish(wish_id, &entry).await?;
         Ok(json!({ "wish_id": wish_id, "item_id": item_id }))
     }
 
     /// Every member's entry for `wish_id` in this node's document, or a
     /// refusal if none of them says what is wished for.
     async fn known_wish_entries(&self, wish_id: WishId) -> Result<BTreeMap<MemberId, Wish>, Error> {
-        let entries = self.catalogue.wishes(wish_id).await.map_err(sync_error)?;
+        let entries = self.catalogue.wishes(wish_id).await?;
         match ResolvedWish::resolve(&entries) {
             Some(_) => Ok(entries),
             None => Err(Error::failed(format!("no such wish: {wish_id}"))),
@@ -1088,8 +1045,7 @@ impl Api {
         let me = self.node.id();
         self.catalogue
             .bookmarks(item_id)
-            .await
-            .map_err(sync_error)?
+            .await?
             .into_iter()
             .find(|read| read.member == me && read.id == id)
             .map(|read| read.bookmark)
@@ -1099,7 +1055,7 @@ impl Api {
     /// Refuses an item this node's document has no entry of: writing about it
     /// would describe an item nobody added.
     async fn refuse_unknown_item(&self, item_id: ItemId) -> Result<(), Error> {
-        match self.catalogue.item(item_id).await.map_err(sync_error)? {
+        match self.catalogue.item(item_id).await? {
             Some(_) => Ok(()),
             None => Err(Error::failed(format!("no such item: {item_id}"))),
         }
@@ -1126,7 +1082,7 @@ impl Api {
         let id = item.id;
         // One add at a time through its checks: each counts the ones before
         // it, against the pledge and the storage limit (#310).
-        let existing = self.catalogue.item(id).await.map_err(sync_error)?;
+        let existing = self.catalogue.item(id).await?;
         let (growth, requirement, _admitted) = {
             let mut unprojected = self.unprojected_adds.0.lock().await;
             // An add of the same files at once is written but not read yet.
@@ -1140,11 +1096,7 @@ impl Api {
                 return Err(Error::failed(requirement.far_under("adding these files")));
             }
             // Held until the files are kept, which counts them from then on.
-            let (room, admitted) = self
-                .storage
-                .admit_own(id, item.blob_sizes())
-                .await
-                .map_err(storage_error)?;
+            let (room, admitted) = self.storage.admit_own(id, item.blob_sizes()).await?;
             if let Room::Short(short_by) = room {
                 tracing::warn!(item = %id, short_by, "over the storage limit with the whole cache evicted");
             }
@@ -1178,15 +1130,12 @@ impl Api {
         // tags of an item nobody can see, let go of at the next start, when no
         // other add can need them.
         for file in imported {
-            self.blobs
-                .keep(KeepReason::Own, id, file.hash)
-                .await
-                .map_err(net_error)?;
+            self.blobs.keep(KeepReason::Own, id, file.hash).await?;
         }
         match existing {
             Some(existing) => {
                 // Nothing written, so the tags above go on disk here.
-                self.catalogue.flush().await.map_err(sync_error)?;
+                self.catalogue.flush().await?;
                 Ok(json!({
                     "item_id": id,
                     "created": false,
@@ -1223,7 +1172,7 @@ impl Api {
             .iter()
             .map(|upload| self.uploads.take(*upload))
             .collect::<Result<_, _>>()
-            .map_err(|error| Error::invalid_params(error.to_string()))?;
+            .map_err(|error| Error::invalid_params_because(&error))?;
         Ok(taken.into_iter().unzip())
     }
 
@@ -1330,7 +1279,7 @@ impl Api {
         item.year = params.year;
         item.lang = params.lang;
         item.description = params.description;
-        self.catalogue.write(&item).await.map_err(sync_error)?;
+        self.catalogue.write(&item).await?;
         Ok(json!({
             "item_id": item.id,
             "created": true,
@@ -1364,16 +1313,14 @@ impl Api {
         let item = self
             .store
             .item(params.item_id)
-            .await
-            .map_err(|error| Error::failed(error.to_string()))?
+            .await?
             .ok_or_else(|| Error::failed(format!("no such item: {}", params.item_id)))?
             .item;
         let wanted = files_to_download(params.item_id, item.files, params.file.as_deref())?;
         let targets = targets_in(&dest, wanted).await?;
         self.store
             .mark_used(params.item_id, SystemTime::now())
-            .await
-            .map_err(query_error)?;
+            .await?;
         let reserved = self
             .make_room_for_download(params.item_id, &targets)
             .await?;
@@ -1421,8 +1368,7 @@ impl Api {
         let (room, reserved) = self
             .storage
             .make_room(item_id, KeepReason::Cache, files)
-            .await
-            .map_err(storage_error)?;
+            .await?;
         if let Room::Short(short_by) = room {
             return Err(Error::failed(format!(
                 "no room for this download: it would take this node {short_by} bytes over its \
@@ -1551,14 +1497,11 @@ impl Api {
                 });
                 continue;
             }
-            self.blobs
-                .keep(KeepReason::Cache, item_id, hash)
-                .await
-                .map_err(net_error)?;
+            self.blobs.keep(KeepReason::Cache, item_id, hash).await?;
             // Asked before the network is: this node may be the one that
             // added the item, or may have downloaded it before, and in a
             // group of one there is nobody to ask at all.
-            let already_here = self.blobs.has(hash).await.map_err(net_error)?;
+            let already_here = self.blobs.has(hash).await?;
             if !already_here
                 && let Err(failure) = self.fetch(hash, record.size, providers, done, task).await
             {
@@ -1568,11 +1511,9 @@ impl Api {
                 // is the one that surfaces: it is the more recent account of
                 // the same thing, and the refresh happened in between.
                 if !refresh.spend().await {
-                    return Err(net_error(failure));
+                    return Err(failure.into());
                 }
-                self.fetch(hash, record.size, providers, done, task)
-                    .await
-                    .map_err(net_error)?;
+                self.fetch(hash, record.size, providers, done, task).await?;
             }
             done += record.size;
             // Held until the file is written, so exports at once cannot each
@@ -1580,9 +1521,9 @@ impl Api {
             let _writing = match path.parent() {
                 Some(dir) => {
                     // All of it is here by now; an absent one fails in `export`.
-                    let size = self.blobs.size(hash).await.map_err(net_error)?;
+                    let size = self.blobs.size(hash).await?;
                     let room = self.storage.reserve_at(dir, size.unwrap_or(record.size));
-                    Some(room.await.map_err(storage_error)?)
+                    Some(room.await?)
                 }
                 None => None,
             };
@@ -1590,7 +1531,7 @@ impl Api {
                 if matches!(error, NetError::DamagedCopy { .. }) {
                     self.repairs.damaged(hash).await;
                 }
-                return Err(net_error(error));
+                return Err(error.into());
             }
             task.file_written(done);
             files.push(Downloaded {
@@ -1635,7 +1576,7 @@ impl Api {
             .tasks
             .get(params.task_id)
             .ok_or_else(|| Error::failed(format!("no such task: {}", params.task_id)))?;
-        serde_json::to_value(state).map_err(|error| Error::failed(error.to_string()))
+        serde_json::to_value(state).map_err(|error| Error::failed_because(&error))
     }
 
     /// Asks a core node where the providers are.
@@ -1756,19 +1697,8 @@ impl Api {
         let size = tokio::fs::metadata(path)
             .await
             .map_or(0, |metadata| metadata.len());
-        let _importing = self
-            .storage
-            .reserve_for_file(size)
-            .await
-            .map_err(storage_error)?;
-        let file = self
-            .catalogue
-            .add_file(path)
-            .await
-            .map_err(|error| match error {
-                SyncError::LocalFile { .. } => Error::invalid_params(error.to_string()),
-                other => Error::failed(other.to_string()),
-            })?;
+        let _importing = self.storage.reserve_for_file(size).await?;
+        let file = self.catalogue.add_file(path).await?;
 
         let record = FileRecord {
             blob: file.hash,
@@ -1802,10 +1732,7 @@ impl Api {
 
     /// Commits an event, answering with the log index it was applied at.
     async fn commit(&self, event: MembershipEvent) -> Result<u64, Error> {
-        self.node
-            .propose(event, &self.secret)
-            .await
-            .map_err(|error| Error::failed(error.to_string()))
+        Ok(self.node.propose(event, &self.secret).await?)
     }
 
     /// Where the proposal at `proposal` now stands.
@@ -2004,15 +1931,6 @@ impl Requirement {
     }
 }
 
-/// A malformed query is the caller's mistake; anything else out of
-/// `distlib-store` is this method failing for its own reasons.
-fn query_error(error: StoreError) -> Error {
-    match error {
-        StoreError::Query { .. } => Error::invalid_params(error.to_string()),
-        other => Error::failed(other.to_string()),
-    }
-}
-
 /// The files `library.add` was given: paths on this node, or uploads, not
 /// both.
 fn files_or_uploads<'a>(
@@ -2134,7 +2052,7 @@ async fn already_there(path: &Path, hash: ContentHash, size: u64) -> Result<bool
         Ok(hasher.finalize().as_bytes() == hash.as_bytes())
     })
     .await
-    .map_err(|error| Error::failed(error.to_string()))?;
+    .map_err(|error| Error::failed_because(&error))?;
     same.map_err(|error| Error::failed(format!("{}: {error}", path.display())))
 }
 
@@ -2173,42 +2091,6 @@ impl<'a> OneRefresh<'a> {
     async fn spend(&mut self) -> bool {
         !std::mem::replace(&mut self.spent, true)
             && self.api.find_the_providers(self.providers).await
-    }
-}
-
-/// Every `SyncError` a catalogue read or write can fail with is this method
-/// failing for its own reasons — none of them are the caller's mistake the
-/// way an invalid file path is, which [`Api::hash_file`] reports separately.
-///
-/// The causes follow the message, as `anyhow` prints them: "the catalogue
-/// could not be deleted from" alone does not say why.
-fn sync_error(error: SyncError) -> Error {
-    let causes = iter::successors(error.source(), |&cause| cause.source());
-    let message = iter::once(error.to_string())
-        .chain(causes.map(ToString::to_string))
-        .collect::<Vec<_>>()
-        .join(": ");
-    Error::failed(message)
-}
-
-/// Every `NetError` `library.download` can meet is this method failing for
-/// its own reasons rather than the caller's mistake: the two the caller could
-/// have made — an item that is not here, a destination that is not a
-/// directory — are both refused before [`Blobs`] is touched at all.
-fn net_error(error: NetError) -> Error {
-    Error::failed(error.to_string())
-}
-
-fn storage_error(error: StorageError) -> Error {
-    Error::failed(error.to_string())
-}
-
-/// Asking a node to probe itself is the caller's mistake; the rest is this
-/// node's group or pledge, or the probe itself failing to run.
-fn probe_error(error: ProbeError) -> Error {
-    match error {
-        ProbeError::Itself => Error::invalid_params(error.to_string()),
-        other => Error::failed(other.to_string()),
     }
 }
 
@@ -2615,7 +2497,7 @@ struct TaskParams {
 /// Reads the params a method expects, or says what was wrong with them.
 fn parse<T: for<'de> Deserialize<'de>>(params: Option<Value>) -> Result<T, Error> {
     serde_json::from_value(params.unwrap_or(Value::Null))
-        .map_err(|error| Error::invalid_params(error.to_string()))
+        .map_err(|error| Error::invalid_params_because(&error))
 }
 
 #[cfg(test)]
@@ -2704,22 +2586,6 @@ mod tests {
         assert_eq!(
             describe_core(&proposed, &membership),
             format!("drop carol ({carol_id}) from the core group, move {bob_id} to 127.0.0.1:4")
-        );
-    }
-
-    #[test]
-    fn a_catalogue_failure_says_why() {
-        // What iroh-docs answers when a delete's timestamp is not the latest.
-        let refused = SyncError::Docs {
-            doing: "deleted from",
-            source: "A newer entry exists for either this entry's key or a prefix of the key."
-                .into(),
-        };
-
-        assert_eq!(
-            sync_error(refused).message,
-            "the catalogue could not be deleted from: \
-             A newer entry exists for either this entry's key or a prefix of the key."
         );
     }
 }

@@ -163,18 +163,6 @@ async fn main() -> Result<()> {
     }
 }
 
-/// Sets up logging.
-///
-/// `-v` wins when given, because someone who passes it is asking for output
-/// now and should not have to notice that `RUST_LOG` is set in their shell.
-/// Otherwise `DISTLIB_LOG` is consulted, then `RUST_LOG`, then a quiet default.
-///
-/// openraft is turned down unless an explicit filter is set. It logs each
-/// election, vote and state transition at `info`, including a debug-formatted
-/// dump of the whole `RaftState` at startup — detail for someone debugging
-/// consensus, and noise thick enough at the default level to bury this node's
-/// own output. `DISTLIB_LOG` and `RUST_LOG` are left exactly as written:
-/// someone who sets one has said what they want to see.
 /// The default filter, and why each part of it is turned down.
 ///
 /// `iroh::protocol` logs a warning for every connection its router fails to
@@ -204,6 +192,18 @@ async fn main() -> Result<()> {
 const DEFAULT_FILTER: &str = "info,openraft=warn,iroh::protocol=error,iroh_docs=error,\
                               noq_proto::connection=error,tantivy=warn,iroh_util=warn";
 
+/// Sets up logging.
+///
+/// `-v` wins when given, because someone who passes it is asking for output
+/// now and should not have to notice that `RUST_LOG` is set in their shell.
+/// Otherwise `DISTLIB_LOG` is consulted, then `RUST_LOG`, then a quiet default.
+///
+/// openraft is turned down unless an explicit filter is set. It logs each
+/// election, vote and state transition at `info`, including a debug-formatted
+/// dump of the whole `RaftState` at startup — detail for someone debugging
+/// consensus, and noise thick enough at the default level to bury this node's
+/// own output. `DISTLIB_LOG` and `RUST_LOG` are left exactly as written:
+/// someone who sets one has said what they want to see.
 fn init_tracing(verbose: u8) {
     let filter = match verbose {
         0 => EnvFilter::try_from_env("DISTLIB_LOG")

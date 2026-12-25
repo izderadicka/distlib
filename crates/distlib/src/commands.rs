@@ -2238,26 +2238,35 @@ fn waiting_for_room_warning(waiting: u64) -> Option<String> {
 
 /// The bytes this node keeps, by reason, and its limit if it has one.
 fn print_storage(storage: &Value) {
-    let limit = storage["limit_bytes"]
-        .as_u64()
-        .map_or_else(|| "no limit".to_owned(), |limit| format!("limit {limit}"));
-    let over = if storage["mandatory_over_limit"].as_bool().unwrap_or(false) {
-        " — what is not cache is over the limit on its own"
-    } else {
-        ""
-    };
-    println!(
-        "storage     {} own, {} custody, {} emergency, {} cache bytes; {limit}{over}",
-        storage["own_bytes"],
-        storage["custody_bytes"],
-        storage["emergency_bytes"],
-        storage["cache_bytes"]
-    );
+    println!("{}", storage_line(storage));
     if let Some(warning) =
         unpublished_own_warning(storage["unpublished_own_items"].as_u64().unwrap_or(0))
     {
         println!("{warning}");
     }
+}
+
+/// The bytes this node keeps, or that they are still being counted, as they
+/// are for a while after a start.
+fn storage_line(storage: &Value) -> String {
+    let limit = storage["limit_bytes"]
+        .as_u64()
+        .map_or_else(|| "no limit".to_owned(), |limit| format!("limit {limit}"));
+    if storage["own_bytes"].is_null() {
+        return format!("storage     counting…; {limit}");
+    }
+    let over = if storage["mandatory_over_limit"].as_bool().unwrap_or(false) {
+        " — what is not cache is over the limit on its own"
+    } else {
+        ""
+    };
+    format!(
+        "storage     {} own, {} custody, {} emergency, {} cache bytes; {limit}{over}",
+        storage["own_bytes"],
+        storage["custody_bytes"],
+        storage["emergency_bytes"],
+        storage["cache_bytes"]
+    )
 }
 
 /// The warning for own items the catalogue lacks, whose files are kept, if
@@ -2417,6 +2426,24 @@ mod tests {
         let warning = waiting_for_room_warning(2).expect("two waiting warn");
         assert!(warning.contains("2 items"), "{warning}");
         assert_eq!(waiting_for_room_warning(0), None);
+    }
+
+    #[test]
+    fn storage_is_said_to_be_counted_until_it_is() {
+        let storage = |bytes: Value| {
+            storage_line(&json!({
+                "limit_bytes": 900,
+                "own_bytes": bytes,
+                "custody_bytes": bytes,
+                "emergency_bytes": bytes,
+                "cache_bytes": bytes,
+            }))
+        };
+        assert_eq!(storage(Value::Null), "storage     counting…; limit 900");
+        assert_eq!(
+            storage(json!(7)),
+            "storage     7 own, 7 custody, 7 emergency, 7 cache bytes; limit 900"
+        );
     }
 
     #[test]
