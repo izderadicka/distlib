@@ -69,6 +69,7 @@ use std::{collections::BTreeSet, time::Duration};
 use distlib_consensus::MembershipState;
 use distlib_core::{Event, ItemId, MemberId, WishId};
 use distlib_sync::{Batch, Catalogue, Changes, ReadItem};
+use serde::{Deserialize, Serialize};
 use tokio::{
     sync::{broadcast, mpsc, oneshot, watch},
     task::{JoinHandle, JoinSet},
@@ -127,7 +128,7 @@ pub struct ProjectionHandle {
 }
 
 /// How far the read model is behind the document, for status.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadModelStatus {
     /// The projection task has stopped: nothing new reaches the read model.
     pub stopped: bool,

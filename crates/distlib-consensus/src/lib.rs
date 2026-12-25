@@ -22,6 +22,9 @@ pub mod state;
 
 pub use error::{ConsensusError, Result};
 pub use event::{MAX_DISPLAY_NAME, MAX_REASON, MemberProfile, MembershipEvent, Timestamp};
+/// What part a voter plays in its Raft just now.
+pub use openraft::ServerState;
+
 pub use node::{MembershipNode, RAFT_DB, RaftStopped, alpns, announce_protocol_support};
 pub use raft::follower::UpgradeRequired;
 pub use raft::{

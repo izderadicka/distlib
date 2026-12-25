@@ -16,7 +16,7 @@ use distlib_core::{ContentHash, ItemId, MemberId, lock};
 use distlib_net::NetError;
 use distlib_store::{Store, StoreError};
 use distlib_sync::{Holdings, availability::ask_order};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::{sync::Notify, time::Instant};
 
@@ -38,7 +38,7 @@ pub struct RepairSources {
 }
 
 /// Damaged copies, for `node.status`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepairCounts {
     /// Found damaged and not put right yet.
     pub damaged: usize,

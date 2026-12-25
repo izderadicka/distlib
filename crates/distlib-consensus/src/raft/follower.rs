@@ -39,7 +39,7 @@ use tokio::{sync::watch, time::Instant};
 
 use distlib_core::{MemberId, NodeAddr, lock};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     gossip::{Hint, Hints},
@@ -54,7 +54,7 @@ use crate::{
 ///
 /// `at` is where it stopped, the last index it applied: a newer build
 /// resumes from there.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum UpgradeRequired {
     /// The group raised its protocol to `group`, past what this build speaks.
