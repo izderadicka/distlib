@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use distlib_api::{
-    Api, Client, ClientError, Server, UnprojectedAdds, UnpublishedOwn,
+    Api, Client, ClientError, Server,
     tasks::{Downloaded, Outcome, Source},
 };
 use distlib_consensus::{
@@ -210,30 +210,7 @@ async fn start_local_api(
         tracing::info!("the local api is disabled");
         return Ok(None);
     }
-    let api = Api {
-        node: Arc::clone(runtime.node()),
-        secret: secret.clone(),
-        net: config.net.clone(),
-        projection: runtime.projection().handle(),
-        catalogue: runtime.catalogue().clone(),
-        blobs: runtime.blobs().clone(),
-        store: runtime.store().clone(),
-        search: runtime.search().clone(),
-        availability: runtime.availability().clone(),
-        tasks: runtime.tasks().clone(),
-        downloads: runtime.downloads().to_path_buf(),
-        uploads: runtime.uploads().clone(),
-        custody: runtime.custody().clone(),
-        coverage: runtime.coverage().clone(),
-        probes: runtime.probes().clone(),
-        repairs: runtime.repairs().clone(),
-        checks: runtime.checks().clone(),
-        pins: runtime.pins().counts(),
-        storage: runtime.storage().clone(),
-        collections: runtime.collections(),
-        unpublished_own: UnpublishedOwn::default(),
-        unprojected_adds: UnprojectedAdds::default(),
-    };
+    let api = runtime.api(secret, &config.net);
     Ok(Some(serve_api(paths, config, api).await?))
 }
 

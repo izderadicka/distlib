@@ -9,13 +9,11 @@ use std::{
     time::Duration,
 };
 
-use distlib_consensus::MembershipState;
 use distlib_core::{CustodyGroup, CustodyItem, ItemId, MemberId, lock};
-use distlib_sync::{Availability, Holdings};
 use serde::{Deserialize, Serialize};
-use tokio::{sync::watch, task::JoinError, time::Instant};
+use tokio::{task::JoinError, time::Instant};
 
-use crate::{Custody, background_task::BackgroundTask};
+use crate::{Custody, NodeHandles, background_task::BackgroundTask};
 
 /// How often coverage is worked out again, unless beats come more often.
 pub const COVERAGE_EVERY: Duration = Duration::from_secs(30);
@@ -35,18 +33,6 @@ impl MemberCoverage {
     }
 }
 
-/// What coverage is worked out from.
-pub struct CoverageSources {
-    /// Who the custodians of each item are, and since when.
-    pub custody: Custody,
-    /// For `max_settle_secs`.
-    pub membership: watch::Receiver<MembershipState>,
-    /// Who is online, and what they hold.
-    pub availability: Availability,
-    /// What this node holds.
-    pub holdings: Holdings,
-}
-
 /// Every judged member's coverage, worked out again in the background.
 #[derive(Debug, Clone)]
 pub struct Coverage {
@@ -56,9 +42,9 @@ pub struct Coverage {
 
 impl Coverage {
     /// Starts working out coverage every `every`.
-    pub fn start(sources: CoverageSources, every: Duration) -> Self {
+    pub fn start(custody: Custody, node: NodeHandles, every: Duration) -> Self {
         let counted = Arc::default();
-        let task = BackgroundTask::spawn(run(sources, every, Arc::clone(&counted)));
+        let task = BackgroundTask::spawn(run(custody, node, every, Arc::clone(&counted)));
         Self {
             counted,
             task: Arc::new(task),
@@ -88,14 +74,15 @@ impl Coverage {
 }
 
 async fn run(
-    sources: CoverageSources,
+    custody: Custody,
+    node: NodeHandles,
     every: Duration,
     published: Arc<Mutex<HashMap<MemberId, MemberCoverage>>>,
 ) {
     let mut ticks = tokio::time::interval(every);
     loop {
         ticks.tick().await;
-        let counted = match count_now(&sources).await {
+        let counted = match count_now(&custody, &node).await {
             Ok(counted) => counted,
             Err(error) => {
                 tracing::warn!(%error, "could not work out coverage; trying again later");
@@ -108,14 +95,15 @@ async fn run(
 
 /// Coverage now, of every member online whose holdings are known.
 async fn count_now(
-    sources: &CoverageSources,
+    custody: &Custody,
+    node: &NodeHandles,
 ) -> Result<HashMap<MemberId, MemberCoverage>, JoinError> {
-    let CoverageSources {
-        custody,
+    let NodeHandles {
         membership,
         availability,
         holdings,
-    } = sources;
+        ..
+    } = node;
     let Some((group, held)) = custody.assignments(holdings.held()) else {
         return Ok(HashMap::new());
     };

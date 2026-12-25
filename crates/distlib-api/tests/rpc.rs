@@ -27,8 +27,8 @@ use distlib_core::{
     WishStatus,
 };
 use distlib_custody::{
-    CheckSources, Checks, Coverage, CoverageSources, Custody, CustodySources, DamageRecord,
-    FreeSpace, PinCounts, ProbeSources, Probes, RepairSources, Repairs, Storage, StorageSources,
+    CheckSources, Checks, Coverage, Custody, CustodySources, DamageRecord, FreeSpace, NodeHandles,
+    PinCounts, ProbeSources, Probes, RepairSources, Repairs, Storage,
 };
 use distlib_net::{AllowlistHooks, Transport, allowlist, endpoint::configure};
 use distlib_store::{
@@ -89,12 +89,6 @@ async fn pledge(node: &MembershipNode, secret: &SecretKey) {
     node.propose(event, secret).await.unwrap();
 }
 
-/// Logs to this test's output, filtered by `RUST_LOG`.
-///
-/// CI sets `RUST_LOG`, and nextest shows a test's output only when it fails,
-/// so a failure that will not reproduce arrives with the log of what led to
-/// it. Unset, only errors are logged. One subscriber serves every node in the
-/// process: the first call installs it and the rest do nothing.
 /// The heartbeat `Api` reads availability from. Once a minute, which no test
 /// here waits for: they ask only what an item's availability looks like.
 fn availability(
@@ -117,55 +111,48 @@ fn availability(
     )
 }
 
-/// The coverage `Api` reports, from `custody`, the probes `group.check`
-/// makes, the repairs a download hands a damaged copy to, and checks of kept
-/// copies that check nothing.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a test's wiring: each is a part the node runs"
-)]
-fn coverage_probes_and_repairs(
-    custody: &Custody,
+/// What custody's parts read of `node`.
+fn node_handles(
     node: &MembershipNode,
     store: &Store,
     blobs: &distlib_net::Blobs,
     availability: &Availability,
     catalogue: &Catalogue,
+) -> NodeHandles {
+    NodeHandles {
+        me: node.id(),
+        membership: node.subscribe(),
+        store: store.clone(),
+        blobs: blobs.clone(),
+        availability: availability.clone(),
+        holdings: catalogue.holdings().clone(),
+    }
+}
+
+/// The coverage `Api` reports, from `custody`, the probes `group.check`
+/// makes, the repairs a download hands a damaged copy to, and checks of kept
+/// copies that check nothing.
+fn coverage_probes_and_repairs(
+    custody: &Custody,
+    node: &NodeHandles,
+    catalogue: &Catalogue,
     storage: &Storage,
     damage: DamageRecord,
 ) -> (Coverage, Probes, Repairs, Checks) {
-    let coverage = Coverage::start(
-        CoverageSources {
-            custody: custody.clone(),
-            membership: node.subscribe(),
-            availability: availability.clone(),
-            holdings: catalogue.holdings().clone(),
-        },
-        Duration::from_secs(1),
-    );
+    let coverage = Coverage::start(custody.clone(), node.clone(), Duration::from_secs(1));
     let probes = Probes::start(ProbeSources {
-        me: node.id(),
+        node: node.clone(),
         custody: custody.clone(),
         coverage: coverage.clone(),
-        membership: node.subscribe(),
-        store: store.clone(),
-        blobs: blobs.clone(),
-        availability: availability.clone(),
-        holdings: catalogue.holdings().clone(),
         catalogue: catalogue.clone(),
     });
     let repairs = Repairs::start(RepairSources {
-        me: node.id(),
-        membership: node.subscribe(),
-        store: store.clone(),
-        blobs: blobs.clone(),
-        availability: availability.clone(),
-        holdings: catalogue.holdings().clone(),
+        node: node.clone(),
         storage: storage.clone(),
         damage,
     });
     let checks = Checks::start(CheckSources {
-        blobs: blobs.clone(),
+        blobs: node.blobs.clone(),
         repairs: repairs.clone(),
         progress_file: std::path::PathBuf::from("unused"),
         percent_per_week: 0,
@@ -186,6 +173,12 @@ fn custody(node: &MembershipNode, store: &Store, tasks: &Tasks) -> Custody {
     )
 }
 
+/// Logs to this test's output, filtered by `RUST_LOG`.
+///
+/// CI sets `RUST_LOG`, and nextest shows a test's output only when it fails,
+/// so a failure that will not reproduce arrives with the log of what led to
+/// it. Unset, only errors are logged. One subscriber serves every node in the
+/// process: the first call installs it and the rest do nothing.
 fn init_logging() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -332,13 +325,11 @@ impl Harness {
         let tasks = Tasks::new(distlib_api::events::bus());
         let availability = availability(&transport, &secret, &node, &catalogue, &tasks);
         let custody = custody(&node, &store, &tasks);
-        let storage = unlimited_storage(&node, &blobs, &store, &catalogue, &availability);
+        let handles = node_handles(&node, &store, &blobs, &availability, &catalogue);
+        let storage = unlimited_storage(&handles);
         let (coverage, probes, repairs, checks) = coverage_probes_and_repairs(
             &custody,
-            &node,
-            &store,
-            &blobs,
-            &availability,
+            &handles,
             &catalogue,
             &storage,
             DamageRecord::load(dir.path().join("damaged.json")),
@@ -532,13 +523,11 @@ impl Harness {
         let blobs = blobs.expect("node 0 built one above");
         let availability = heartbeat.expect("node 0 built one above");
         let custody = custody(&nodes[0], &store, &tasks);
-        let storage = unlimited_storage(&nodes[0], &blobs, &store, &catalogue, &availability);
+        let handles = node_handles(&nodes[0], &store, &blobs, &availability, &catalogue);
+        let storage = unlimited_storage(&handles);
         let (coverage, probes, repairs, checks) = coverage_probes_and_repairs(
             &custody,
-            &nodes[0],
-            &store,
-            &blobs,
-            &availability,
+            &handles,
             &catalogue,
             &storage,
             DamageRecord::load(dir.path().join("damaged.json")),
@@ -2839,26 +2828,13 @@ async fn a_raise_waits_for_a_majority_of_the_core_and_says_so() {
 }
 
 /// Storage with no limit, which then evicts nothing, and no free space kept.
-fn unlimited_storage(
-    node: &MembershipNode,
-    blobs: &distlib_net::Blobs,
-    store: &Store,
-    catalogue: &Catalogue,
-    availability: &Availability,
-) -> Storage {
+fn unlimited_storage(node: &NodeHandles) -> Storage {
     Storage::new(
         None,
         FreeSpace {
             dir: std::env::temp_dir(),
             min_free: 0.try_into().unwrap(),
         },
-        StorageSources {
-            me: node.id(),
-            blobs: blobs.clone(),
-            store: store.clone(),
-            holdings: catalogue.holdings().clone(),
-            availability: availability.clone(),
-            membership: node.subscribe(),
-        },
+        node.clone(),
     )
 }

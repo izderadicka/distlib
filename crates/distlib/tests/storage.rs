@@ -9,7 +9,7 @@ use axum::body::Body;
 use distlib::Runtime;
 use distlib_api::{Api, uploads::UploadError};
 use distlib_core::{Config, ContentHash, DataDir, FileRecord, Item, ItemId, KeepReason, MemberId};
-use distlib_custody::{FreeSpace, Room, Storage, StorageError, StorageSources};
+use distlib_custody::{FreeSpace, NodeHandles, Room, Storage, StorageError};
 use iroh::SecretKey;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -66,7 +66,7 @@ fn storage_of(runtime: &Runtime, dir: &Path, limit: u64, min_free: u8) -> Storag
             dir: dir.to_owned(),
             min_free: min_free.try_into().unwrap(),
         },
-        StorageSources {
+        NodeHandles {
             me: runtime.node().id(),
             blobs: runtime.blobs().clone(),
             store: runtime.store().clone(),

@@ -10,11 +10,11 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use distlib_consensus::{MembershipState, UpgradeRequired};
+use distlib_consensus::UpgradeRequired;
 use distlib_core::{ContentHash, CustodyGroup, Event, ItemId, KeepReason, MemberId};
 use distlib_net::{Blobs, NetError};
-use distlib_store::{Store, StoreError};
-use distlib_sync::{Availability, Catalogue, Holdings, SyncError, availability::ask_order};
+use distlib_store::StoreError;
+use distlib_sync::{Catalogue, SyncError, availability::ask_order};
 use serde::Serialize;
 use tokio::{
     sync::{
@@ -28,7 +28,7 @@ use tokio::{
 use tracing::Instrument as _;
 
 use crate::{
-    Custody, CustodyChange,
+    Custody, CustodyChange, NodeHandles,
     background_task::BackgroundTask,
     emergency::Emergency,
     failed_copies,
@@ -46,15 +46,7 @@ pub(crate) const AVAILABILITY_GATHERED_FOR: Duration = Duration::from_secs(1);
 
 /// What the pin manager keeps items with, and decides from.
 pub struct PinSources {
-    /// For the group's `replicas` and its members.
-    pub membership: watch::Receiver<MembershipState>,
-    /// An item's files.
-    pub store: Store,
-    pub blobs: Blobs,
-    /// Who is online, and what they hold.
-    pub availability: Availability,
-    /// What this node holds, rechecked once an item is fetched.
-    pub holdings: Holdings,
+    pub node: NodeHandles,
     /// Where availability changes are announced.
     pub events: broadcast::Receiver<Event>,
     /// Where room is made for what custody fetches.
@@ -87,39 +79,28 @@ pub struct PinManager {
 }
 
 impl PinManager {
-    /// Starts keeping `me`'s custody, as `custody` computes it, fetching up
-    /// to `max_fetches` items at once, and the emergency copies that are
-    /// `me`'s to make.
-    pub fn start(
-        me: MemberId,
-        custody: &Custody,
-        sources: PinSources,
-        max_fetches: NonZeroUsize,
-    ) -> Self {
+    /// Starts keeping the node's custody, as `custody` computes it, fetching
+    /// up to `max_fetches` items at once, and the emergency copies that are
+    /// its to make.
+    pub fn start(custody: &Custody, sources: PinSources, max_fetches: NonZeroUsize) -> Self {
         let (counts_sender, counts) = watch::channel(PinCounts::default());
         let PinSources {
-            membership,
-            store,
-            blobs,
-            availability,
-            holdings,
+            node,
             events,
             storage,
             catalogue,
             upgrade_required,
         } = sources;
-        let following_failed_copies =
-            failed_copies::follow(catalogue, availability.clone(), membership.clone());
+        let following_failed_copies = failed_copies::follow(
+            catalogue,
+            node.availability.clone(),
+            node.membership.clone(),
+        );
         // Shared with the storage, which notifies it when a fetch in flight
         // ends while custody waits for room.
         let room_made = storage.room_made();
         let keeper = Keeper {
-            me,
-            membership,
-            store,
-            blobs,
-            availability,
-            holdings,
+            node,
             storage,
             fetch_slots: Arc::new(Semaphore::new(max_fetches.get())),
         };
@@ -285,7 +266,7 @@ impl Pins {
         mut changes: broadcast::Receiver<CustodyChange>,
         mut events: broadcast::Receiver<Event>,
     ) {
-        match self.keeper.blobs.kept(KeepReason::Custody).await {
+        match self.keeper.node.blobs.kept(KeepReason::Custody).await {
             Ok(kept) => self
                 .pins
                 .extend(kept.into_iter().map(|(item, _)| (item, Pin::Kept))),
@@ -392,7 +373,7 @@ impl Pins {
         for item in &mine {
             let needs_keeping = match self.pins.get(item) {
                 None | Some(Pin::Releasing) => true,
-                Some(Pin::Kept) => !self.keeper.holdings.holds(*item),
+                Some(Pin::Kept) => !self.keeper.node.holdings.holds(*item),
                 // A pass makes no room: letting go of an item does.
                 Some(
                     Pin::Queued { .. }
@@ -472,9 +453,9 @@ impl Pins {
             return Vec::new();
         }
         // Cloned rather than borrowed: the holders' lock is taken per item.
-        let online = self.keeper.availability.online().borrow().clone();
+        let online = self.keeper.node.availability.online().borrow().clone();
         next_to_fetch(&self.pins, count, |item| {
-            copies_elsewhere(&self.keeper.availability, item, &online)
+            copies_elsewhere(&self.keeper.node.availability, item, &online)
         })
     }
 
@@ -575,7 +556,7 @@ impl Pins {
     async fn release_if_safe(&mut self, item: ItemId) {
         let waits_for_an_upgrade = self.upgrade_required.borrow().is_some();
         if waits_for_an_upgrade
-            || (self.keeper.holdings.holds(item) && !self.enough_copies_elsewhere(item).await)
+            || (self.keeper.node.holdings.holds(item) && !self.enough_copies_elsewhere(item).await)
         {
             self.pins.insert(item, Pin::Releasing);
             return;
@@ -725,12 +706,7 @@ pub(crate) enum KeepError {
 /// What a fetch needs, cloned into its task.
 #[derive(Clone)]
 pub(crate) struct Keeper {
-    pub(crate) me: MemberId,
-    pub(crate) membership: watch::Receiver<MembershipState>,
-    pub(crate) store: Store,
-    blobs: Blobs,
-    pub(crate) availability: Availability,
-    pub(crate) holdings: Holdings,
+    pub(crate) node: NodeHandles,
     storage: Storage,
     /// `max_fetches` places, shared by custody and the emergency copies, so
     /// that copies which cannot be evicted arrive no faster than custody.
@@ -763,13 +739,13 @@ impl Keeper {
         reason: KeepReason,
         _slot: FetchSlot,
     ) -> Result<(), KeepError> {
-        let Some(stored) = self.store.item(item_id).await? else {
+        let Some(stored) = self.node.store.item(item_id).await? else {
             tracing::debug!(item = %item_id, ?reason, "not in the read model; nothing kept");
             return Ok(());
         };
         let files: Vec<(ContentHash, u64)> = stored.item.blob_sizes().into_iter().collect();
         for (hash, _) in &files {
-            self.blobs.keep(reason, item_id, *hash).await?;
+            self.node.blobs.keep(reason, item_id, *hash).await?;
         }
         let sizes = files.iter().copied();
         // Held until the files are fetched, or the fetch fails or is aborted.
@@ -787,12 +763,12 @@ impl Keeper {
         let providers = self.providers(item_id);
         let mut fetched = 0;
         for &(hash, size) in &files {
-            if !self.blobs.has(hash).await? {
-                fetch_until_stalled(&self.blobs, hash, size, providers.clone()).await?;
+            if !self.node.blobs.has(hash).await? {
+                fetch_until_stalled(&self.node.blobs, hash, size, providers.clone()).await?;
                 fetched += 1;
             }
         }
-        let held = self.holdings.recheck(&stored.item).await?;
+        let held = self.node.holdings.recheck(&stored.item).await?;
         tracing::debug!(item = %item_id, ?reason, files = files.len(), fetched, held, "files fetched");
         Ok(())
     }
@@ -822,15 +798,16 @@ impl Keeper {
 
     /// Every other member, in the order to ask them for `item`.
     fn providers(&self, item: ItemId) -> Vec<MemberId> {
-        let online = self.availability.online().borrow().clone();
+        let online = self.node.availability.online().borrow().clone();
         let members: Vec<MemberId> = self
+            .node
             .membership
             .borrow()
             .members()
             .map(|record| record.member_id)
-            .filter(|member| *member != self.me)
+            .filter(|member| *member != self.node.me)
             .collect();
-        ask_order(&self.availability.holders(&item), &online, members)
+        ask_order(&self.node.availability.holders(&item), &online, members)
     }
 
     /// Whether `item`'s copies elsewhere make up for this one under `group`:
@@ -841,7 +818,7 @@ impl Keeper {
         item: ItemId,
         group: &CustodyGroup,
     ) -> Result<bool, StoreError> {
-        Ok(self.store.item(item).await?.is_some_and(|stored| {
+        Ok(self.node.store.item(item).await?.is_some_and(|stored| {
             self.enough_obliged_copies(item, &group.obliged_holders(&stored.custody_item()))
         }))
     }
@@ -850,19 +827,19 @@ impl Keeper {
     /// `item`. Not while anyone online has not said what they hold. Online
     /// and holding are about the other members: this node is never either.
     fn enough_obliged_copies(&self, item: ItemId, obliged: &[MemberId]) -> bool {
-        let online = self.availability.online().borrow().clone();
+        let online = self.node.availability.online().borrow().clone();
         if online
             .iter()
-            .any(|member| !self.availability.knows_holdings_of(member))
+            .any(|member| !self.node.availability.knows_holdings_of(member))
         {
             return false;
         }
-        let real_holders = self.availability.real_holders(&item);
+        let real_holders = self.node.availability.real_holders(&item);
         let obliged_copies = obliged
             .iter()
             .filter(|member| online.contains(member) && real_holders.contains(member))
             .count();
-        obliged_copies >= usize::from(self.membership.borrow().settings().replicas.get())
+        obliged_copies >= usize::from(self.node.membership.borrow().settings().replicas.get())
     }
 
     /// The items this node keeps blobs of for `reason`.
@@ -871,6 +848,7 @@ impl Keeper {
         reason: KeepReason,
     ) -> Result<BTreeSet<ItemId>, NetError> {
         Ok(self
+            .node
             .blobs
             .kept(reason)
             .await?
@@ -887,11 +865,11 @@ impl Keeper {
         item: ItemId,
         from: KeepReason,
     ) -> Result<(), KeepError> {
-        for hash in self.blobs.kept_for(from, item).await? {
-            self.blobs.keep(KeepReason::Cache, item, hash).await?;
-            self.blobs.release(from, item, hash).await?;
+        for hash in self.node.blobs.kept_for(from, item).await? {
+            self.node.blobs.keep(KeepReason::Cache, item, hash).await?;
+            self.node.blobs.release(from, item, hash).await?;
         }
-        self.store.mark_used(item, SystemTime::now()).await?;
+        self.node.store.mark_used(item, SystemTime::now()).await?;
         Ok(())
     }
 }

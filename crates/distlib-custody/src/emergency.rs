@@ -360,6 +360,7 @@ impl Emergency {
     fn delay(&self) -> Duration {
         Duration::from_secs(
             self.keeper
+                .node
                 .membership
                 .borrow()
                 .settings()
@@ -374,15 +375,16 @@ impl Emergency {
     async fn look(&mut self, copies: &mut JoinSet<(ItemId, Result<(), KeepError>)>) {
         self.short_of_fetch_slots = false;
         self.move_unneeded_copies_to_cache().await;
-        let online = self.keeper.availability.online().borrow().clone();
+        let online = self.keeper.node.availability.online().borrow().clone();
         let mut holders: HashMap<ItemId, MemberId> = HashMap::new();
         let mut without_a_source = Vec::new();
         for (item, holder) in self
             .keeper
+            .node
             .availability
             .sole_holders(&online)
             .into_iter()
-            .filter(|(item, _)| !self.keeper.holdings.holds(*item))
+            .filter(|(item, _)| !self.keeper.node.holdings.holds(*item))
         {
             match holder {
                 SoleHolder::Online(holder) => {
@@ -437,7 +439,7 @@ impl Emergency {
 
     /// Reads back the items recorded alone before this started (C60).
     async fn restore_alone(&mut self) {
-        match self.keeper.store.alone_since().await {
+        match self.keeper.node.store.alone_since().await {
             Ok(recorded) => {
                 self.recorded_alone = recorded.keys().copied().collect();
                 self.alone
@@ -466,7 +468,7 @@ impl Emergency {
         if started.is_empty() && ended.is_empty() {
             return;
         }
-        match self.keeper.store.record_alone(started, ended).await {
+        match self.keeper.node.store.record_alone(started, ended).await {
             Ok(()) => self.recorded_alone = self.alone.items().collect(),
             Err(error) => {
                 tracing::warn!(%error, "could not record which items are alone; recorded at the next look");
@@ -477,15 +479,15 @@ impl Emergency {
     /// Whether `item`, alone at an earlier look, has its copies now, or has
     /// left the catalogue.
     async fn no_longer_alone(&self, item: ItemId, online: &BTreeSet<MemberId>) -> bool {
-        let held_here = self.keeper.holdings.holds(item);
+        let held_here = self.keeper.node.holdings.holds(item);
         if has_its_copies(
             held_here,
-            &self.keeper.availability.real_holders(&item),
+            &self.keeper.node.availability.real_holders(&item),
             online,
         ) {
             return true;
         }
-        match self.keeper.store.item(item).await {
+        match self.keeper.node.store.item(item).await {
             Ok(stored) => stored.is_none(),
             Err(error) => {
                 tracing::warn!(%item, %error, "could not read an item alone; it keeps its time until the next look");
@@ -538,11 +540,11 @@ impl Emergency {
         online: &BTreeSet<MemberId>,
         due_for: Duration,
     ) -> Result<bool, StoreError> {
-        let Some(stored) = self.keeper.store.item(item).await? else {
+        let Some(stored) = self.keeper.node.store.item(item).await? else {
             return Ok(false);
         };
-        let me = self.keeper.me;
-        let group = custody_group(&self.keeper.membership.borrow());
+        let me = self.keeper.node.me;
+        let group = custody_group(&self.keeper.node.membership.borrow());
         let rank = group
             .after_custodians(&stored.custody_item())
             .filter(|member| *member != holder && (*member == me || online.contains(member)))

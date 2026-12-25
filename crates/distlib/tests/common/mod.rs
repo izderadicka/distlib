@@ -19,12 +19,11 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     num::NonZeroU32,
     path::Path,
-    sync::Arc,
     time::Duration,
 };
 
 use distlib::Runtime;
-use distlib_api::{Api, UnprojectedAdds, UnpublishedOwn};
+use distlib_api::Api;
 use distlib_consensus::{MemberProfile, MembershipEvent};
 use distlib_core::{
     Config, ContentHash, CoreMember, DataDir, FileRecord, GroupSettings, Item, ItemId, MemberId,
@@ -213,30 +212,7 @@ pub async fn until_projected(runtime: &Runtime, item: ItemId, files: usize, who:
 /// An `Api` wired to `runtime`'s own pieces: what `distlib::commands::run`
 /// assembles, minus the HTTP listener, for tests that call `Api::call`.
 pub fn api(runtime: &Runtime, key: &SecretKey) -> Api {
-    Api {
-        node: Arc::clone(runtime.node()),
-        secret: key.clone(),
-        net: NetConfig::default(),
-        projection: runtime.projection().handle(),
-        catalogue: runtime.catalogue().clone(),
-        blobs: runtime.blobs().clone(),
-        store: runtime.store().clone(),
-        search: runtime.search().clone(),
-        availability: runtime.availability().clone(),
-        tasks: runtime.tasks().clone(),
-        downloads: runtime.downloads().to_path_buf(),
-        uploads: runtime.uploads().clone(),
-        custody: runtime.custody().clone(),
-        coverage: runtime.coverage().clone(),
-        probes: runtime.probes().clone(),
-        repairs: runtime.repairs().clone(),
-        checks: runtime.checks().clone(),
-        pins: runtime.pins().counts(),
-        storage: runtime.storage().clone(),
-        collections: runtime.collections(),
-        unpublished_own: UnpublishedOwn::default(),
-        unprojected_adds: UnprojectedAdds::default(),
-    }
+    runtime.api(key, &NetConfig::default())
 }
 
 /// Long enough for in-process nodes to elect, replicate, reconcile, project,

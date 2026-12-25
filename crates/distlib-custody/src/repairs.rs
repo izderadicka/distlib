@@ -12,19 +12,16 @@ use std::{
     },
 };
 
-use distlib_consensus::MembershipState;
 use distlib_core::{ContentHash, ItemId, MemberId, lock};
-use distlib_net::{Blobs, NetError};
+use distlib_net::NetError;
 use distlib_store::{Store, StoreError};
-use distlib_sync::{Availability, Holdings, availability::ask_order};
+use distlib_sync::{Holdings, availability::ask_order};
 use serde::Serialize;
 use thiserror::Error;
-use tokio::{
-    sync::{Notify, watch},
-    time::Instant,
-};
+use tokio::{sync::Notify, time::Instant};
 
 use crate::{
+    NodeHandles,
     background_task::BackgroundTask,
     damage::DamageRecord,
     retry::Failures,
@@ -33,16 +30,7 @@ use crate::{
 
 /// What repairs are made from.
 pub struct RepairSources {
-    pub me: MemberId,
-    /// Who else to ask, after the item's holders.
-    pub membership: watch::Receiver<MembershipState>,
-    /// Which items a blob is a file of.
-    pub store: Store,
-    pub blobs: Blobs,
-    /// Who holds each item, and who is online.
-    pub availability: Availability,
-    /// What this node announces: a damaged copy is withheld from it.
-    pub holdings: Holdings,
+    pub node: NodeHandles,
     /// The free space a repair writes into.
     pub storage: Storage,
     /// The damaged copies kept on disk: those it holds are repaired first.
@@ -117,8 +105,8 @@ impl Repairs {
         // once, not when the next damage is found.
         found.added.notify_one();
         let (store, holdings, damage) = (
-            sources.store.clone(),
-            sources.holdings.clone(),
+            sources.node.store.clone(),
+            sources.node.holdings.clone(),
             sources.damage.clone(),
         );
         let task = BackgroundTask::spawn(run(sources, Arc::clone(&found)));
@@ -220,7 +208,7 @@ async fn run(sources: RepairSources, found: Arc<Found>) {
                         found.repaired.fetch_add(1, Ordering::Relaxed);
                         tracing::info!(%hash, "a damaged copy was put right");
                     }
-                    sources.holdings.repaired(hash);
+                    sources.node.holdings.repaired(hash);
                     sources.damage.remove(hash);
                 }
                 Err(error) => {
@@ -235,15 +223,16 @@ async fn run(sources: RepairSources, found: Arc<Found>) {
 
 /// Repairs `hash` from the holders of the items it is a file of first.
 async fn try_once(sources: &RepairSources, hash: ContentHash) -> Result<Tried, RepairError> {
-    if !sources.blobs.has(hash).await? {
+    if !sources.node.blobs.has(hash).await? {
         return Ok(Tried::Gone);
     }
-    let items = sources.store.items_of_file(hash).await?;
+    let items = sources.node.store.items_of_file(hash).await?;
     // Held until the repair is done or failed, so the free space it writes
     // into is not taken from under it.
-    let room = sources.blobs.room_to_repair(hash).await?;
+    let room = sources.node.blobs.room_to_repair(hash).await?;
     let _writing = sources.storage.reserve_for_file(room).await?;
     sources
+        .node
         .blobs
         .repair(hash, &providers(sources, &items))
         .await?;
@@ -255,17 +244,18 @@ async fn try_once(sources: &RepairSources, hash: ContentHash) -> Result<Tried, R
 fn providers(sources: &RepairSources, items: &[ItemId]) -> Vec<MemberId> {
     let holders: Vec<MemberId> = items
         .iter()
-        .flat_map(|item| sources.availability.holders(item))
+        .flat_map(|item| sources.node.availability.holders(item))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let online = sources.availability.online().borrow().clone();
+    let online = sources.node.availability.online().borrow().clone();
     let members: Vec<MemberId> = sources
+        .node
         .membership
         .borrow()
         .members()
         .map(|record| record.member_id)
-        .filter(|member| *member != sources.me)
+        .filter(|member| *member != sources.node.me)
         .collect();
     ask_order(&holders, &online, members)
 }
