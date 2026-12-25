@@ -12,10 +12,10 @@
 use std::{
     collections::{BTreeSet, HashSet},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime},
 };
 
 use bytes::Bytes;
@@ -23,6 +23,7 @@ use distlib_consensus::{MembershipState, gossip};
 use distlib_core::{
     ContentHash, Event, GroupId, Heartbeat, ItemId, MemberId, SignedAddress, SignedHeartbeat,
     availability::{BASE_MAX, decode_base},
+    lock, micros_since_epoch,
 };
 use distlib_net::{Directory, Transport};
 use futures_lite::StreamExt as _;
@@ -247,12 +248,7 @@ impl Availability {
             task.abort();
             let _ = task.await;
         }
-        let said = self
-            .inner
-            .said
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let said = lock(&self.inner.said).take();
         let Some(Said {
             sender,
             group,
@@ -275,11 +271,7 @@ impl Availability {
     }
 
     fn take_task(&self) -> Option<JoinHandle<()>> {
-        self.inner
-            .task
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
+        lock(&self.inner.task).take()
     }
 }
 
@@ -289,11 +281,7 @@ impl Availability {
 /// before 1970 gives 0, the lowest, which receivers take once the run before
 /// has run out.
 fn epoch_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| {
-            u64::try_from(since.as_micros()).unwrap_or(u64::MAX)
-        })
+    micros_since_epoch(SystemTime::now())
 }
 
 /// What the task needs; see [`Availability::start`].
@@ -463,7 +451,7 @@ async fn beat(beating: Beating, mut neighbours: watch::Receiver<usize>) {
                     };
                     // Recorded before it is sent, so a goodbye always counts
                     // past it.
-                    *said.lock().unwrap_or_else(PoisonError::into_inner) = Some(Said {
+                    *lock(&said) = Some(Said {
                         sender: sender.clone(),
                         group,
                         beat: beat.clone(),
@@ -656,10 +644,6 @@ async fn until(deadline: Option<Instant>) {
         Some(deadline) => tokio::time::sleep_until(deadline).await,
         None => std::future::pending().await,
     }
-}
-
-fn lock(holders: &Mutex<Holders>) -> MutexGuard<'_, Holders> {
-    holders.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// What hearing a beat changes.
@@ -939,7 +923,9 @@ mod tests {
     #[test]
     fn the_epoch_is_the_start_time_in_microseconds() {
         let micros_now = || {
-            let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            let since = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap();
             u64::try_from(since.as_micros()).unwrap()
         };
         let before = micros_now();

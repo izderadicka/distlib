@@ -27,11 +27,11 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::SystemTime,
 };
 
-use distlib_core::{CommunityKey, ContentHash, ItemId, Key, MemberId, WishId};
+use distlib_core::{CommunityKey, ContentHash, ItemId, Key, MemberId, WishId, lock};
 use futures_lite::stream::{Stream, StreamExt as _};
 use iroh::EndpointId;
 use iroh_blobs::Hash;
@@ -188,12 +188,7 @@ impl Changes {
             // already moved the version past what was marked, so the wait below
             // returns at once instead of sleeping through it.
             self.woken.borrow_and_update();
-            let taken = std::mem::take(
-                &mut *self
-                    .pending
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
+            let taken = std::mem::take(&mut *lock(&self.pending));
             if !taken.is_empty() {
                 return Some(taken);
             }
@@ -239,10 +234,8 @@ impl News {
         self.woke.send_modify(|woke| *woke = woke.wrapping_add(1));
     }
 
-    fn batch(&self) -> std::sync::MutexGuard<'_, Batch> {
-        self.pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn batch(&self) -> MutexGuard<'_, Batch> {
+        lock(&self.pending)
     }
 }
 

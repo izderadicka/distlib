@@ -44,7 +44,7 @@ use std::{
 };
 
 use bao_tree::{ChunkNum, io::BaoContentItem};
-use distlib_core::{ContentHash, ItemId, KeepReason, KeptBlobs, MemberId, StorageUse};
+use distlib_core::{ContentHash, ItemId, KeepReason, KeptBlobs, MemberId, StorageUse, lock};
 use futures_lite::StreamExt as _;
 use iroh::Endpoint;
 use iroh_blobs::{
@@ -140,13 +140,7 @@ struct Fetching {
 
 impl Fetching {
     fn start(blobs: &Blobs, hash: ContentHash) -> Self {
-        *blobs
-            .count
-            .fetching
-            .lock()
-            .expect("no count panics while holding it")
-            .entry(hash)
-            .or_default() += 1;
+        *lock(&blobs.count.fetching).entry(hash).or_default() += 1;
         Self {
             blobs: Some(blobs.clone()),
             hash,
@@ -380,14 +374,7 @@ impl Blobs {
     /// The count, the blobs being fetched sized as they are now; `None`
     /// until [`Self::count_kept`] is done.
     async fn counted(&self) -> Result<Option<MappedMutexGuard<'_, KeptBlobs>>> {
-        let fetching: Vec<ContentHash> = self
-            .count
-            .fetching
-            .lock()
-            .expect("no count panics while holding it")
-            .keys()
-            .copied()
-            .collect();
+        let fetching: Vec<ContentHash> = lock(&self.count.fetching).keys().copied().collect();
         let counting = self.count.kept.lock().await;
         let Ok(mut kept) = MutexGuard::try_map(counting, |counting| match counting {
             Counting::Counted(kept) => Some(kept),
@@ -465,11 +452,7 @@ impl Blobs {
             Ok::<_, NetError>(())
         }
         .await;
-        let mut fetching = self
-            .count
-            .fetching
-            .lock()
-            .expect("no count panics while holding it");
+        let mut fetching = lock(&self.count.fetching);
         if let Entry::Occupied(mut running) = fetching.entry(hash) {
             *running.get_mut() -= 1;
             if *running.get() == 0 {

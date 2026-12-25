@@ -8,11 +8,11 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
-use distlib_core::MemberId;
+use distlib_core::{MemberId, lock};
 use iroh::{
     EndpointAddr,
     endpoint::{
@@ -258,7 +258,7 @@ impl AllowlistHooks {
     /// tried, and the count of how hard, without the attempts themselves
     /// deciding how much this node writes.
     fn note_refusal(&self, peer: MemberId, now: Instant) -> Option<u64> {
-        let mut refusals = self.refusals.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut refusals = lock(&self.refusals);
 
         match refusals.get_mut(&peer) {
             Some(seen) if now.duration_since(seen.last_logged) < REFUSAL_QUIET => {
@@ -299,10 +299,8 @@ impl AllowlistHooks {
     /// Nothing here panics while holding it, so a poisoned lock means an
     /// unrelated panic elsewhere; refusing to enforce membership afterwards
     /// would turn that into a security failure rather than a second bug.
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<MemberId, Vec<WeakConnectionHandle>>> {
-        self.connections
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, HashMap<MemberId, Vec<WeakConnectionHandle>>> {
+        lock(&self.connections)
     }
 }
 
@@ -431,11 +429,7 @@ mod tests {
             hooks.note_refusal(an_id(byte), now + Duration::from_millis(u64::from(byte)));
         }
 
-        let remembered = hooks
-            .refusals
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len();
+        let remembered = lock(&hooks.refusals).len();
         assert!(
             remembered <= REFUSALS_REMEMBERED,
             "kept {remembered} peers, which is more than the cap"

@@ -4,10 +4,11 @@
 
 use std::{
     num::NonZeroU64,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Mutex, MutexGuard},
     time::Duration,
 };
 
+use distlib_core::lock;
 use tokio::time::{Instant, sleep_until};
 
 /// How far ahead of its rate a pacer lets bytes through after a pause: enough
@@ -62,7 +63,7 @@ impl BytePacer {
     }
 
     fn lock(&self) -> MutexGuard<'_, PacerState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.state)
     }
 }
 

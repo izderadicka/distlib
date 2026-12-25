@@ -29,12 +29,13 @@ use std::{
     io::{self, ErrorKind},
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
 use axum::body::Body;
 use data_encoding::HEXLOWER;
+use distlib_core::lock;
 use distlib_custody::StorageError;
 use futures_lite::StreamExt as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
@@ -270,9 +271,7 @@ impl Uploads {
     }
 
     fn lock_unclaimed(&self) -> MutexGuard<'_, HashMap<UploadId, Unclaimed>> {
-        self.unclaimed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        lock(&self.unclaimed)
     }
 }
 

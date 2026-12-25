@@ -6,10 +6,10 @@ use std::{
     collections::BTreeSet,
     io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
-use distlib_core::ContentHash;
+use distlib_core::{ContentHash, lock};
 
 /// The hashes of this node's copies found damaged and not put right yet, and
 /// the file they are kept in: a JSON array of hex hashes.
@@ -81,11 +81,8 @@ impl DamageRecord {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeSet<ContentHash>> {
-        self.inner
-            .hashes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, BTreeSet<ContentHash>> {
+        lock(&self.inner.hashes)
     }
 }
 

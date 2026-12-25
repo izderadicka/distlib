@@ -19,8 +19,9 @@
 //! [`crate::raft::network::RaftProtocol`]'s own check against the voter set,
 //! and it still runs.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 
+use distlib_core::lock;
 use openraft::Raft;
 
 use crate::raft::types::TypeConfig;
@@ -122,8 +123,8 @@ impl Seat {
     /// `Arc` and nothing else. A poisoned lock would mean an unrelated panic,
     /// and refusing to answer afterwards would turn that into a node that has
     /// silently stopped taking part in consensus.
-    fn lock(&self) -> std::sync::MutexGuard<'_, SeatState> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, SeatState> {
+        lock(&self.0)
     }
 }
 

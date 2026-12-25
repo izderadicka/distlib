@@ -23,11 +23,11 @@
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
-use distlib_core::{ContentHash, Event, ItemId, Progress, TaskId};
+use distlib_core::{ContentHash, Event, ItemId, Progress, TaskId, lock};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
@@ -180,8 +180,8 @@ impl Tasks {
             .collect()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Registry> {
-        self.registry.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, Registry> {
+        lock(&self.registry)
     }
 
     /// Records how far `task_id` has got.

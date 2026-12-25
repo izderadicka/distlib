@@ -6,7 +6,7 @@
 use std::{
     collections::{BTreeSet, HashMap},
     num::NonZeroUsize,
-    sync::{Arc, Mutex, PoisonError},
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
@@ -22,13 +22,14 @@ use tokio::{
         broadcast::{self, error::RecvError},
         watch,
     },
-    task::{self, AbortHandle, JoinError, JoinHandle, JoinSet},
+    task::{self, AbortHandle, JoinError, JoinSet},
     time::{Instant, sleep_until},
 };
 use tracing::Instrument as _;
 
 use crate::{
     Custody, CustodyChange,
+    background_task::BackgroundTask,
     emergency::Emergency,
     failed_copies,
     retry::Failures,
@@ -81,14 +82,8 @@ pub struct PinCounts {
 #[derive(Debug)]
 pub struct PinManager {
     /// Custody's task, the emergency copies' and the failed copies'.
-    tasks: Mutex<Vec<JoinHandle<()>>>,
+    tasks: [BackgroundTask; 3],
     counts: watch::Receiver<PinCounts>,
-}
-
-impl Drop for PinManager {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
 }
 
 impl PinManager {
@@ -150,15 +145,11 @@ impl PinManager {
         // they start is still heard.
         let (changes, emergency_changes) = (custody.changes(), custody.changes());
         Self {
-            tasks: Mutex::new(vec![
-                tokio::spawn(pins.run(changes, events).in_current_span()),
-                tokio::spawn(
-                    emergency
-                        .run(emergency_events, emergency_changes)
-                        .in_current_span(),
-                ),
-                tokio::spawn(following_failed_copies.in_current_span()),
-            ]),
+            tasks: [
+                BackgroundTask::spawn(pins.run(changes, events)),
+                BackgroundTask::spawn(emergency.run(emergency_events, emergency_changes)),
+                BackgroundTask::spawn(following_failed_copies),
+            ],
             counts,
         }
     }
@@ -170,9 +161,8 @@ impl PinManager {
 
     /// Stops the tasks. Dropping this does the same.
     pub fn shutdown(&self) {
-        let tasks = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(PoisonError::into_inner));
-        for task in tasks {
-            task.abort();
+        for task in &self.tasks {
+            task.stop();
         }
     }
 }

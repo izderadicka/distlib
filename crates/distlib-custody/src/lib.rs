@@ -4,6 +4,7 @@
 //! Nothing here is stored: custody is a function of the log's members and
 //! pledges and the catalogue's items, computed again at every start.
 
+mod background_task;
 mod checks;
 mod coverage;
 mod damage;
@@ -20,20 +21,16 @@ mod storage;
 mod suspects;
 mod view;
 
-use std::{
-    collections::HashSet,
-    sync::{Arc, Mutex, PoisonError},
-};
+use std::{collections::HashSet, sync::Arc};
 
+use background_task::BackgroundTask;
 use distlib_consensus::MembershipState;
 use distlib_core::{CustodyGroup, CustodyItem, Event, ItemId, MemberId};
 use distlib_store::Store;
 use tokio::{
     sync::{broadcast, watch},
-    task::JoinHandle,
     time::Instant,
 };
-use tracing::Instrument as _;
 
 pub use checks::{CheckSources, CheckStatus, Checks};
 pub use coverage::{COVERAGE_EVERY, Coverage, CoverageSources, MemberCoverage};
@@ -84,15 +81,7 @@ struct Inner {
     /// `None` until the first pass after the group is known.
     view: watch::Receiver<Option<CustodyView>>,
     changes: broadcast::Sender<CustodyChange>,
-    task: Mutex<Option<JoinHandle<()>>>,
-}
-
-impl Drop for Inner {
-    fn drop(&mut self) {
-        if let Some(task) = self.task.get_mut().unwrap_or_else(PoisonError::into_inner) {
-            task.abort();
-        }
-    }
+    task: BackgroundTask,
 }
 
 impl Custody {
@@ -104,12 +93,12 @@ impl Custody {
             view: view_tx,
             changes: changes.clone(),
         };
-        let task = tokio::spawn(service::run(me, sources, published).in_current_span());
+        let task = BackgroundTask::spawn(service::run(me, sources, published));
         Self {
             inner: Arc::new(Inner {
                 view,
                 changes,
-                task: Mutex::new(Some(task)),
+                task,
             }),
         }
     }
@@ -176,15 +165,7 @@ impl Custody {
 
     /// Stops the task. Dropping the last handle does the same.
     pub fn shutdown(&self) {
-        let task = self
-            .inner
-            .task
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(task) = task {
-            task.abort();
-        }
+        self.inner.task.stop();
     }
 }
 
@@ -203,7 +184,7 @@ mod tests {
             inner: Arc::new(Inner {
                 view: watch::channel(view).1,
                 changes: broadcast::channel(1).0,
-                task: Mutex::default(),
+                task: BackgroundTask::default(),
             }),
         }
     }
