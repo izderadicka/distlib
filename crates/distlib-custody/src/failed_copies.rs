@@ -1,7 +1,7 @@
 //! The copies probes found missing (phase 5's D11), kept in availability: a
 //! custodian that failed a probe of an item within the group's
-//! `failure_window_secs` does not hold a real copy of it, for the emergency
-//! copy or for letting go of custody.
+//! `failure_window_secs`, by a prober still in the group, does not hold a real
+//! copy of it, for the emergency copy or for letting go of custody.
 
 use std::{
     collections::HashSet,
@@ -10,22 +10,23 @@ use std::{
 
 use distlib_consensus::MembershipState;
 use distlib_core::{ItemId, MemberId};
-use distlib_sync::{Availability, Catalogue, RecordedFailure};
+use distlib_sync::{Availability, Catalogue, RecordedFailure, SyncError};
 use tokio::sync::watch;
 
 /// Keeps `availability`'s failed copies to the failures in `catalogue`: read
-/// again at each change, and when the oldest leaves the window.
+/// again at each change of them or of the membership, and when the oldest
+/// leaves the window.
 pub(crate) async fn follow(
     catalogue: Catalogue,
     availability: Availability,
-    membership: watch::Receiver<MembershipState>,
+    mut membership: watch::Receiver<MembershipState>,
 ) {
     catalogue.ready().await;
     // Taken before the first read, so a change during it is not missed.
     let mut changed = catalogue.probe_failures_changed();
     loop {
-        let window = failure_window(&membership.borrow());
-        let next_out = match catalogue.probe_failures().await {
+        let window = failure_window(&membership.borrow_and_update());
+        let next_out = match failures_by_members(&catalogue, &membership).await {
             Ok(failures) => {
                 let (failed_copies, next_out) = failed_within(&failures, window, SystemTime::now());
                 availability.set_failed_copies(failed_copies);
@@ -41,9 +42,26 @@ pub(crate) async fn follow(
                 tracing::error!("the catalogue is gone; failed copies are no longer followed");
                 return;
             },
+            changed = membership.changed() => if changed.is_err() {
+                tracing::error!("the log is gone; failed copies are no longer followed");
+                return;
+            },
             () = tokio::time::sleep(next_out.unwrap_or_default()), if next_out.is_some() => {}
         }
     }
+}
+
+/// The failures in `catalogue` whose prober is still in the group. One who was
+/// expelled can no longer clear theirs, and may have recorded it only because
+/// the expulsion cut a probe short (C73).
+pub(crate) async fn failures_by_members(
+    catalogue: &Catalogue,
+    membership: &watch::Receiver<MembershipState>,
+) -> Result<Vec<RecordedFailure>, SyncError> {
+    let mut failures = catalogue.probe_failures().await?;
+    let membership = membership.borrow();
+    failures.retain(|recorded| membership.is_member(&recorded.prober));
+    Ok(failures)
 }
 
 /// The group's `failure_window_secs`: how long a failure counts.

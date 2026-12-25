@@ -1200,6 +1200,73 @@ async fn two_probers_turn_a_member_red_on_every_node_and_one_does_not() {
     }
 }
 
+/// C73: the third member has recorded a failure of the founder's copy, which
+/// is whole. The copy counts again once the third is expelled, as it can no
+/// longer clear the failure. Probes are off, so nothing else clears it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_no_longer_counts_once_its_prober_is_expelled() {
+    init_logging();
+    let dir = TempDir::new().unwrap();
+    let probes_off = GroupSettings {
+        probes: false,
+        ..settings()
+    };
+    let ([founder, second, third], book, blob) =
+        a_book_kept(dir.path(), &probes_off, PLEDGES).await;
+    let founders_copy_is_real = || async {
+        second
+            .runtime
+            .availability()
+            .real_holders(&book)
+            .contains(&founder.id)
+    };
+    until("the founder's copy counts", founders_copy_is_real, |real| {
+        *real
+    })
+    .await;
+
+    let failure = ProbeFailure {
+        blob,
+        chunk: 0,
+        in_a_row: 1,
+    };
+    third.runtime.catalogue().ready().await;
+    third
+        .runtime
+        .catalogue()
+        .record_probe_failure(founder.id, book, &failure)
+        .await
+        .unwrap();
+    until(
+        "the third's failure stops it counting",
+        founders_copy_is_real,
+        |real| !*real,
+    )
+    .await;
+
+    let proposed = founder
+        .call(
+            "group.propose_expel",
+            json!({ "member": third.id, "reason": "leaving" }),
+        )
+        .await
+        .unwrap();
+    second
+        .call("group.approve", json!({ "proposal": proposed["proposal"] }))
+        .await
+        .unwrap();
+    until(
+        "it counts again once the third is expelled",
+        founders_copy_is_real,
+        |real| *real,
+    )
+    .await;
+
+    for node in [founder, second, third] {
+        node.runtime.shutdown().await;
+    }
+}
+
 /// The founder and the third member have each recorded a failure of the
 /// second. An expulsion with evidence proposes with a reason that names both,
 /// after the reason given, within the log's `MAX_REASON`; one of a member

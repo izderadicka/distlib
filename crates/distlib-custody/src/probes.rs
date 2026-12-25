@@ -20,7 +20,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::{
     Coverage, Custody, NodeHandles,
     background_task::BackgroundTask,
-    failed_copies::{failure_window, left_in_window},
+    failed_copies::{failure_window, failures_by_members, left_in_window},
 };
 
 /// How long a probe waits to connect, and then for its chunk.
@@ -245,7 +245,7 @@ async fn latest_evidence(
     member: MemberId,
 ) -> Result<Option<Target>, SyncError> {
     let window = failure_window(&sources.node.membership.borrow());
-    let failures = sources.catalogue.probe_failures().await?;
+    let failures = failures_by_members(&sources.catalogue, &sources.node.membership).await?;
     Ok(
         latest_failure_of(&failures, member, window, SystemTime::now())
             .map(|recorded| Target::recorded(member, recorded.item, &recorded.failure))
@@ -325,7 +325,7 @@ async fn suspect_target(
         .collect();
     let window = failure_window(&membership.borrow());
     let others = others_failures(
-        &catalogue.probe_failures().await?,
+        &failures_by_members(catalogue, membership).await?,
         *me,
         window,
         SystemTime::now(),
