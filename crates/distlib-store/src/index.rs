@@ -23,10 +23,10 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex},
 };
 
-use distlib_core::{Item, ItemId};
+use distlib_core::{Item, ItemId, lock};
 use tantivy::{
     Index as TantivyIndex, IndexReader, IndexWriter, ReloadPolicy, Term,
     collector::{Count, TopDocs},
@@ -194,7 +194,7 @@ impl SearchIndex {
         let fields = self.fields;
         let writer = Arc::clone(&self.writer);
         tokio::task::spawn_blocking(move || {
-            let writer = writer.lock().unwrap_or_else(PoisonError::into_inner);
+            let writer = lock(&writer);
             upsert(
                 writer.as_ref().ok_or(StoreError::IndexClosed)?,
                 fields,
@@ -217,7 +217,7 @@ impl SearchIndex {
         let writer = Arc::clone(&self.writer);
         let reader = self.reader.clone();
         tokio::task::spawn_blocking(move || {
-            let mut writer = writer.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut writer = lock(&writer);
             let writer = writer.as_mut().ok_or(StoreError::IndexClosed)?;
             writer.commit().map_err(StoreError::index("committed"))?;
             reader.reload().map_err(StoreError::index("reloaded"))
@@ -246,7 +246,7 @@ impl SearchIndex {
     pub async fn close(&self) -> Result<()> {
         let writer = Arc::clone(&self.writer);
         tokio::task::spawn_blocking(move || {
-            let taken = writer.lock().unwrap_or_else(PoisonError::into_inner).take();
+            let taken = lock(&writer).take();
             match taken {
                 Some(writer) => writer
                     .wait_merging_threads()

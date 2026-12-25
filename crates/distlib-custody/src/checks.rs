@@ -6,17 +6,16 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use distlib_core::ContentHash;
+use distlib_core::{ContentHash, micros_since_epoch};
 use distlib_net::Blobs;
 use serde::{Deserialize, Serialize};
-use tokio::{sync::watch, task::JoinHandle};
-use tracing::Instrument as _;
+use tokio::sync::watch;
 
-use crate::{Repairs, damage::write_whole};
+use crate::{Repairs, background_task::BackgroundTask, damage::write_whole};
 
 /// What the checks are made with.
 pub struct CheckSources {
@@ -49,15 +48,7 @@ pub struct Checks {
 #[derive(Debug)]
 struct Inner {
     status: watch::Receiver<CheckStatus>,
-    task: Mutex<Option<JoinHandle<()>>>,
-}
-
-impl Drop for Inner {
-    fn drop(&mut self) {
-        if let Some(task) = self.task.get_mut().unwrap_or_else(PoisonError::into_inner) {
-            task.abort();
-        }
-    }
+    task: BackgroundTask,
 }
 
 /// The least time between two checks, so a node keeping only small blobs
@@ -73,13 +64,13 @@ impl Checks {
     pub fn start(sources: CheckSources) -> Self {
         let progress = Progress::load(&sources.progress_file);
         let (status_tx, status) = watch::channel(progress.status());
-        let task = (sources.percent_per_week > 0)
-            .then(|| tokio::spawn(run(sources, progress, status_tx).in_current_span()));
+        let task = if sources.percent_per_week > 0 {
+            BackgroundTask::spawn(run(sources, progress, status_tx))
+        } else {
+            BackgroundTask::default()
+        };
         Self {
-            inner: Arc::new(Inner {
-                status,
-                task: Mutex::new(task),
-            }),
+            inner: Arc::new(Inner { status, task }),
         }
     }
 
@@ -90,15 +81,7 @@ impl Checks {
 
     /// Stops the task. Dropping the last handle does the same.
     pub fn shutdown(&self) {
-        let task = self
-            .inner
-            .task
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(task) = task {
-            task.abort();
-        }
+        self.inner.task.stop();
     }
 }
 
@@ -134,7 +117,7 @@ impl Progress {
 
     /// `hash` checked at `now`; `wrapped` if it began a new pass.
     fn checked(&mut self, hash: ContentHash, wrapped: bool, now: SystemTime) {
-        let now = micros(now);
+        let now = micros_since_epoch(now);
         if wrapped {
             self.last_pass_finished = Some(now);
         }
@@ -151,12 +134,6 @@ impl Progress {
             last_pass_finished: self.last_pass_finished.map(time),
         }
     }
-}
-
-fn micros(time: SystemTime) -> u64 {
-    time.duration_since(UNIX_EPOCH).map_or(0, |since| {
-        u64::try_from(since.as_micros()).unwrap_or(u64::MAX)
-    })
 }
 
 /// Where in `kept`, in hash order, to check next after `after`, and whether

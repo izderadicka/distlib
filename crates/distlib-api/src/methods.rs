@@ -8,8 +8,8 @@ use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex, MutexGuard},
+    time::SystemTime,
 };
 
 use axum::body::Body;
@@ -19,7 +19,7 @@ use distlib_consensus::{
 use distlib_core::{
     Bookmark, BookmarkId, Comment, ContentHash, FileRecord, Item, ItemFields, ItemId, ItemKind,
     KeepReason, MemberId, NetConfig, NodeAddr, PledgeStanding, Rating, ResolvedWish, Review,
-    Series, TaskId, Ticket, Wish, WishFields, WishId, WishStatus,
+    Series, TaskId, Ticket, Wish, WishFields, WishId, WishStatus, lock, micros_since_epoch,
 };
 use distlib_custody::{
     CheckStatus, Checks, Coverage, Custody, PinCounts, Probes, Repairs, Reservation, Room, Storage,
@@ -151,8 +151,8 @@ impl UnpublishedOwn {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<BTreeSet<ItemId>>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, Option<BTreeSet<ItemId>>> {
+        lock(&self.0)
     }
 }
 
@@ -1806,14 +1806,6 @@ fn checks_block(status: CheckStatus) -> Value {
     })
 }
 
-/// `time` in microseconds since the epoch, as every time in this API is. A
-/// clock before 1970 gives 0 rather than an error.
-fn micros_since_epoch(time: SystemTime) -> u64 {
-    time.duration_since(UNIX_EPOCH).map_or(0, |since| {
-        u64::try_from(since.as_micros()).unwrap_or(u64::MAX)
-    })
-}
-
 /// One bookmark as `library.item` and `community.bookmarks` give it.
 fn bookmark_json(stored: &StoredBookmark) -> Value {
     json!({
@@ -2525,7 +2517,7 @@ mod tests {
 
     #[test]
     fn the_checks_block_has_its_golden_encoding() {
-        let at = |micros| UNIX_EPOCH + Duration::from_micros(micros);
+        let at = |micros| SystemTime::UNIX_EPOCH + Duration::from_micros(micros);
         let status = CheckStatus {
             pass_started: Some(at(1_700_000_000_000_000)),
             last_pass_finished: None,

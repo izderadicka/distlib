@@ -31,13 +31,13 @@
 
 use std::{
     collections::{BTreeSet, VecDeque},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use tokio::{sync::watch, time::Instant};
 
-use distlib_core::{MemberId, NodeAddr};
+use distlib_core::{MemberId, NodeAddr, lock};
 
 use serde::Serialize;
 
@@ -155,10 +155,7 @@ pub type SharedSources = Arc<Mutex<Sources>>;
 /// — so a poisoned lock means an unrelated panic, and refusing to follow
 /// afterwards would turn that into a second failure.
 pub fn read(sources: &SharedSources) -> Sources {
-    sources
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()
+    lock(sources).clone()
 }
 
 /// Keeps this node's copy of the log up to date, forever.
@@ -458,7 +455,7 @@ async fn fetch_log_from_core_nodes(
             }) => {
                 // Take the new view of the group before applying, so that even
                 // a batch that fails to store leaves us knowing where to ask.
-                *sources.lock().unwrap_or_else(PoisonError::into_inner) = Sources {
+                *lock(sources) = Sources {
                     core: source.core,
                     leader: source.leader,
                 };
@@ -481,7 +478,7 @@ async fn fetch_log_from_core_nodes(
                     leader: source.leader,
                 };
                 candidates.extend(redirected.candidates(me));
-                *sources.lock().unwrap_or_else(PoisonError::into_inner) = redirected;
+                *lock(sources) = redirected;
             }
 
             // Reachable, but with nothing to give: a core node that has not

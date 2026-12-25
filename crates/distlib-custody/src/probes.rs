@@ -6,24 +6,21 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, PoisonError, Weak},
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
 
 use distlib_consensus::MembershipState;
-use distlib_core::{ContentHash, ItemId, MemberId, ProbeFailure};
+use distlib_core::{ContentHash, ItemId, MemberId, ProbeFailure, lock};
 use distlib_net::{Blobs, NetError, blobs::Probed};
 use distlib_store::{Store, StoreError};
 use distlib_sync::{Availability, Catalogue, Holdings, RecordedFailure, SyncError};
 use serde::Serialize;
-use tokio::{
-    sync::{Mutex as AsyncMutex, watch},
-    task::JoinHandle,
-};
-use tracing::Instrument as _;
+use tokio::sync::{Mutex as AsyncMutex, watch};
 
 use crate::{
     Coverage, Custody,
+    background_task::BackgroundTask,
     failed_copies::{failure_window, left_in_window},
 };
 
@@ -64,6 +61,7 @@ pub struct ProbeSources {
 #[derive(Clone)]
 pub struct Probes {
     inner: Arc<Inner>,
+    task: Arc<BackgroundTask>,
 }
 
 impl std::fmt::Debug for Probes {
@@ -85,15 +83,6 @@ struct Inner {
     /// take turns.
     mine: AsyncMutex<Option<OwnFailures>>,
     counts: Mutex<ProbeCounts>,
-    task: Mutex<Option<JoinHandle<()>>>,
-}
-
-impl Drop for Inner {
-    fn drop(&mut self) {
-        if let Some(task) = self.task.get_mut().unwrap_or_else(PoisonError::into_inner) {
-            task.abort();
-        }
-    }
 }
 
 impl Probes {
@@ -103,11 +92,12 @@ impl Probes {
             sources,
             mine: AsyncMutex::new(None),
             counts: Mutex::default(),
-            task: Mutex::default(),
         });
-        let task = tokio::spawn(run(Arc::downgrade(&inner)).in_current_span());
-        *lock(&inner.task) = Some(task);
-        Self { inner }
+        let task = BackgroundTask::spawn(run(Arc::clone(&inner)));
+        Self {
+            inner,
+            task: Arc::new(task),
+        }
     }
 
     pub fn counts(&self) -> ProbeCounts {
@@ -125,14 +115,8 @@ impl Probes {
 
     /// Stops the task. Dropping the last handle does the same.
     pub fn shutdown(&self) {
-        if let Some(task) = lock(&self.inner.task).take() {
-            task.abort();
-        }
+        self.task.stop();
     }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Why a probe was not made, or its outcome not recorded.
@@ -154,13 +138,8 @@ pub enum ProbeError {
     Random(#[from] getrandom::Error),
 }
 
-async fn run(inner: Weak<Inner>) {
-    let Some(mut membership) = inner
-        .upgrade()
-        .map(|inner| inner.sources.membership.clone())
-    else {
-        return;
-    };
+async fn run(inner: Arc<Inner>) {
+    let mut membership = inner.sources.membership.clone();
     // The settings come with the group, and never change after.
     let Ok(every) = membership
         .wait_for(|state| state.group_id().is_some())
@@ -172,9 +151,6 @@ async fn run(inner: Weak<Inner>) {
     };
     loop {
         tokio::time::sleep(every).await;
-        let Some(inner) = inner.upgrade() else {
-            return;
-        };
         if let Err(error) = inner.probe_once().await {
             tracing::warn!(%error, "could not make a probe; trying again at the next");
         }

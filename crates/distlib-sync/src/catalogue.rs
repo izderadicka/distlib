@@ -28,7 +28,7 @@ use std::{
 use distlib_consensus::{MembershipState, gossip::reachable};
 use distlib_core::{
     Absorbed, Bookmark, BookmarkId, Comment, CommunityKey, ContentHash, GroupId, Item, ItemId, Key,
-    MemberId, ProbeFailure, Rating, Review, Wish, WishId, community::CLEARED,
+    MemberId, ProbeFailure, Rating, Review, Wish, WishId, community::CLEARED, lock,
 };
 use distlib_net::{Directory, Protocols, Transport};
 use futures_lite::stream::StreamExt as _;
@@ -1203,13 +1203,7 @@ impl Catalogue {
 
     /// Stops the subsystem's own task. The engines stop with the router.
     pub fn shutdown(&self) {
-        if let Some(task) = self
-            .inner
-            .task
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
+        if let Some(task) = lock(&self.inner.task).take() {
             task.abort();
         }
     }

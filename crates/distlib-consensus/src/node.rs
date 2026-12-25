@@ -9,11 +9,11 @@
 use std::{
     collections::BTreeMap,
     path::Path,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
-use distlib_core::{GroupSettings, MemberId, NodeAddr, RawMemberId, SignedAddress};
+use distlib_core::{GroupSettings, MemberId, NodeAddr, RawMemberId, SignedAddress, lock};
 use distlib_net::{
     AddressBook, AllowlistHooks, AllowlistWriter, Connections, Directory, Protocols, Transport,
     alpn, ping::PingProtocol,
@@ -525,7 +525,7 @@ type RoleTask = Arc<Mutex<Option<JoinHandle<()>>>>;
 
 /// Stops and forgets a role's task, if it is running.
 fn stop(task: &RoleTask) {
-    if let Some(handle) = task.lock().unwrap_or_else(PoisonError::into_inner).take() {
+    if let Some(handle) = lock(task).take() {
         handle.abort();
     }
 }
@@ -558,7 +558,7 @@ async fn ask_once_for_the_directory(me: MemberId, client: MemberlogClient, sourc
 
 /// Hands a role's task over to be held for the life of the node.
 fn start(task: &RoleTask, handle: JoinHandle<()>) {
-    *task.lock().unwrap_or_else(PoisonError::into_inner) = Some(handle);
+    *lock(task) = Some(handle);
 }
 
 /// A running consensus node.
@@ -1584,7 +1584,7 @@ async fn stand_down(role: &Role, seated_at: u64) -> bool {
             ))
         })
         .collect();
-    *role.sources.lock().unwrap_or_else(PoisonError::into_inner) = Sources { core, leader: None };
+    *lock(&role.sources) = Sources { core, leader: None };
 
     if !role.state_machine.membership().is_member(&role.me) {
         finish_expulsion(role).await;

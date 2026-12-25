@@ -15,12 +15,12 @@ use std::{
     fmt, io,
     num::NonZeroU64,
     path::{Path, PathBuf},
-    sync::{Arc, MutexGuard, PoisonError},
+    sync::{Arc, MutexGuard},
     time::SystemTime,
 };
 
 use distlib_consensus::MembershipState;
-use distlib_core::{ContentHash, ItemId, KeepReason, MemberId, Percent};
+use distlib_core::{ContentHash, ItemId, KeepReason, MemberId, Percent, lock};
 use distlib_net::{Blobs, NetError};
 use distlib_store::{Store, StoreError};
 use distlib_sync::{Availability, Holdings};
@@ -55,9 +55,7 @@ impl fmt::Debug for Inner {
 
 impl Inner {
     fn in_flight(&self) -> MutexGuard<'_, InFlight> {
-        self.in_flight
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        lock(&self.in_flight)
     }
 }
 

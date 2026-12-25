@@ -16,10 +16,11 @@
 //! after that answer, so a slow answer does not let go of what it needs.
 
 use std::{
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
+use distlib_core::lock;
 use iroh_blobs::{api::TempTag, store::ProtectCb};
 use iroh_docs::engine::ProtectCallbackHandler;
 use tokio::time::Instant;
@@ -115,7 +116,7 @@ impl WritesSinceTheLastPass {
     }
 
     fn lock(&self) -> MutexGuard<'_, HeldWrites> {
-        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.held)
     }
 }
 

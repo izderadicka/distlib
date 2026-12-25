@@ -7,13 +7,13 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
 
 use distlib_consensus::MembershipState;
-use distlib_core::{ContentHash, ItemId, MemberId};
+use distlib_core::{ContentHash, ItemId, MemberId, lock};
 use distlib_net::{Blobs, NetError};
 use distlib_store::{Store, StoreError};
 use distlib_sync::{Availability, Holdings, availability::ask_order};
@@ -21,12 +21,11 @@ use serde::Serialize;
 use thiserror::Error;
 use tokio::{
     sync::{Notify, watch},
-    task::JoinHandle,
     time::Instant,
 };
-use tracing::Instrument as _;
 
 use crate::{
+    background_task::BackgroundTask,
     damage::DamageRecord,
     retry::Failures,
     storage::{Storage, StorageError},
@@ -90,15 +89,7 @@ struct Inner {
     store: Store,
     holdings: Holdings,
     damage: DamageRecord,
-    task: Mutex<Option<JoinHandle<()>>>,
-}
-
-impl Drop for Inner {
-    fn drop(&mut self) {
-        if let Some(task) = self.task.get_mut().unwrap_or_else(PoisonError::into_inner) {
-            task.abort();
-        }
-    }
+    task: BackgroundTask,
 }
 
 /// Damaged copies handed over and not tried yet, each once however often it
@@ -112,7 +103,7 @@ struct Found {
 
 impl Found {
     fn take(&self) -> BTreeSet<ContentHash> {
-        std::mem::take(&mut *self.hashes.lock().unwrap_or_else(PoisonError::into_inner))
+        std::mem::take(&mut *lock(&self.hashes))
     }
 }
 
@@ -121,11 +112,7 @@ impl Repairs {
     /// recorded before.
     pub fn start(sources: RepairSources) -> Self {
         let found = Arc::new(Found::default());
-        found
-            .hashes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .extend(sources.damage.hashes());
+        lock(&found.hashes).extend(sources.damage.hashes());
         // Kept for the task, which waits for it: those recorded are tried at
         // once, not when the next damage is found.
         found.added.notify_one();
@@ -134,14 +121,14 @@ impl Repairs {
             sources.holdings.clone(),
             sources.damage.clone(),
         );
-        let task = tokio::spawn(run(sources, Arc::clone(&found)).in_current_span());
+        let task = BackgroundTask::spawn(run(sources, Arc::clone(&found)));
         Self {
             inner: Arc::new(Inner {
                 found,
                 store,
                 holdings,
                 damage,
-                task: Mutex::new(Some(task)),
+                task,
             }),
         }
     }
@@ -153,11 +140,7 @@ impl Repairs {
         withhold(&self.inner.store, &self.inner.holdings, hash).await;
         self.inner.damage.add(hash);
         let found = &self.inner.found;
-        found
-            .hashes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(hash);
+        lock(&found.hashes).insert(hash);
         found.added.notify_one();
     }
 
@@ -172,15 +155,7 @@ impl Repairs {
 
     /// Stops the task. Dropping the last handle does the same.
     pub fn shutdown(&self) {
-        let task = self
-            .inner
-            .task
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(task) = task {
-            task.abort();
-        }
+        self.inner.task.stop();
     }
 }
 

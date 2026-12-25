@@ -19,12 +19,12 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::Cursor,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
     },
 };
 
-use distlib_core::{MemberId, NodeAddr};
+use distlib_core::{MemberId, NodeAddr, lock};
 use openraft::{
     EntryPayload, ErrorSubject, ErrorVerb, LogId, RaftSnapshotBuilder, Snapshot, SnapshotMeta,
     StorageError, StorageIOError, StoredMembership, storage::RaftStateMachine,
@@ -165,11 +165,7 @@ impl StateMachineStore {
                 .send_replace(applied.membership.clone());
             *store.lock()? = applied;
         }
-        *store
-            .inner
-            .promotion
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = read_key::<Option<Promotion>>(
+        *lock(&store.inner.promotion) = read_key::<Option<Promotion>>(
             &store.inner.db,
             SM,
             PROMOTION,
@@ -385,18 +381,13 @@ impl StateMachineStore {
     /// Trust expires only when Raft itself reaches the promotion's boundary.
     /// Replaying an older founded projection must not close this window.
     pub(crate) fn promotion(&self) -> Option<Promotion> {
-        self.inner
-            .promotion
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-            .filter(|promotion| {
-                self.inner
-                    .raft_membership
-                    .borrow()
-                    .log_id()
-                    .is_none_or(|id| id.index < promotion.at)
-            })
+        lock(&self.inner.promotion).clone().filter(|promotion| {
+            self.inner
+                .raft_membership
+                .borrow()
+                .log_id()
+                .is_none_or(|id| id.index < promotion.at)
+        })
     }
 
     async fn reset_projection(&self, promotion: Option<Promotion>) -> StorageResult<()> {
@@ -424,11 +415,7 @@ impl StateMachineStore {
         })
         .await?;
 
-        *self
-            .inner
-            .promotion
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = promotion;
+        *lock(&self.inner.promotion) = promotion;
 
         // Announced like any other change, and this one matters more than most:
         // it is what tells the allowlist task to stop publishing and hold what
@@ -536,10 +523,7 @@ impl StateMachineStore {
     /// turn every caller, from the allowlist to the API, fallible over a state
     /// that cannot reach them otherwise.
     fn peek(&self) -> MutexGuard<'_, Applied> {
-        self.inner
-            .applied
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        lock(&self.inner.applied)
     }
 }
 

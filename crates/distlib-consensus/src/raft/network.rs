@@ -21,11 +21,11 @@
 
 use std::{
     collections::BTreeSet,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
-use distlib_core::{MemberId, NodeAddr, RawMemberId};
+use distlib_core::{MemberId, NodeAddr, RawMemberId, lock};
 use distlib_net::{Connections, IsRejection, NOT_A_VOTER_REASON, NetError, alpn, close_code};
 use iroh::{
     Endpoint, EndpointAddr, RelayUrl,
@@ -145,8 +145,8 @@ impl TrustedCore {
     }
 
     /// A poison-tolerant lock; the guard covers a set lookup and nothing else.
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeSet<MemberId>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, BTreeSet<MemberId>> {
+        lock(&self.0)
     }
 }
 
@@ -637,10 +637,7 @@ impl RaftClient {
             .unreachable()
         };
 
-        let dialing = self
-            .dialing
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        let dialing = lock(&self.dialing)
             .as_ref()
             .is_some_and(|dial| !dial.is_finished());
         if dialing {
@@ -658,7 +655,7 @@ impl RaftClient {
             Err(_) => {
                 // Its result lands in `connections`; a failure is dialled
                 // again at the next try after this one's backoff.
-                *self.dialing.lock().unwrap_or_else(PoisonError::into_inner) = Some(dial);
+                *lock(&self.dialing) = Some(dial);
                 still_dialling()
             }
         }

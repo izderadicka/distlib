@@ -17,10 +17,10 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
-use distlib_core::MemberId;
+use distlib_core::{MemberId, lock};
 use iroh::{Endpoint, EndpointAddr, endpoint::Connection};
 
 use crate::error::{NetError, Result};
@@ -127,7 +127,7 @@ impl Connections {
     /// lock means an unrelated panic elsewhere, and refusing to hand out
     /// connections afterwards would turn that into a second failure.
     fn lock(&self) -> MutexGuard<'_, HashMap<Key, Connection>> {
-        self.open.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.open)
     }
 }
 

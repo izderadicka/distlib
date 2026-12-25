@@ -3,13 +3,13 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use distlib_core::{
     Bookmark, BookmarkId, Comment, ContentHash, CustodyItem, FileRecord, Item, ItemId, MemberId,
-    Rating, Review, Series, Wish, WishId,
+    Rating, Review, Series, Wish, WishId, lock,
 };
 use rusqlite::{
     Connection, OptionalExtension as _, Row, Statement, Transaction, params, types::Type,
@@ -755,7 +755,7 @@ impl Store {
     {
         let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
-            let mut conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut conn = lock(&conn);
             let tx = conn.transaction()?;
             let done = work(&tx)?;
             tx.commit()?;
@@ -774,7 +774,7 @@ impl Store {
     {
         let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
-            let conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
+            let conn = lock(&conn);
             work(&conn)
         })
         .await

@@ -5,22 +5,17 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use distlib_consensus::MembershipState;
-use distlib_core::{CustodyGroup, CustodyItem, ItemId, MemberId};
+use distlib_core::{CustodyGroup, CustodyItem, ItemId, MemberId, lock};
 use distlib_sync::{Availability, Holdings};
 use serde::{Deserialize, Serialize};
-use tokio::{
-    sync::watch,
-    task::{JoinError, JoinHandle},
-    time::Instant,
-};
-use tracing::Instrument as _;
+use tokio::{sync::watch, task::JoinError, time::Instant};
 
-use crate::Custody;
+use crate::{Custody, background_task::BackgroundTask};
 
 /// How often coverage is worked out again, unless beats come more often.
 pub const COVERAGE_EVERY: Duration = Duration::from_secs(30);
@@ -55,42 +50,31 @@ pub struct CoverageSources {
 /// Every judged member's coverage, worked out again in the background.
 #[derive(Debug, Clone)]
 pub struct Coverage {
-    inner: Arc<Inner>,
-}
-
-#[derive(Debug, Default)]
-struct Inner {
-    counted: Mutex<HashMap<MemberId, MemberCoverage>>,
-    task: Mutex<Option<JoinHandle<()>>>,
-}
-
-impl Drop for Inner {
-    fn drop(&mut self) {
-        if let Some(task) = self.task.get_mut().unwrap_or_else(PoisonError::into_inner) {
-            task.abort();
-        }
-    }
+    counted: Arc<Mutex<HashMap<MemberId, MemberCoverage>>>,
+    task: Arc<BackgroundTask>,
 }
 
 impl Coverage {
     /// Starts working out coverage every `every`.
     pub fn start(sources: CoverageSources, every: Duration) -> Self {
-        let inner = Arc::new(Inner::default());
-        let task = tokio::spawn(run(sources, every, Arc::downgrade(&inner)).in_current_span());
-        *lock(&inner.task) = Some(task);
-        Self { inner }
+        let counted = Arc::default();
+        let task = BackgroundTask::spawn(run(sources, every, Arc::clone(&counted)));
+        Self {
+            counted,
+            task: Arc::new(task),
+        }
     }
 
     /// `member`'s coverage as last worked out. `None` while it is not
     /// judged: offline, what it holds not known yet, or before the first
     /// count.
     pub fn of(&self, member: &MemberId) -> Option<MemberCoverage> {
-        lock(&self.inner.counted).get(member).copied()
+        lock(&self.counted).get(member).copied()
     }
 
     /// The members whose coverage, as last worked out, is low.
     pub(crate) fn low(&self) -> Vec<MemberId> {
-        lock(&self.inner.counted)
+        lock(&self.counted)
             .iter()
             .filter(|(_, coverage)| coverage.is_low())
             .map(|(member, _)| *member)
@@ -99,17 +83,15 @@ impl Coverage {
 
     /// Stops the task. Dropping the last handle does the same.
     pub fn shutdown(&self) {
-        if let Some(task) = lock(&self.inner.task).take() {
-            task.abort();
-        }
+        self.task.stop();
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-async fn run(sources: CoverageSources, every: Duration, inner: std::sync::Weak<Inner>) {
+async fn run(
+    sources: CoverageSources,
+    every: Duration,
+    published: Arc<Mutex<HashMap<MemberId, MemberCoverage>>>,
+) {
     let mut ticks = tokio::time::interval(every);
     loop {
         ticks.tick().await;
@@ -120,10 +102,7 @@ async fn run(sources: CoverageSources, every: Duration, inner: std::sync::Weak<I
                 continue;
             }
         };
-        let Some(inner) = inner.upgrade() else {
-            return;
-        };
-        *lock(&inner.counted) = counted;
+        *lock(&published) = counted;
     }
 }
 
@@ -321,13 +300,11 @@ mod tests {
     fn the_low_are_exactly_the_members_whose_coverage_is_low() {
         let (bob, carol) = (member(2), member(3));
         let coverage = Coverage {
-            inner: Arc::new(Inner {
-                counted: Mutex::new(HashMap::from([
-                    (bob, covered(2, 1)),
-                    (carol, covered(2, 2)),
-                ])),
-                task: Mutex::default(),
-            }),
+            counted: Arc::new(Mutex::new(HashMap::from([
+                (bob, covered(2, 1)),
+                (carol, covered(2, 2)),
+            ]))),
+            task: Arc::default(),
         };
 
         assert_eq!(coverage.low(), [bob]);

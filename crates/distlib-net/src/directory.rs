@@ -33,7 +33,7 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, RwLock},
+    sync::{Arc, PoisonError, RwLock},
 };
 
 use tokio::sync::watch;
@@ -158,7 +158,7 @@ impl Directory {
         let mut signed_addresses = self
             .signed_addresses
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner);
         if signed_addresses
             .get(&member)
             .is_some_and(|held| announced.applied() < held.applied())
@@ -216,7 +216,7 @@ impl Directory {
     pub fn position_of(&self, member: MemberId) -> Option<u64> {
         self.signed_addresses
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .get(&member)
             .map(SignedAddress::applied)
     }
@@ -236,7 +236,7 @@ impl Directory {
     pub fn everything(&self) -> Vec<SignedAddress> {
         self.signed_addresses
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .values()
             .cloned()
             .collect()
