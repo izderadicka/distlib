@@ -1,25 +1,12 @@
-//! The tantivy half of §5.4's read model: `title, authors, description,
-//! genres, series` and `lang`, searchable with per-field boosts.
+//! The search half of §5.4's read model: `title, authors, description, genres,
+//! series` and `lang` in tantivy, with per-field boosts.
 //!
-//! **SQLite answers `item`; this answers `search`.** [`crate::store::Store`]
-//! is the record — every column §5.2 names, queryable by id. This is a
-//! ranking over six of those columns, and it is deliberately not a second
-//! copy of them: a hit carries only the item id, and the caller reads the
-//! item back out of the store the same way `library.item` would. That is what
-//! keeps content in one place — a title that changed would otherwise have to
-//! change here too, and a schema with two sources of truth is a schema that
-//! disagrees with itself eventually.
+//! A ranking, not a second copy: a hit carries only the item id, and the caller
+//! reads the item from [`crate::store::Store`].
 //!
-//! **Kept in step the same way the tables are**: [`crate::projection`] calls
-//! [`SearchIndex::index_item`] wherever it calls `Store::upsert_item`, on the
-//! same whole-item re-read. There is no delta path here either, for the same
-//! reason store.rs gives: an item's document has already decided what its
-//! fields are, so indexing it is overwriting a document, not applying one.
-//!
-//! **`admin.reindex`, a start, and a restart are one operation**, per P2-19 —
-//! this crate does not add a second way to rebuild the index. What is added
-//! here is a way to *ask* the running projection task to run that operation
-//! again; see [`crate::projection::Projection::reindex`].
+//! [`crate::projection`] calls [`SearchIndex::index_item`] wherever it calls
+//! `Store::upsert_item`, on the same whole-item re-read, and a replay rebuilds
+//! both (P2-19).
 
 use std::{
     path::{Path, PathBuf},
@@ -41,26 +28,15 @@ use crate::{
     schema::READ_MODEL_VERSION,
 };
 
-/// tantivy refuses less than this per indexing thread; see
-/// `tantivy::indexer::index_writer::MEMORY_BUDGET_NUM_BYTES_MIN`, not
-/// re-exported at the crate root. One thread, because — like [`Store`]'s one
-/// connection — there is exactly one writer, the projection task, and a
-/// second thread would only let tantivy parallelise merges this corpus is
-/// too small to need.
-///
-/// [`Store`]: crate::store::Store
+/// The least tantivy accepts per indexing thread
+/// (`tantivy::indexer::index_writer::MEMORY_BUDGET_NUM_BYTES_MIN`, which it
+/// does not re-export). There is one thread, as there is one writer, the
+/// projection task.
 const WRITER_MEMORY_BYTES: usize = 15_000_000;
 
-/// §5.4 asks for "per-field boosts" and does not say what they are. **These
-/// are a starting guess, not a measurement** — nobody has run a query against
-/// a real catalogue yet — and the numbers here are picked on one intuition
-/// only: a hit on what an item *is called* should outrank a hit buried in its
-/// blurb. Title highest because it is what a member actually remembers;
-/// authors and series next because both are exact, high-signal names rather
-/// than prose; genres above description because a genre match is a
-/// controlled vocabulary word, not an incidental mention. Revisit once a real
-/// group's searches make this an argument with evidence in it instead of one
-/// without.
+/// §5.4's "per-field boosts", which are a guess and not measured: what an item
+/// is called outranks what its blurb mentions. Authors and series come next as
+/// exact names, then genres, then the description.
 const TITLE_BOOST: f32 = 3.0;
 const AUTHORS_BOOST: f32 = 2.0;
 const SERIES_BOOST: f32 = 1.5;
@@ -183,13 +159,10 @@ impl SearchIndex {
 
     /// Writes `item` over whatever this id's document held before.
     ///
-    /// Not committed: the projection batches many of these into one commit,
-    /// because a tantivy commit is a segment flush and an fsync, not the
-    /// cheap thing a SQLite transaction is. Call [`Self::commit`] after a
-    /// batch, or nothing this call did is visible to a search — or safe past
-    /// a crash, though nothing here needs it to be: a lost commit is exactly
-    /// what the next replay repairs, the same argument P2-19 makes for the
-    /// SQLite side.
+    /// Not committed, since a tantivy commit is a segment flush and an fsync:
+    /// call
+    /// [`Self::commit`] after a batch, before which no search sees it. A commit lost to
+    /// a crash is what the next replay repairs (P2-19).
     pub async fn index_item(&self, item: Item) -> Result<()> {
         let fields = self.fields;
         let writer = Arc::clone(&self.writer);
@@ -206,13 +179,8 @@ impl SearchIndex {
     }
 
     /// Makes every [`Self::index_item`] call since the last commit visible to
-    /// [`Self::search`].
-    ///
-    /// Reloads the reader explicitly rather than leaving it to
-    /// `ReloadPolicy::OnCommitWithDelay`'s own background watcher: that policy
-    /// picks a commit up within a delay measured in milliseconds, which is
-    /// exactly wrong for this method's name — a caller awaiting `commit` means
-    /// "visible now", and a search run a moment later must not race it.
+    /// [`Self::search`]. Reloads the reader itself, as `OnCommitWithDelay` would show
+    /// it only some milliseconds later.
     pub async fn commit(&self) -> Result<()> {
         let writer = Arc::clone(&self.writer);
         let reader = self.reader.clone();
@@ -227,22 +195,13 @@ impl SearchIndex {
         Ok(())
     }
 
-    /// Closes the writer, waiting for tantivy's own merge thread to actually
-    /// exit before returning. Idempotent: a second call, or one from another
-    /// clone, finds the writer already taken and does nothing.
+    /// Closes the writer, and waits for tantivy's merge thread to exit. A
+    /// second call does nothing.
     ///
-    /// **Why this exists at all, rather than letting the last clone's `Drop`
-    /// handle it.** `IndexWriter`'s `Drop` joins its indexing worker threads
-    /// but only *signals* its segment-merging thread to stop — `kill()`, not
-    /// a join — because waiting for it is `wait_merging_threads`, a method
-    /// that consumes the writer and so cannot run from `Drop`. That leaves a
-    /// real, measured gap: the merge thread can still be holding tantivy's
-    /// directory lock for a moment after every `SearchIndex` clone believes
-    /// itself gone, which turns "restart in this same process" into a
-    /// `LockBusy` race against nothing this crate's own reference counting
-    /// controls. Taking the writer out of its `Mutex` here and calling
-    /// `wait_merging_threads` explicitly closes that gap regardless of how
-    /// many clones of this handle exist or in what order they are dropped.
+    /// Dropping the last clone would not do: `IndexWriter`'s `Drop` signals
+    /// that thread but does not wait for it, and it may hold the directory's
+    /// lock a moment longer, so a restart in the same process could fail with
+    /// `LockBusy`.
     pub async fn close(&self) -> Result<()> {
         let writer = Arc::clone(&self.writer);
         tokio::task::spawn_blocking(move || {
@@ -264,16 +223,12 @@ impl SearchIndex {
         Ok(self.search_page(query, 0, limit).await?.items)
     }
 
-    /// The best-matching item ids for `query` from the `offset`-th on, at
-    /// most `limit` of them, and how many match in all.
+    /// The best-matching item ids for `query` from the `offset`-th on, at most
+    /// `limit` of them, and how many match in all. A plain word searches all
+    /// six fields, `title:foo` just one, in tantivy's query syntax.
     ///
-    /// A plain word searches all six fields; `title:foo` searches just one,
-    /// tantivy's own query syntax. Reading the actual title back is the
-    /// caller's job — this is a ranking, not a second copy of the row.
-    ///
-    /// Ties in score are broken by where tantivy holds the document, which
-    /// does not move between commits — so consecutive pages, with nothing
-    /// indexed in between, neither overlap nor leave a gap.
+    /// Ties in score go by where tantivy holds the document, so consecutive
+    /// pages with nothing indexed in between neither overlap nor leave a gap.
     pub async fn search_page(
         &self,
         query: &str,
@@ -355,12 +310,10 @@ impl SearchIndex {
 /// Opens the index in `dir`, starting it afresh if another version wrote it,
 /// and says whether it was opened with nothing in it.
 ///
-/// **Thrown away, not migrated**, for the reason [`READ_MODEL_VERSION`] gives:
-/// the replay that follows refills it. Also started afresh when
-/// tantivy finds a schema it does not expect although the version matched —
-/// a field changed without the bump — since refusing to start over a cache
-/// would be the worse of the two mistakes. The version is written last, so an
-/// open that fails half way is judged again next time.
+/// Thrown away, not migrated, as [`READ_MODEL_VERSION`] says: the replay
+/// refills it. So too when tantivy finds a schema it does not expect, a field
+/// changed without the bump. The version is written last, so an open that fails
+/// half way is judged again next time.
 fn open_versioned(
     dir: &Path,
     schema: Schema,

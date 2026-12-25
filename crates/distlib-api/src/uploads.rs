@@ -1,27 +1,17 @@
 //! Files a browser sends, held until `library.add` takes them (phase 3's D5).
 //!
-//! A browser cannot name a path on the node's machine — a file picker hands a
-//! page the bytes and a name, never where they live — so `library.add`'s
-//! `files` are out of its reach. `POST /upload` streams one file's bytes into
-//! `<data-dir>/uploads/<id>/<filename>`, and `library.add {uploads: [id]}`
-//! then adds it exactly as it adds a path, through the same
-//! `Catalogue::add_file`: one deduplication, two doors.
-//!
-//! **Inside the data directory**, on the blob store's own filesystem and under
-//! its permissions, which a system temporary directory is not. **The bytes are
-//! written twice**, once here and once into the store — the price D5 named for
-//! not taking a second route into the store.
+//! A browser cannot name a path on the node's machine. `POST /upload` streams a
+//! file into `<data-dir>/uploads/<id>/<filename>`, and `library.add {uploads:
+//! [id]}` adds it as it would a path. In the data directory, so on the blob
+//! store's filesystem and under its permissions.
 //!
 //! **Nothing is left behind by a request that ends early.** An upload that is
-//! refused, breaks off, or whose client goes away — which drops the handler
-//! mid-stream — takes its directory with it, and `library.add` removes every
-//! upload it was given whether it succeeds or fails. Both are drop guards
-//! rather than code after an `await`, because a dropped future runs no more
-//! of its own code. What can still be left is an upload nobody ever named to
-//! `library.add` — a page closed between the two calls, or a call whose params
-//! did not parse. [`Uploads::expire_unclaimed`] removes those once they are
-//! [`UNCLAIMED_UPLOADS_EXPIRE_AFTER`] old, and [`Uploads::open`] clears what a
-//! previous run left.
+//! refused or breaks off takes its directory with it, and `library.add` removes
+//! every upload it was given, whether it succeeds or fails: both by drop
+//! guards, as a dropped future runs no more code. One that no call ever named
+//! is removed by
+//! [`Uploads::expire_unclaimed`] once it is [`UNCLAIMED_UPLOADS_EXPIRE_AFTER`] old,
+//! or by [`Uploads::open`] at the next start.
 
 use std::{
     collections::HashMap,
@@ -300,16 +290,13 @@ impl Drop for Staged {
     }
 }
 
-/// Whether `name` can be an item's filename: one plain path component, with
-/// an extension, and nothing a platform a member may run cannot write.
+/// Whether `name` can be an item's filename: one plain path component, with an
+/// extension, and nothing a platform a member may run cannot write.
 ///
-/// **The extension is required** because it is the file's `format` — what
-/// `library.add` records for it, and refuses a path without, so both doors
-/// agree. **No dot at either end**: a leading one hides a file on Unix, and
-/// Windows drops a trailing one, so the file written would not be the one
-/// named. A trailing dot is also what `Path::extension` reads as an extension
-/// that is there but empty. **No whitespace at either end** either: it cannot
-/// be seen in a listing, and Windows drops trailing spaces as it drops dots.
+/// The extension is required, as `library.add` records it as the file's
+/// `format`. No dot or whitespace at either end: a leading dot hides a file on
+/// Unix, Windows drops trailing dots and spaces, and a space cannot be seen in
+/// a listing.
 fn is_plain(name: &str) -> bool {
     let path = Path::new(name);
     path.file_name().is_some_and(|plain| plain == name)

@@ -1,15 +1,9 @@
-//! The Raft state machine: committed events folded into the membership.
+//! The Raft state machine: committed events folded into the membership, whose
+//! rules are all in [`MembershipState`].
 //!
-//! Thin by design. All the rules live in [`MembershipState`], which is a pure
-//! function of the log; this file is about persisting the result and satisfying
-//! openraft's contract around snapshots.
-//!
-//! It takes the "persistent state machine" option openraft offers: `apply`
-//! writes the new state to disk before returning, so a snapshot is a
-//! convenience for catching peers up rather than the thing recovery depends on.
-//! For a membership table that is small (§4.5 calls snapshots trivial), paying
-//! one commit per apply is cheaper to reason about than replaying a log from
-//! the last snapshot on every restart.
+//! `apply` writes the new state to disk before it returns, so recovery needs no
+//! snapshot and no replay; a snapshot is only for peers to catch up with. The
+//! membership is small enough for a commit per apply (§4.5).
 
 // Signatures here are shaped by openraft's traits, and `StorageError` is its
 // 280-byte type, which cannot be boxed without breaking the impls.
@@ -76,15 +70,9 @@ struct Applied {
     last_applied: Option<LogId<NodeId>>,
     membership: StoredMembership<NodeId, NodeAddr>,
     state: MembershipState,
-    /// How far a *follower* has read the log it fetches.
-    ///
-    /// In here rather than under a key of its own for the reason the struct
-    /// exists: it is written in the same transaction as the state it
-    /// corresponds to, so a crash cannot leave a cursor claiming entries the
-    /// projection never folded.
-    ///
-    /// Zero on a core node, which follows nothing — it has openraft for that,
-    /// and `last_applied` above is its equivalent.
+    /// How far a follower has read the log it fetches; zero on a core node,
+    /// which has `last_applied`. Written in the same transaction as the state,
+    /// so it cannot claim entries the state has not folded.
     followed_upto: u64,
 }
 
@@ -221,18 +209,11 @@ impl StateMachineStore {
         self.peek().last_applied.map_or(0, |log_id| log_id.index)
     }
 
-    /// How far this node has got through the log, whichever way it gets it.
-    ///
-    /// A core node advances `last_applied` through Raft and never follows; a
-    /// follower advances `followed_upto` by fetching and never applies. Taking
-    /// the larger needs no knowledge of which this node is, and is monotonic
-    /// either way — including across a promotion, when a node stops doing one
-    /// and starts doing the other.
-    ///
-    /// Used as the freshness of an address announcement, where what matters is
-    /// exactly that: a number that only ever goes up for a given node, and that
-    /// survives a restart because it is derived from a log this node has
-    /// already written down. See [`distlib_core::SignedAddress::applied`].
+    /// How far this node has got through the log, whichever way it gets it: a
+    /// voter moves `last_applied` and a follower `followed_upto`, so the larger
+    /// only ever goes up, across a promotion and a restart too. An address
+    /// announcement carries it to say how fresh it is
+    /// ([`distlib_core::SignedAddress::applied`]).
     pub fn position(&self) -> u64 {
         let state = self.peek();
         state
@@ -248,23 +229,14 @@ impl StateMachineStore {
 
     /// Folds fetched events in, and records how far they reached.
     ///
-    /// The follower's counterpart to openraft's `apply`, and deliberately the
-    /// same fold: [`MembershipState::apply`] decides what a core node accepts,
-    /// so a follower running anything else could reach a membership no core
-    /// node agrees with.
+    /// The same fold as `apply`, so a follower reaches the core's membership,
+    /// and refused events are skipped as there. `up_to` is the serving node's
+    /// applied index, not the last event's: most entries carry no event, and
+    /// would be asked for again for ever.
     ///
-    /// `up_to` is the serving node's applied index rather than the last event's
-    /// index, because most entries carry no membership event: a cursor taken
-    /// from the last event would re-request everything in between, forever.
-    ///
-    /// Refused events are skipped rather than fatal, for the reason they are on
-    /// a core node — every node reaches the same verdict, so skipping keeps
-    /// them in agreement.
-    ///
-    /// **Stops at a raise beyond [`PROTOCOL_MAX`]** (5d-8): what follows it may
-    /// be under rules this build does not know, so it is left unapplied, after
-    /// a restart too, and `followed_upto` stays at the raise, where a newer
-    /// build resumes.
+    /// **Stops at a raise beyond [`PROTOCOL_MAX`]** (5d-8): what follows may be
+    /// under rules this build does not know. `followed_upto` stays there, after
+    /// a restart too, and a newer build resumes from it.
     pub async fn apply_followed(
         &self,
         up_to: u64,
@@ -333,23 +305,17 @@ impl StateMachineStore {
         Ok(verdicts)
     }
 
-    /// Resets the derived projection before a follower resumes Raft replay.
+    /// Empties the derived projection, its snapshot and the follow cursor
+    /// before a follower resumes Raft: fetched events would otherwise be folded
+    /// twice, over a state already ahead of Raft. `RaftProtocol`'s trusted
+    /// voters are captured before this call, and the endpoint keeps its last
+    /// allowlist meanwhile.
     ///
-    /// A never-voting follower has no Raft membership of its own. Clearing its
-    /// projection opens the bounded bootstrap window in `RaftProtocol`, whose
-    /// trusted voters are captured before this call. It also prevents folding
-    /// fetched events a second time over a projection already ahead of Raft.
-    ///
-    /// The Raft log, committed pointer and vote must survive. A demoted node
-    /// can still be a retained learner at its leader when promotion starts;
-    /// clearing entries it acknowledged would violate OpenRaft's monotonic
-    /// replication progress and can panic the leader. With whole-log retention,
-    /// `Raft::new` can rebuild the projection from the preserved committed log.
-    /// The role's `seated_at` boundary prevents historical replay of a demotion
-    /// from retiring this new seat before the promotion has been replayed.
-    ///
-    /// Clear the old snapshot and follower cursor with the projection. The
-    /// endpoint keeps its last application allowlist during the blank window.
+    /// The Raft log, the committed pointer and the vote have to survive. A
+    /// demoted node may still be a learner at its leader, and a leader can
+    /// panic when entries acknowledged to it are gone. `Raft::new` rebuilds the
+    /// projection from that log, and the role's `seated_at` keeps an old
+    /// demotion in it from retiring the new seat.
     pub async fn reset_for_promotion(&self) -> StorageResult<()> {
         self.reset_projection(None).await
     }
@@ -425,22 +391,13 @@ impl StateMachineStore {
         Ok(())
     }
 
-    /// Points the follow cursor at what this node has already applied, for a
-    /// node that has just stopped voting.
+    /// Points the follow cursor at what this node has applied, when it stops
+    /// voting: a voter never moves it, and from zero the node would fetch the
+    /// whole log again and log a refusal per entry. The projection stays, built
+    /// from the same log.
     ///
-    /// The mirror of [`Self::reset_for_promotion`], and much the smaller half:
-    /// a demoted node's projection is correct and stays, because it was built
-    /// from the same log the follow loop is about to go on reading. What is
-    /// wrong is only the cursor, which a voter never touched — leaving it at
-    /// zero would have the node re-fetch the whole log on its first poll and
-    /// log a refusal per entry. Bandwidth and noise rather than correctness,
-    /// as `catch_up` says: the fold refuses a replayed event and a refusal
-    /// leaves the state alone. Persisted rather than set in memory so that a
-    /// restart before the first poll does not lose it.
-    ///
-    /// Both are log indices in the same space — the memberlog serves entries
-    /// by their Raft log index, which is what `apply` records — so the two
-    /// cursors are comparable, and this is the one place that relies on it.
+    /// Both cursors are Raft log indices, and this is the one place that relies
+    /// on it. Written to disk, for a restart before the first poll.
     pub async fn resume_following(&self) -> StorageResult<()> {
         let encoded = {
             let mut applied = self.lock()?;
@@ -498,30 +455,21 @@ impl StateMachineStore {
 
     /// The applied state, for anything that will persist it or hand it on.
     ///
-    /// **A poisoned lock is a storage failure**, and so fatal to Raft. A panic
-    /// while holding it can only come from the fold — `apply` and
-    /// `apply_followed` run a whole batch under one guard — so what it leaves
-    /// behind may be half a batch, or half an event. Everything that takes this
-    /// lock goes on to write what it finds to disk or into a snapshot a peer
-    /// installs, and doing that with a half-applied state would persist a
-    /// membership no other node has: a divergence a restart could no longer
-    /// undo. Refused instead, the disk keeps the last whole state, and a
-    /// restart resumes from it.
+    /// **A poisoned lock is a storage failure**, and so fatal to Raft. Only the
+    /// fold can panic while holding it, and may leave half a batch behind;
+    /// writing that to disk would give this node a membership no other has.
+    /// Refused, the disk keeps the last whole state, and a restart resumes from
+    /// it.
     ///
-    /// On a core node openraft stops at the first such error. A follower runs
-    /// no Raft: its loop retries, and fails and logs, until the node restarts.
+    /// A follower runs no Raft: its loop logs the failure and retries until the
+    /// node restarts.
     fn lock(&self) -> StorageResult<MutexGuard<'_, Applied>> {
         self.inner.applied.lock().map_err(|_| poisoned())
     }
 
-    /// The applied state, for a getter: tolerant of a poisoned lock.
-    ///
-    /// What it returns is only read — never written, never announced; the
-    /// membership watch moves only after a commit — so after a panic the worst
-    /// a reader sees is the half batch [`Self::lock`] refuses to persist, until
-    /// the restart that poisoning calls for anyway. Failing here instead would
-    /// turn every caller, from the allowlist to the API, fallible over a state
-    /// that cannot reach them otherwise.
+    /// The applied state, for a getter, which a poisoned lock does not stop:
+    /// what it returns is only read, so the worst a reader sees until the
+    /// restart is the half batch [`Self::lock`] refuses to persist.
     fn peek(&self) -> MutexGuard<'_, Applied> {
         lock(&self.inner.applied)
     }
@@ -574,29 +522,14 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
                     EntryPayload::Normal(event) => {
                         let verdict = applied.state.apply(index, &event);
                         if let Err(error) = &verdict {
-                            // Raft has already committed this entry, so every
-                            // node sees it and every node rejects it the same
-                            // way — `MembershipState::apply` is deterministic
-                            // and leaves the state untouched on error, so
-                            // skipping keeps the cluster in agreement.
+                            // Every node rejects a committed entry the same way
+                            // and leaves the state as it was, so skipping keeps
+                            // them in agreement; an error here would stop Raft
+                            // on every node at once.
                             //
-                            // Returning an error here instead would be a fatal
-                            // storage failure on *every* node at once: one
-                            // malformed proposal would take down the group.
-                            //
-                            // Nothing validates before submitting, and that is
-                            // deliberate. The commonest rejection is a race —
-                            // two members expelling the same peer, one arriving
-                            // second — which no pre-check can catch, since it
-                            // was valid when checked. The proposer learns the
-                            // verdict from the write's response instead.
-                            //
-                            // The refused entry stays in the log until
-                            // compaction, which is worth having: it records who
-                            // proposed what and when the group disagreed with
-                            // them. A `warn`, not an `error`: the proposer is
-                            // told, nothing here stays broken, and the commonest
-                            // case, a stale proposal, is sent again at once.
+                            // A `warn`: the usual refusal is a race between two
+                            // valid proposals, the proposer is told, and a
+                            // stale proposal is sent again at once.
                             tracing::warn!(
                                 %error,
                                 log_id = %entry.log_id,
@@ -700,12 +633,10 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         })
         .await?;
 
-        // A snapshot replaces the membership wholesale, so observers need
-        // telling just as much as after an apply — more so, because this is how
-        // a node that fell behind far enough to be caught up by snapshot learns
-        // about an expulsion. Without this the allowlist would keep admitting a
-        // member the group removed while that node was away, until some later
-        // entry happened to change the membership again.
+        // A snapshot replaces the membership wholesale, so observers are told
+        // as after an apply. Otherwise the allowlist would keep admitting a
+        // member removed while this node was away, until a later entry changed
+        // the membership again.
         self.announce_raft(raft_membership);
         self.announce(&membership);
         Ok(())

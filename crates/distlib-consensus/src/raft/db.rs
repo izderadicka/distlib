@@ -1,18 +1,10 @@
-//! Shared redb plumbing for the log store and the state machine.
+//! Shared redb plumbing for the log store and the state machine: errors that
+//! name the right subsystem, and commits, which fsync, kept off the async
+//! workers.
 //!
-//! Both live in one database file, so a node's whole Raft state is a single
-//! thing to back up or move, and both need the same two things: failures
-//! reported against the right subsystem, and writes that keep redb's fsync off
-//! the async workers running openraft's core loop.
-//!
-//! One file has a cost worth naming: redb allows a single writer at a time, so
-//! `begin_write` blocks while the other store is committing. openraft runs log
-//! I/O and apply on separate tasks precisely so their fsyncs can overlap, and
-//! sharing a database serialises them. That is the right trade here — the
-//! membership log is small and changes rarely (§4.5 calls its snapshots
-//! trivial), so commit latency is not the constraint — but it would not be for
-//! a high-throughput log, and the fix then is a second database rather than
-//! anything in this file.
+//! Both live in one database, so a node's whole Raft state is one file. redb
+//! allows one writer at a time, so their commits wait for each other, which the
+//! membership log is small enough for.
 
 // Signatures here are shaped by openraft's traits, and `StorageError` is its
 // 280-byte type, which cannot be boxed without breaking the impls.
@@ -94,14 +86,9 @@ where
 /// helpers below serve all of it.
 pub(crate) type KeyValueTable = TableDefinition<'static, &'static str, &'static [u8]>;
 
-/// Creates whatever tables `open` touches, so later read transactions cannot
-/// fail on a missing one — redb only creates a table when it is opened for
-/// writing.
-///
-/// Takes a closure rather than a list because the two stores keep tables of
-/// different key types; opening them is the only thing they need in common.
-///
-/// Synchronous: this runs at startup, not on the Raft path.
+/// Creates whatever tables `open` touches, since redb creates one only when it
+/// is opened for writing, and a read of a missing one fails. Synchronous: for
+/// startup only.
 pub(crate) fn ensure_tables<F>(
     db: &Database,
     subject: ErrorSubject<NodeId>,
@@ -117,14 +104,9 @@ where
     Ok(())
 }
 
-/// A stored value that will not decode.
-///
-/// Nearly always a data directory written by a different build: everything
-/// here is postcard-encoded, and postcard carries no field names and no
-/// version, so a field added to any stored shape makes what is already on
-/// disk unreadable. Worth its own type because the underlying message is "Hit
-/// the end of buffer, expected more data", which names the symptom and leaves
-/// the operator to guess the cause.
+/// A stored value that will not decode: nearly always a data directory another
+/// build wrote, since postcard carries neither field names nor a version. The
+/// underlying "Hit the end of buffer" does not tell an operator that.
 #[derive(Debug, thiserror::Error)]
 #[error(
     "stored `{key}` could not be decoded; a data directory written by another version of \

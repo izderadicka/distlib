@@ -1,17 +1,8 @@
 //! Everything a running node is made of, and the order it comes apart in.
 //!
-//! Until phase 2 the consensus node built its own router, because the only
-//! other protocol in the process was ping and P1-11 had established that
-//! `distlib-net` could not serve `distlib/raft/0`. That stops working here.
-//! `iroh-docs` must be handed the same `Gossip` the memberlog announces on,
-//! and docs, blobs and gossip must all be accepted on one router — so one
-//! thing above consensus has to own the endpoint, the gossip and the router,
-//! and hand each subsystem what it needs.
-//!
-//! This is that thing. It lives in the binary's crate rather than a new one
-//! because everything it assembles already depends on the crates below it, and
-//! a crate above `distlib-consensus` that consensus's own tests could not use
-//! would have bought nothing.
+//! Consensus and iroh-docs share one `Gossip`, and docs, blobs and gossip are
+//! accepted on one router, so this owns the endpoint, the gossip and the
+//! router, and hands each subsystem what it needs.
 
 use std::{
     num::NonZeroU64,
@@ -102,13 +93,11 @@ pub struct Runtime {
 impl Runtime {
     /// Binds the endpoint, starts consensus on it, and serves what it asks for.
     ///
-    /// The order is forced and worth naming, because three of the four steps
-    /// cannot move. The endpoint comes first because everything else is built
-    /// on it; gossip before the node, because the node announces on it; the
-    /// router last, because it needs the handlers and the node is what says
-    /// which. Only the ALPNs the endpoint advertises are declared out of
-    /// order — they have to be, since the endpoint exists before any handler
-    /// does. That is the gap [`MembershipNode::protocols`] is tested against.
+    /// The order is forced: the endpoint first, as everything is built on it;
+    /// gossip before the node, which announces on it; the router last, as it
+    /// needs the handlers. The ALPNs are therefore declared before the handlers
+    /// exist, which
+    /// [`MembershipNode::protocols`] is tested against.
     #[expect(
         clippy::too_many_lines,
         reason = "the order of the steps is what this documents; each says why it comes where it does"
@@ -204,11 +193,9 @@ impl Runtime {
             damage: &damage,
         });
 
-        // Nothing is answered until here: the endpoint has been advertising
-        // these ALPNs since it bound, and a peer arriving in the window
-        // between gets no handler. That window is as short as the node's own
-        // startup and is why `alpns` exists at all rather than being derived
-        // from the handlers.
+        // Nothing is answered until here. The endpoint has advertised these
+        // ALPNs since it bound, and a peer arriving in between gets no handler,
+        // for as long as the node's own startup takes.
         let router = serve_protocols(transport.endpoint.clone(), &node, &catalogue);
 
         Ok(Self {
@@ -411,14 +398,11 @@ impl Runtime {
         // every failure (5c-5b2).
         self.node.stop_consensus().await;
         // **The heartbeat's goodbye**, while there is still an endpoint to
-        // carry it: the group then counts this node offline at once, not a
-        // TTL later (D4). It is a goodbye on one gossip topic, and a peer
-        // hearing it drops this node from *all* its topics' bookkeeping
-        // without telling the others, so the catalogue's topic keeps a
-        // neighbour that is gone until it next tries to send to it, about a
-        // minute later — unless the connection closes before then. So **the
-        // connections straight after**, with nothing slow between (P4-2): a
-        // closed connection is reported to every topic at once.
+        // carry it: the group then counts this node offline at once (D4). A
+        // peer hearing it drops this node from all its topics without telling
+        // the others, so the catalogue would keep a neighbour that is gone for
+        // about a minute, unless the connection closes first. So **the
+        // connections straight after**, with nothing slow between (P4-2).
         self.availability.leave().await;
         self.router.endpoint().close().await;
         // Only this subsystem's own task. The engines under it are protocol
@@ -457,17 +441,12 @@ fn spawn_protocol_support(node: &Arc<MembershipNode>, secret: &SecretKey) -> Joi
     tokio::spawn(async move { announce_protocol_support(&node, &secret, PROTOCOL_MAX).await })
 }
 
-/// Every ALPN this process serves.
+/// Every ALPN this process serves, to bind the endpoint with: an endpoint that
+/// negotiates a protocol nothing handles refuses its every stream (P1-11).
 ///
-/// One declaration, used to bind the endpoint, because the endpoint exists
-/// before any handler does and must already offer what the router will later
-/// accept: an endpoint that negotiates a protocol nothing handles accepts the
-/// connection and then refuses every stream (P1-11).
-///
-/// A subsystem therefore says what it serves twice — here, and through its own
-/// `protocols()` — and the two are kept in step by being compared. **Adding a
-/// subsystem means three places**: this list, the router below, and the
-/// agreement test that would otherwise not know to look.
+/// A subsystem says what it serves twice, here and through its own
+/// `protocols()`. **Adding one means three places**: this list, the router
+/// below, and the test that compares them.
 pub fn alpns() -> Vec<Vec<u8>> {
     distlib_consensus::alpns()
         .into_iter()

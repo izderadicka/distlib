@@ -23,15 +23,11 @@ use crate::{
 
 impl Api {
     /// `group.ticket` — directions for somebody who has been admitted (§4.3).
+    /// Built here, as only a running node has the core group's addresses; the
+    /// relay settings are this node's own.
     ///
-    /// Built here rather than by the caller because the addresses come from
-    /// Raft's own membership, which only a running node holds. The relay
-    /// settings come from this node's configuration: a joiner has to reach the
-    /// group the same way this node does.
-    ///
-    /// Not a credential. Anyone may ask for one, and holding it grants nothing
-    /// — admission is a committed `MemberAdded`, and until that exists a
-    /// ticket-holder is refused at the allowlist like anybody else.
+    /// Not a credential: without a committed `MemberAdded` its holder is
+    /// refused at the allowlist.
     pub(super) fn ticket(&self) -> Result<TicketIssued, Error> {
         let membership = self.node.membership();
         let group = membership
@@ -149,15 +145,8 @@ impl Api {
     /// `group.pending` — the changes waiting for approvals (§4.4 step 2).
     ///
     /// `needed` and `approvals` are both measured against the core group as it
-    /// stands now — `approvals` counts only those from members who are still
-    /// voters — which is what the fold will do when the next approval lands.
-    /// So a proposal can be one approval away today and two away tomorrow, and
-    /// this reports what is true when asked rather than what was true when it
-    /// was proposed.
-    ///
-    /// `approved_by_you` because the list is the same for everyone who asks,
-    /// and the one thing that differs — whether *this* member has already
-    /// agreed — is what decides whether there is anything left for them to do.
+    /// is now, as the fold will when the next approval lands, so either can
+    /// change while a proposal waits.
     pub(super) fn pending(&self) -> Pending {
         let membership = self.node.membership();
         let me = self.node.id();
@@ -185,16 +174,12 @@ impl Api {
 
     /// `group.approve` — agree to a pending proposal (§4.4 step 2).
     ///
-    /// **Answers about the proposal, not about the approval.** An approval is
-    /// never itself a proposal — the fold dispatches it rather than holding it —
-    /// so asking after the approval's own log index would always answer
-    /// "applied", which is true of the approval and says nothing about the
-    /// thing it was cast on. The caller wants to know whether the change has
-    /// happened yet, and that is a question about the proposal's index.
+    /// **Answers about the proposal, not about the approval**, which always
+    /// applies.
     ///
-    /// A repeat is committed, not refused — the fold accepts it on purpose, see
-    /// `MembershipState::approve` — but answered with `already_approved`, read
-    /// before committing since afterwards the two cases look the same.
+    /// A repeat is committed, not refused, as `MembershipState::approve` says,
+    /// but answered with `already_approved`, read before committing since
+    /// afterwards the two cases look the same.
     pub(super) async fn approve(&self, params: Proposal) -> Result<Approved, Error> {
         let me = self.node.id();
         let membership = self.node.membership();
@@ -306,26 +291,14 @@ impl Api {
 
     /// `group.propose_core` — move, add or drop one core node (§4.2).
     ///
-    /// **A delta, though the event is not.** [`MembershipEvent::CoreGroupChanged`]
-    /// carries the whole desired core group, because a node map is what openraft
-    /// is handed; but building that map is a read-modify-write, and where it
-    /// happens decides whether it is safe. Done here, the read and the signature
-    /// are the same node's, one await apart, and [`ConsensusError::StaleProposal`]
-    /// covers the gap — the event is signed against the `changed_at` the map was
-    /// read at, so a change that landed in between refuses this one rather than
-    /// silently reverting it. A caller that assembled the map itself would sign
-    /// against a `changed_at` newer than its own read, and that guard would pass
-    /// while the map put back an address, a voter, or a demotion the group had
-    /// just decided.
+    /// **The caller names one member, though the event carries the whole core
+    /// group.** Built here, the map is read and signed by one node, against the
+    /// same `changed_at`, so a change that lands in between refuses the
+    /// proposal ([`ConsensusError::StaleProposal`]). A caller sending a whole
+    /// map could revert a change it had not seen.
     ///
-    /// So the caller names one member and says which of two things should
-    /// become of them — `"change": "set"` with an address, or
-    /// `"change": "remove"` — and never has to know where the others are.
-    ///
-    /// An address given replaces whatever the log holds rather than adding to
-    /// it: a node that moved is not at both addresses, and a stale one left
-    /// behind is a path every peer keeps trying. Removal is a demotion, not an
-    /// expulsion; they stay a member.
+    /// An address given replaces what the log holds: a node that moved is not
+    /// at both. Removal is a demotion; they stay a member.
     ///
     /// [`ConsensusError::StaleProposal`]: distlib_consensus::ConsensusError::StaleProposal
     pub(super) async fn propose_core(&self, params: ProposeCore) -> Result<ProposalOutcome, Error> {
@@ -361,14 +334,11 @@ impl Api {
         .await
     }
 
-    /// `group.pledge_set` — set *this* node's storage pledge.
+    /// `group.pledge_set` — set this node's storage pledge. It takes no member,
+    /// as a pledge may only be set by its own.
     ///
-    /// No member parameter, and that is the rule rather than a simplification:
-    /// a pledge may only be set by the member it belongs to, so accepting one
-    /// would only produce proposals the group refuses.
-    ///
-    /// Refused when what this node added requires more than twice the
-    /// pledge (D8), and one below the group's minimum, before proposing.
+    /// Refused before proposing when below the group's minimum, and when what
+    /// this node added requires more than twice the pledge (D8).
     pub(super) async fn pledge_set(&self, params: PledgeSet) -> Result<PledgeChange, Error> {
         // The space for own items and the cache is what the limit leaves.
         if let Some(limit) = self.storage.limit()
@@ -447,19 +417,8 @@ impl Api {
         })
     }
 
-    /// Commits an event, and reports what became of it.
-    ///
-    /// **`applied` is the field that matters**, and the reason this returns
-    /// more than it used to: since 2.2-1 a committed proposal may be waiting
-    /// for core approvals rather than in effect, and a caller told only
-    /// "committed" would report success for something that has not happened
-    /// yet. The entry's own log index answers it — a proposal still in
-    /// `pending` under that index is waiting — which is exact where matching on
-    /// the event's content would not be, since two proposals can say the same
-    /// thing.
-    ///
-    /// `changed_at` stays for the caller about to propose again: it is the view
-    /// their next proposal will be checked against.
+    /// Commits an event, and reports what became of it: a committed proposal
+    /// may be waiting for core approvals rather than in effect.
     async fn propose(&self, event: MembershipEvent) -> Result<ProposalOutcome, Error> {
         let proposal = self.commit(event).await?;
         Ok(self.outcome(proposal))
@@ -470,17 +429,9 @@ impl Api {
         Ok(self.node.propose(event, &self.secret).await?)
     }
 
-    /// Where the proposal at `proposal` now stands.
-    ///
-    /// One function for both the caller who just made it and the caller who
-    /// just approved it, because they are asking the same question — has this
-    /// change happened yet, and if not what is it waiting for — and two
-    /// implementations of it would be free to disagree.
-    ///
-    /// Reads this node's membership, which is only an answer because
-    /// `MembershipNode::propose` returns once the entry is applied *here*.
-    /// Before that, a node that was not the leader found nothing pending under
-    /// the index and reported a waiting proposal as applied.
+    /// Where the proposal at `proposal` now stands, by this node's membership:
+    /// it is waiting while that has it pending. `MembershipNode::propose`
+    /// returns once the entry is applied here, so the answer is current.
     fn outcome(&self, proposal: u64) -> ProposalOutcome {
         let membership = self.node.membership();
         let waiting = membership
@@ -529,17 +480,10 @@ impl Requirement {
 
 /// A one-line description of a proposal, for an operator deciding about it.
 ///
-/// Rendered here rather than at the CLI because the API is the surface a
-/// caller writes against, and a caller that had to match on the event shape to
-/// print it would be reimplementing this.
-///
-/// Takes the membership because one event cannot be read without it.
-/// [`MembershipEvent::CoreGroupChanged`] carries the whole desired core group
-/// rather than a delta (P1-23), so printing its contents tells an approver who
-/// would be left and not who would go — and a demotion is the only core-group
-/// change that ever waits for approval, which makes that the one case this has
-/// to get right. Diffed against the core group *as it stands now*, which is
-/// also what the fold will compare against if the next approval decides it.
+/// A [`MembershipEvent::CoreGroupChanged`] carries the whole core group it
+/// wants (P1-23), so it is compared with the core group as it is now, to say
+/// who would go: a demotion waits for approval, and that is what an approver
+/// has to see.
 fn describe(event: &MembershipEvent, membership: &MembershipState) -> String {
     match event {
         MembershipEvent::MemberAdded { member } => {
@@ -584,19 +528,12 @@ fn named(member: &MemberId, membership: &MembershipState) -> String {
     }
 }
 
-/// What a proposed core group would change, said as changes.
+/// What a proposed core group would change, said as changes: every one of them,
+/// and a move with its new address, so that nobody agrees to something they
+/// were not told.
 ///
-/// Three kinds, and all three are listed rather than only the first, because a
-/// map can say more than one thing at once and an approver agreeing to "drop
-/// bob" should not find they also agreed to move carol. A move carries the
-/// address it would move them to for the same reason: it is the whole content
-/// of that change, and a line saying only "move carol" asks somebody to agree
-/// to something it has not told them.
-///
-/// Falls back to naming the whole group when it would change nothing — which is
-/// not reachable through `group.propose_core`, since that refuses a no-op, but
-/// is reachable by anybody proposing the event directly, and "" is not an
-/// answer.
+/// Names the whole group when it would change nothing, which only somebody
+/// proposing the event directly can do.
 fn describe_core(proposed: &[(MemberId, NodeAddr)], membership: &MembershipState) -> String {
     let now = membership.core();
     let wanted: BTreeMap<MemberId, &NodeAddr> = proposed
@@ -671,16 +608,8 @@ pub(super) struct ProposeExpel {
 /// What `group.propose_core` is asked to do: one member, and which of the two
 /// things should become of them.
 ///
-/// **Tagged, rather than inferred from whether an address was given.** The
-/// shape this replaced was a single `addr: Option<NodeAddr>` where `null` meant
-/// "drop them" — one field answering two unrelated questions, *where are they*
-/// and *should they vote*, so the difference between moving a node and demoting
-/// it was a value rather than a word. It also needed a custom deserialiser to
-/// stop serde reading a **missing** `addr` as `None`, which is to say: a
-/// forgotten field would have demoted a voter, and the only thing standing in
-/// the way was a helper somebody had to remember to keep. A tag makes that
-/// unrepresentable instead of guarded against, and it reads the same way the
-/// two CLI verbs do.
+/// Tagged, rather than told by whether an address was given: a forgotten field
+/// would then demote a voter.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "change", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum ProposeCore {

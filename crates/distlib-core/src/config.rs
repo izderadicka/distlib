@@ -89,15 +89,10 @@ pub struct ApiConfig {
     /// Whether to serve it at all.
     pub enabled: bool,
 
-    /// Where to listen.
-    ///
-    /// Loopback by *default*, not by constraint: a node on a server or in a
-    /// container has to be reachable from somewhere else, and that is a
-    /// legitimate thing to configure. What loopback buys is that the default
-    /// exposes nothing — the token is then the only thing between a caller and
-    /// making this node propose membership changes as itself, and there is no
-    /// TLS yet, so a non-loopback address wants a reverse proxy in front of it
-    /// until there is.
+    /// Where to listen. Loopback by default, so that nothing is exposed; a node
+    /// on a server or in a container may listen elsewhere. The token is then
+    /// all that protects it, and there is no TLS, so put a reverse proxy in
+    /// front.
     pub bind_addr: SocketAddr,
 
     /// The largest file the web UI may upload in one go, in bytes.
@@ -261,15 +256,12 @@ impl Default for TransferConfig {
 pub struct ConsensusConfig {
     /// The founding core group, this node included.
     ///
-    /// The one piece of membership that cannot come from the log, because it is
-    /// what makes reading the log possible: core nodes have to reach each other
-    /// to replicate the founding entry, and they will not connect to anyone
-    /// outside the allowlist. So the founding set is stated once, here, and
-    /// from the moment `GroupFounded` is applied the log is authoritative and
-    /// this is never consulted again.
+    /// It cannot come from the log, which core nodes can replicate only once
+    /// they may connect to each other. From the moment `GroupFounded` is
+    /// applied the log decides, and this is not read again.
     ///
-    /// Empty means no group has been founded. `distlib run --found-group` with
-    /// an empty list founds one with this node alone.
+    /// Empty means no group has been founded; `distlib run --found-group` then
+    /// founds one with this node alone.
     pub core: Vec<CoreMember>,
 }
 
@@ -346,16 +338,12 @@ impl Config {
             .extract()?)
     }
 
-    /// The environment provider, with `DISTLIB_DATA_DIR` excluded.
-    ///
-    /// The data directory is a legitimate environment override, but it is
-    /// consumed before configuration is loaded. Leaving it in would make
-    /// `deny_unknown_fields` reject a variable that is documented to work.
+    /// The environment provider, without `DISTLIB_DATA_DIR`, which is read
+    /// before the configuration and which `deny_unknown_fields` would refuse.
     ///
     /// A variable that names no section is ignored with a warning (#282 item
-    /// 10): the prefix is not ours alone, and Kubernetes sets `DISTLIB_PORT`
-    /// and `DISTLIB_SERVICE_HOST` for a service called `distlib`. A typo
-    /// inside a section, `DISTLIB_NET__BNID_ADDR_V4`, is still refused.
+    /// 10): Kubernetes sets `DISTLIB_PORT` for a service called `distlib`. A
+    /// typo inside a section is still refused.
     fn env() -> Env {
         let sections: Vec<String> = Serialized::defaults(Self::default())
             .data()

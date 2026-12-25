@@ -1,11 +1,8 @@
-//! Calling a node's local API.
+//! Calling a node's local API, for the CLI. Beside the server, so the two
+//! cannot drift.
 //!
-//! Lives beside the server so the two cannot drift, now that the CLI needs one.
-//!
-//! hyper rather than reqwest: this only ever speaks HTTP to the address in
-//! `[api] bind_addr`, and reqwest's `rustls` feature pulls `aws-lc-rs` — a C
-//! toolchain — for a TLS stack this does not use. hyper is already in the tree
-//! via axum.
+//! hyper rather than reqwest, whose TLS brings a C toolchain in: this only
+//! speaks plain HTTP to `[api] bind_addr`.
 
 use std::{net::SocketAddr, time::Duration};
 
@@ -129,24 +126,14 @@ impl Client {
     }
 
     /// Waits for download `task_id` to end, and answers with how it ended.
+    /// `events` must have been opened before the download was started, or its
+    /// ending could go by first.
     ///
-    /// `events` must have been opened before the download was started, so
-    /// that its ending cannot go by before anybody listens for it.
-    ///
-    /// **Heard, and asked about whenever hearing may have failed.** The
-    /// ending normally arrives as an event. Three things mean it may have
-    /// been missed, and all three are answered the same way — by asking
-    /// `library.task` — with the stream reopened *first* where it broke, so
-    /// that an ending after the answer is heard on the new one:
-    ///
-    /// - `resync`: this watcher fell behind, and the node skipped it past
-    ///   what it missed;
-    /// - the stream closed or failed;
-    /// - the stream went silent for longer than the keep-alive allows, which
-    ///   is how a connection that died without closing shows itself.
-    ///
-    /// A break is therefore never taken for the download's failure: the
-    /// download runs on in the node whatever happens to this connection.
+    /// The ending normally arrives as an event. When it may have been missed,
+    /// because this watcher fell behind (`resync`), or the stream closed,
+    /// failed or went silent, `library.task` is asked instead, with a broken
+    /// stream reopened first. A break is never taken for the download's
+    /// failure, which goes on in the node.
     pub async fn until_ended(
         &self,
         mut events: Events,
@@ -275,13 +262,11 @@ pub struct Events {
 impl Events {
     /// The next thing the node says, or `None` once it has closed the stream.
     ///
-    /// **An event this build cannot read is skipped**, not an error: a newer
-    /// node may publish types this client has never heard of, and events are
-    /// ids a watcher refetches by (D2), so there is nothing in one it must
-    /// not miss. The keep-alive comments are skipped likewise — but they are
-    /// still something heard, so a stream that carries nothing, not even
-    /// those, for longer than the client's silence allows answers with an
-    /// error: it is broken, whether or not anything closed it.
+    /// **An event this build cannot read is skipped**, as a newer node may
+    /// publish others, and events are only ids to refetch by (D2). So are the
+    /// keep-alive comments, but they count as a sign of life: a stream without
+    /// even those for longer than the client allows is broken, and answers with
+    /// an error.
     pub async fn next(&mut self) -> Option<Result<Watched, ClientError>> {
         loop {
             if let Some(end) = self.unread.windows(2).position(|pair| pair == b"\n\n") {

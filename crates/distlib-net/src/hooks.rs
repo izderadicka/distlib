@@ -1,10 +1,9 @@
 //! Membership enforcement at the endpoint.
 //!
-//! This is the single choke point. It is installed on the *endpoint*, not on a
-//! protocol handler, and that placement is the whole point: phases 2–5 register
-//! handlers this crate does not author (iroh-blobs, iroh-docs, iroh-gossip), so
-//! a check inside `PingProtocol` would protect `distlib/ping/0` and nothing
-//! else. **Do not move this into a protocol handler.**
+//! **Do not move this into a protocol handler.** Installed on the *endpoint*,
+//! it covers every protocol, those this crate does not write (iroh-blobs,
+//! iroh-docs, iroh-gossip) included. A check inside `PingProtocol` would
+//! protect `distlib/ping/0` and nothing else.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -118,15 +117,10 @@ impl AllowlistHooks {
         &self.allowlist
     }
 
-    /// Closes open connections whenever the allowlist stops admitting a peer.
-    ///
-    /// §4.4 requires this: refusing a removed member's *next* attempt is not
-    /// enough, because a member expelled mid-transfer would otherwise carry on
-    /// with the connection they already had. Run it as a task alongside the
-    /// endpoint.
-    ///
-    /// Returns when the allowlist can no longer change — the writer has been
-    /// dropped — since there is nothing further to react to.
+    /// Closes open connections whenever the allowlist stops admitting a peer
+    /// (§4.4): refusing only their next attempt would let them carry on. Runs
+    /// as a task beside the endpoint, and returns once the allowlist can no
+    /// longer change.
     pub async fn evict_expelled(mut self) {
         let mut raft_peers = self.raft_peers.subscribe();
         loop {
@@ -160,28 +154,13 @@ impl AllowlistHooks {
             || (alpn == crate::alpn::RAFT && self.raft_peers.borrow().contains(peer))
     }
 
-    /// Closes every connection to `peer`, whatever protocol opened it.
+    /// Closes every connection to `peer`, whatever protocol opened it, and
+    /// returns how many: for a member the log has moved.
     ///
-    /// For a peer the log has *moved*, which is a different thing from one it
-    /// has expelled: they are still a member, and this is not a refusal. What
-    /// it is, is the release of the old path — and it has to happen here rather
-    /// than in [`crate::Connections`] because that map holds only the
-    /// connections this crate's callers opened. The one that matters most is
-    /// usually iroh-gossip's, which we never see. Every connection the endpoint
-    /// makes or accepts passes through these hooks, so this is the only place
-    /// that can reach all of them.
-    ///
-    /// **Why closing them matters, measured rather than assumed.** A node that
-    /// is killed sends no close frame, so its peers keep a connection that
-    /// looks open to a socket with nothing behind it — and while they do, iroh
-    /// will not reach that endpoint id at its new address: the dial is sent to
-    /// the pinned path and times out, indefinitely, however many times it is
-    /// retried and whatever address is supplied. Releasing the connection after
-    /// the move is known is what frees it. `tests/moved.rs` is the
-    /// demonstration: same two endpoints, same new address, reachable or not
-    /// according to this one act.
-    ///
-    /// Returns how many were closed, for the caller that wants to say so.
+    /// A node that was killed sends no close, and while a connection to its old
+    /// address looks open iroh dials its id nowhere else; `tests/moved.rs`
+    /// shows it. Here, since these hooks see every connection the endpoint has,
+    /// iroh-gossip's included, and [`crate::Connections`] only its callers'.
     pub fn close_connections_to(&self, peer: MemberId) -> usize {
         let handles = self.lock().remove(&peer).unwrap_or_default();
         handles
@@ -226,14 +205,9 @@ impl AllowlistHooks {
         });
     }
 
-    /// Records a connection so an expulsion can find it later.
-    ///
-    /// Prunes this peer's finished connections on the way in. A reconnect is
-    /// the natural moment to notice the previous one has ended, and doing it
-    /// here keeps the table bounded without a timer or a task per connection: a
-    /// peer that reconnects repeatedly cleans up after itself, and one that
-    /// never reconnects leaves at most a single closed handle behind. The total
-    /// is bounded by the size of the group rather than by uptime.
+    /// Records a connection so an expulsion can find it later, and drops this
+    /// peer's finished ones, so the table is bounded by the size of the group
+    /// without a timer.
     fn remember(&self, peer: MemberId, connection: &Connection) {
         let mut connections = self.lock();
         let handles = connections.entry(peer).or_default();

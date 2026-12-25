@@ -143,12 +143,9 @@ pub async fn whoami(paths: &Paths) -> Result<()> {
 
 /// `distlib ui`
 ///
-/// Read from the token file rather than asked of the node: the link is only
-/// as good as a running node anyway, and printing it should not need one.
-///
-/// **This machine's link unless told otherwise.** The node knows the address
-/// it listens on, not the one a browser elsewhere reaches it by — a server's
-/// name, a reverse proxy's `https://` — so that is `base_url`'s to say.
+/// Read from the token file, so it needs no running node. This machine's link,
+/// unless `base_url` gives the address a browser elsewhere reaches the node by,
+/// which the node cannot know.
 pub fn ui(paths: &Paths, base_url: Option<&str>) -> Result<()> {
     let config = load_config(&paths.config_file)?;
     if let Some(base_url) = base_url
@@ -196,10 +193,8 @@ pub(super) fn page_url(bind_addr: SocketAddr) -> String {
 
 /// `distlib join`
 ///
-/// Writes the ticket's directions into this node's configuration and stops
-/// there. Starting the node is a separate step on purpose: `join` is a
-/// configuration change, and a command that silently began serving would be a
-/// surprising thing to have run.
+/// Writes the ticket's directions into this node's configuration, and starts
+/// nothing: that is `distlib run`.
 pub fn join(paths: &Paths, ticket: &str) -> Result<()> {
     let ticket: Ticket = ticket.parse()?;
     let mut config = load_config(&paths.config_file)?;
@@ -260,10 +255,8 @@ pub async fn ping(
     let me = member_id(&secret);
 
     // The target is allowed whether or not it is in the config: naming a member
-    // on the command line is the consent the allowlist exists to record, and a
-    // ping that refused to dial the id it was handed would be useless for
-    // exactly the case it is for — checking whether someone is reachable before
-    // they are in a group with you.
+    // on the command line is consent enough, and `ping` is also for checking
+    // that someone is reachable before they are in a group with you.
     let seed = config
         .consensus
         .core

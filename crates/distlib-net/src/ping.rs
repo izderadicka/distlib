@@ -1,12 +1,6 @@
-//! `distlib/ping/0` — the liveness check.
-//!
-//! One bidirectional stream, one message each way: the initiator writes a
-//! payload and closes its side, the responder writes back [`PONG_PREFIX`]
-//! followed by the same bytes.
-//!
-//! Deliberately raw bytes rather than an RPC framework. Phase 1 introduces real
-//! request/response traffic and can pick one then; a ping does not justify the
-//! dependency now.
+//! `distlib/ping/0`, the liveness check: one bidirectional stream on which the
+//! initiator writes a payload, and the responder writes back [`PONG_PREFIX`]
+//! and the same bytes.
 
 use std::time::Duration;
 
@@ -65,10 +59,9 @@ impl ProtocolHandler for PingProtocol {
 
 /// Pings `addr` and returns the echoed payload, without the `pong:` prefix.
 ///
-/// Dials fresh every time rather than using [`crate::Connections`], which is
-/// deliberate now that a pool exists next door. This is a liveness probe: over
-/// a pooled connection it would answer "is this cached connection still alive",
-/// when the question being asked is "can I reach this member now".
+/// Dials fresh rather than using [`crate::Connections`]: the question is
+/// whether this member can be reached now, not whether an old connection is
+/// still alive.
 pub async fn ping(endpoint: &Endpoint, addr: EndpointAddr, payload: &[u8]) -> Result<Vec<u8>> {
     ping_with_timeout(endpoint, addr, payload, DEFAULT_TIMEOUT).await
 }

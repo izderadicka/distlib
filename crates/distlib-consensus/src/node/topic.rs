@@ -53,20 +53,16 @@ struct TopicParts {
     secret: SecretKey,
     directory: Directory,
     /// Where each address statement is kept once signed — see
-    /// [`MembershipNode::own_address`].
+    /// [`MembershipNode::own_address`](super::MembershipNode::own_address).
     said: watch::Sender<Option<SignedAddress>>,
 }
 
-/// Joins the group's gossip topic once there is a group, and stays on it.
+/// Joins the group's gossip topic once there is a group, and stays on it: a
+/// core node announces how far the log goes, a follower listens and wakes its
+/// follow loop, and one has to join to do either.
 ///
-/// A core node announces its applied index on every membership change; a
-/// follower listens and pokes its follow loop. Both have to *join* — you
-/// broadcast on a topic you are subscribed to — so the two differ only in which
-/// half of the conversation they take part in.
-///
-/// Bootstrapping is the interesting part: gossip needs somebody to talk to
-/// before it can find anybody else. The members this node already knows of come
-/// from the log it has just folded, which is why this waits for one.
+/// Gossip needs somebody to begin with, and the log names the members, which is
+/// why this waits for one.
 async fn join_topic(
     swarm: Gossip,
     state_machine: StateMachineStore,
@@ -92,12 +88,10 @@ async fn join_topic(
         }
     };
 
-    // Everyone else in the group *that this node can reach* — for a follower
-    // that has just started, the core group and nobody else. A member named
-    // here with no address is not merely skipped by gossip: the dial fails, and
-    // that strands them on every topic until they dial us (C25). The rest need
-    // no introduction from here: gossip finds its own way once nobody is
-    // stranded, and the catalogue offers each member as its address is heard.
+    // Everyone else in the group that this node can reach. A member without an
+    // address must not be named: the dial fails, and that strands them on every
+    // topic until they dial us (C25). The catalogue offers each member once its
+    // address is heard.
     let bootstrap = gossip::reachable(&memberships.borrow_and_update(), me, &directory)
         .map(|(member, _)| member.endpoint_id())
         .collect();
@@ -113,13 +107,8 @@ async fn join_topic(
     };
     tracing::debug!(%group, "joined the group's gossip topic");
 
-    // **Both halves, on both roles**, which is a change. A core node used to
-    // drop the receiver and a follower the sender, because the only thing on
-    // this topic was the log's index: a core node had nothing to learn from it
-    // and a follower nothing to say. Addresses are the other way round —
-    // everyone has something to say, because a follower's address is written
-    // down nowhere else, and everyone has something to learn, core nodes
-    // included, since they are the ones who will answer for the group.
+    // Both halves on both roles: everyone announces its address, as a
+    // follower's is written down nowhere else, and everyone hears the others'.
     let (sender, receiver) = topic.split();
 
     // None of these three returns while the node is running; the task is

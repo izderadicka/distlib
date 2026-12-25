@@ -17,16 +17,14 @@ use crate::{
 
 impl Api {
     /// `library.add` — hash a file set, store it as blobs, and write a
-    /// catalogue entry for it (2b-2; §6.1's "v1 — exact" dedup).
+    /// catalogue entry for it (2b-2, §6.1).
     ///
-    /// The files are the item for good: `item_id` is their fingerprint (§5.2,
-    /// D4). An item already at that id is left as it is, so a worse guess at
-    /// a title cannot replace a better one. Two nodes adding the same files
-    /// compute the same id, so they converge on one item without
-    /// coordinating.
+    /// `item_id` is the files' fingerprint (§5.2, D4), so two nodes adding the
+    /// same files get one item. An item already there is left as it is, so a
+    /// worse guess at a title cannot replace a better one.
     ///
-    /// Every file imported is kept as this node's own, whether or not the
-    /// item was new: whoever adds files means to share them.
+    /// Every file imported is kept as this node's own, whether or not the item
+    /// was new: whoever adds files means to share them.
     pub(super) async fn add(&self, params: Add) -> Result<Added, Error> {
         // Taken first, so a refused call still deletes its uploads, when
         // `_staged` is dropped.
@@ -181,16 +179,10 @@ impl Api {
         Ok(item.title)
     }
 
-    /// Hashes and stores one local file for `library.add`, and describes it
-    /// for the item's file list.
-    ///
-    /// **`format` is the file's extension, lower-cased.** Sniffing the actual
-    /// container would be more honest, but nothing here reads file contents
-    /// beyond hashing them, and an operator naming a `.epub` file is not a
-    /// case worth a parsing dependency over. `seq`, `disc` and `duration` are
-    /// left `None` for the same reason `library.add` takes no per-file
-    /// arguments for them yet — chaptered audiobooks are real, but nothing
-    /// calls this with that shape today.
+    /// Hashes and stores one local file for `library.add`, and describes it for
+    /// the item's file list. **`format` is the file's extension, lower-cased**;
+    /// `seq`, `disc` and `duration` are left `None`, as the call takes no
+    /// arguments for them.
     async fn hash_file(
         &self,
         path: &std::path::Path,

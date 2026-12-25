@@ -1,40 +1,10 @@
-//! Fetching a media blob from a set of providers we choose, and writing one
-//! back out to a file.
+//! Media blobs: fetching one from providers we choose, writing one out to a
+//! file, putting a damaged one right, and pacing what is served.
 //!
-//! **Not iroh-docs' own downloader.** `distlib-sync::Catalogue` builds and
-//! drives one of those already, for the reasons its own module doc gives: an
-//! entry's value is a blob, and the engine fetches it as part of
-//! reconciliation, with `distlib-sync`'s own repair sweep driving the same
-//! downloader for entries the engine gave up on. This is the independent path
-//! §5.6 and `library.download` want instead, for a blob that was never a
-//! document entry's value in the first place — a media file `library.add`
-//! hashed and stored directly, fetched here by the exact hash the catalogue's
-//! item record names for it.
-//!
-//! **`BlobsProtocol`'s registration on the router stays where 2a-2 put it** —
-//! `distlib_sync::Catalogue::protocols()`. The two need the very same `Store`
-//! a document entry's content might already be sitting in, and a router
-//! keeps only the last handler registered for one ALPN, silently — so moving
-//! that registration here as well, to serve the *same* store, would be two
-//! owners of one thing rather than one. What was missing was only the fetch
-//! half: asking a chosen set of members for a hash, independent of whatever
-//! iroh-docs itself is doing.
-//!
-//! **[`serving_events`] is the one piece of serving here** (5b-2c, 5b-3b): the
-//! provider events `Catalogue` hands the `BlobsProtocol` it registers, which
-//! tell which blobs are served and pace them the way [`BytePacer`] paces its
-//! fetches.
-//!
-//! **2b-3 widened this from fetching to fetching and exporting**, which is a
-//! charter worth stating rather than leaving to be inferred from the method
-//! list. `library.download` is fetch-then-write-to-a-file, and splitting the
-//! two halves across two crates — the fetch here, the export on
-//! `distlib_sync::Catalogue` beside its `add_file` — would put two crates on
-//! iroh-blobs' file-transfer API for one operation. The division that holds
-//! instead is by *what the store is being used as*: `distlib-sync` owns it as
-//! the thing iroh-docs keeps entry values in, and imports a local file into
-//! it for that reason; this crate owns it as the thing media moves in and out
-//! of, in either direction.
+//! Not iroh-docs' downloader, which `distlib-sync` drives for the values of
+//! document entries. Both use one blob store. `BlobsProtocol` is registered by
+//! `distlib_sync::Catalogue::protocols()`, as a router keeps only the last
+//! handler given for an ALPN; its [`serving_events`] come from here (5b-2c).
 
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
@@ -200,21 +170,12 @@ impl Blobs {
         &self.download_pacer
     }
 
-    /// Whether this store already holds all of `hash`.
+    /// Whether this store already holds all of `hash`: a blob fetched in part
+    /// is listed too, and does not count.
     ///
-    /// **`Complete`, not merely present.** A half-downloaded blob is in the
-    /// store's own listing, and treating it as held is the exact bug the
-    /// phase doc records against collapsing `distlib-sync`'s repair sweep
-    /// onto `blobs.list()`: a caller that believed it would never ask for the
-    /// rest of the bytes.
-    ///
-    /// Still the store's own bookkeeping rather than a stat of anything: a
-    /// blob the store holds only as a reference to a file outside it reads as
-    /// `Complete` after that file is deleted. Nothing in this workspace can
-    /// produce one — [`Self::export`] copies and `Catalogue::add_file`
-    /// imports by copying — and
-    /// `an_exported_blob_is_a_copy_and_the_store_still_holds_it` is where that
-    /// is pinned.
+    /// The store's own bookkeeping, not a look at the file. That is safe as
+    /// long as every blob is a copy in the store, as [`Self::export`] and an
+    /// import keep it.
     pub async fn has(&self, hash: ContentHash) -> Result<bool> {
         Ok(matches!(
             self.status(hash).await?,
@@ -507,57 +468,29 @@ impl Blobs {
         Ok(kept)
     }
 
-    /// Fetches `hash` into the store this was built from, trying `providers`
-    /// one at a time, **in the order given**. The caller knows who is online
-    /// and who holds what; this does not, so it does not reorder them.
+    /// Fetches `hash` into the store, trying `providers` one at a time, **in
+    /// the order given**. One that does not hold the blob, or cannot be
+    /// reached, is skipped, so a caller may offer the whole membership.
     ///
-    /// **No address is supplied here** — only member ids. `providers` is a
-    /// set this crate's caller chose (the item's custodians, say), and
-    /// resolving one into a socket is left to whatever the endpoint's own
-    /// address lookup already does — [`crate::AddressBook`] or
-    /// [`crate::Directory`] in production, so the same knowledge that lets
-    /// every other protocol dial a bare id lets this one too.
-    ///
-    /// **A provider that does not hold the blob is skipped, not fatal**, and
-    /// so is one that cannot be reached at all —
-    /// `a_provider_that_does_not_hold_the_blob_is_skipped_rather_than_fatal`
-    /// in this crate's own tests. That is what lets a caller offer the whole
-    /// membership and let the download find the copy, which is what
-    /// `library.download` does — the members known to hold it first.
-    ///
-    /// No deadline of its own: how long is worth waiting for a media file is
-    /// a question for the caller, not for a fetch primitive with no idea how
-    /// big the file is or how urgent the request behind it. Wrap the call in
-    /// `tokio::time::timeout` for one, the way `distlib-sync`'s repair sweep
-    /// wraps the same downloader for its own.
-    ///
-    /// No bound on its size either, where [`Self::fetch_with_progress`] has
-    /// one.
+    /// The endpoint resolves the members' addresses. There is no deadline and
+    /// no bound on the size: the caller sets one, or uses
+    /// [`Self::fetch_with_progress`].
     pub async fn fetch(&self, hash: ContentHash, providers: Vec<MemberId>) -> Result<()> {
         self.fetch_with_progress(hash, u64::MAX, providers, |_| {})
             .await
     }
 
     /// [`Self::fetch`], telling `progress` how far it has got as it goes, and
-    /// stopped with [`NetError::LargerThanDeclared`] once it has gone past
-    /// `declared` bytes: the size the catalogue gives, a member's word, which
-    /// what was reserved for the fetch was counted from.
+    /// stopped with [`NetError::LargerThanDeclared`] once past `declared`
+    /// bytes: the size the catalogue gives is a member's word, and room was
+    /// reserved by it.
     ///
-    /// **What `progress` is told is a byte offset, and only that.** It has no
-    /// total — the blob's size is the catalogue's `FileRecord::size`, which
-    /// the caller has and this does not. It is **not monotonic**: when one
-    /// provider fails and the next is tried, the offset starts again, and a
-    /// caller drawing a bar keeps its own high-water mark rather than this
-    /// pretending the bytes were not re-read. And a blob this store already
-    /// holds is not fetched at all, so `progress` may never be called.
+    /// `progress` gets a byte offset, which starts again when the next provider
+    /// is tried, and is never called for a blob already here.
     ///
-    /// **The outcome is decided here, by three rules.** iroh-blobs' own
-    /// `.await` on a download applies them and throws the progress away, and
-    /// its version is private, so this is a reimplementation — a download
-    /// fails if the stream reports an error or a download error, and **the
-    /// stream ending with neither is the only thing that means success**.
-    /// Getting that wrong would report a failed fetch as done, which is worse
-    /// than reporting no progress at all.
+    /// A download fails if its stream reports an error, and only a stream that
+    /// ends without one succeeded: iroh-blobs applies the same rules when a
+    /// download is awaited, but keeps the progress to itself.
     pub async fn fetch_with_progress(
         &self,
         hash: ContentHash,
@@ -631,41 +564,24 @@ impl Blobs {
         Ok(())
     }
 
-    /// Writes `hash` out of the store to `target`, as a copy.
+    /// Writes `hash` out of the store to `target`, as a copy: the store goes on
+    /// holding its own, whatever happens to the file.
     ///
-    /// **A copy, not a reference** — iroh-blobs' own default for
-    /// [`iroh_blobs::api::blobs::Blobs::export`], and the one that matches
-    /// what a download means: the file an operator asked for is theirs to
-    /// move, rename or delete, and the store goes on holding its own copy so
-    /// that this node keeps serving the blob to the group afterwards. The
-    /// alternative mode hands out a path into the store's own data, where
-    /// either of those would be the node quietly ceasing to be a holder.
+    /// **All or nothing at `target`, and nothing else touched** (6d-1). The
+    /// copy is staged in a hidden directory of its own beside `target`, on the
+    /// same filesystem, and moved into place once complete. The move never
+    /// replaces a file: one that appeared meanwhile fails the export with
+    /// [`NetError::TargetTaken`]. Staging is removed however the export ends, except
+    /// when the node dies during the copy; what that leaves cannot be told from
+    /// an export still running, so nothing touches it. The directory's name has
+    /// a fixed length, so any name that fits at `target` fits in it.
     ///
-    /// **All or nothing at `target`, and nothing else touched (6d-1).**
-    /// iroh-blobs writes straight into the path it is given, so the copy is
-    /// staged in a hidden directory of its own beside `target`, then moved
-    /// into place once complete. Its own, so two exports to
-    /// one destination never share staging; beside it, so the move stays on
-    /// one filesystem, where it is atomic. A directory rather than a file, so
-    /// iroh-blobs creates the copy itself and can still reflink it. The move
-    /// never replaces a file: one that appeared at `target` after the caller
-    /// checked it fails the export with [`NetError::TargetTaken`] and is left
-    /// as it is. Staging is removed however the export ends, except by the
-    /// node dying mid-copy; what that leaves is never touched again, as it
-    /// cannot be told from another export still running. The directory's
-    /// name is fixed in length, so any name that fits at `target` fits in
-    /// staging; the copy inside it carries the target's name.
-    ///
-    /// **Checked before it is handed over.** iroh-blobs copies or clones the
-    /// store's file without reading it against its hash, so the staged copy
-    /// is hashed before the move; a damaged one fails with
+    /// **Checked first**: iroh-blobs does not read the file against its hash,
+    /// so the staged copy is hashed, and a damaged one fails with
     /// [`NetError::DamagedCopy`].
     ///
-    /// **At most [`EXPORTS_AT_ONCE`] at a time**, on any clone; the rest
-    /// wait for a place before they stage anything.
-    ///
-    /// Fails if the blob is not here in full; [`Self::has`] is how a caller
-    /// asks first.
+    /// At most `EXPORTS_AT_ONCE` run at a time. Fails if the blob is not here
+    /// in full; see [`Self::has`].
     pub async fn export(&self, hash: ContentHash, target: &Path) -> Result<()> {
         let _place = self
             .exports
@@ -729,20 +645,18 @@ enum StoredFile {
 }
 
 impl Blobs {
-    /// Puts right this store's damaged copy of `hash` (6b-2, C41): fetched
-    /// from the first of `providers` that serves it whole and verified, then
-    /// written over the store's file.
+    /// Puts right this store's damaged copy of `hash` (6b-2, C41): fetched from
+    /// the first of `providers` that serves it whole and verified, then written
+    /// over the store's file.
     ///
     /// **The damaged copy stays until then**, as it may be the only one left:
-    /// iroh-blobs offers no way to replace a blob it holds in full, only to
-    /// collect one nothing keeps, so the verified bytes go to a file beside
-    /// the store's and are then copied over it in place. In place, not
-    /// renamed over it: the store may hold the file open, and a handle on a
-    /// renamed file would go on reading the old bytes. The store's own
-    /// records do not change, as the bytes are the ones they describe.
+    /// iroh-blobs can collect a blob but not replace it, so the verified bytes
+    /// go to a file beside the store's first. Copied over it in place, not
+    /// renamed: the store may hold the file open, and would go on reading the
+    /// old bytes.
     ///
-    /// Fails if no provider served a copy that verifies, or if the store
-    /// keeps no file for it (a blob small enough to be kept inline).
+    /// Fails if no provider served a copy that verifies, or if the store keeps
+    /// no file for it, as for a blob small enough to be kept inline.
     pub async fn repair(&self, hash: ContentHash, providers: &[MemberId]) -> Result<()> {
         let failed = |source| NetError::Repair { hash, source };
         let root = self
@@ -975,33 +889,21 @@ pub trait ServingGate: Send + Sync + 'static {
     ) -> impl Future<Output = bool> + Send;
 }
 
-/// Provider events for `BlobsProtocol`: every request judged by `gate`, every
-/// blob served told on the receiver, and every blob served paced through
-/// `pacer`, if there is one, so everyone served at once shares the one rate.
-/// The task answering ends once the protocol, and with it these events, is
-/// dropped.
+/// Provider events for `BlobsProtocol`: `gate` judges every request by the
+/// member who sent it, and refuses it whole unless it allows each of its blobs;
+/// the receiver is told of every blob served; and `pacer`, if there is one,
+/// paces everything served at once to one rate. The task ends with the
+/// protocol.
 ///
-/// **A request is judged by who sent it**: the member each connection is
-/// from, as it connected, and refused whole unless `gate` allows each of its
-/// blobs.
-///
-/// **What is served is told, not waited on.** A blob served while the
-/// receiver is full is dropped from it rather than holding up serving. One
-/// task answers all of it, so a request can wait behind the gate's answer to
-/// the one before, and with a limit, behind the chunks queued before it.
+/// A blob served while the receiver is full is not told, so serving never waits
+/// for it. One task answers everything, so a request may wait behind the one
+/// before it.
 ///
 /// **The pace is a sustained rate, not a hard cap.** iroh-blobs asks about a
-/// chunk (about 16 KiB of payload) after it has sent it, and waits for the
-/// answer before sending the next. So:
-/// - each request's first chunk goes out before the pacer is asked, and
-///   requests at once make a burst that grows with how many there are;
-/// - a stream of small requests, a blob of one chunk each, can go over the
-///   rate;
-/// - only payload is counted: the bao framing (a size and 64-byte parent
-///   hashes) and QUIC's own overhead are not.
-///
-/// For media, a large blob per request, the excess is under one chunk in
-/// each, so the rate holds within a few percent.
+/// chunk, about 16 KiB, once it has sent it. So each request's first chunk goes
+/// out unpaced, a stream of blobs of one chunk each can exceed the rate, and
+/// framing is not counted. For media, a large blob per request, it holds within
+/// a few percent.
 pub fn serving_events(
     pacer: Option<Arc<BytePacer>>,
     gate: impl ServingGate,

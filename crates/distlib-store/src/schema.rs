@@ -1,47 +1,29 @@
 //! The tables of §5.4, and the pragmas they are opened under.
 //!
-//! **`STRICT` on every table**, which is not the SQLite default and is the
-//! point: without it a column declared `INTEGER` accepts the string `"no"`, and
-//! a projection bug would be found by whatever read the row months later
-//! instead of by the write that made it. It needs SQLite 3.37, which is why the
-//! dependency is `bundled` rather than the host's.
+//! **`STRICT` on every table**, or an `INTEGER` column would accept the string
+//! `"no"`. It needs SQLite 3.37, so the dependency is `bundled`.
 //!
-//! **Only tables something fills.** §5.4 also names `custodianships`; that
-//! belongs to phase 5, and a table nothing fills is a schema commitment made
-//! before the thing it describes exists.
-//!
-//! **No `added_by`, `created` or `modified_by` columns**, which §5.2 does name.
-//! There is nothing to fill them from: the catalogue's `fields!` table has no
-//! such fields, so a column for one would be `NULL` in every row of every
-//! group. `last_modified` is the exception, and it is the exception precisely
-//! because it needs no field — the document already timestamps every entry.
+//! §5.2's `added_by`, `created` and `modified_by` have no columns, since the
+//! catalogue has no such fields to fill them from.
 
-/// Which shape of read model this build writes: its tables here, and the
-/// search index's fields in `index.rs`.
+/// Which shape of read model this build writes: its tables here, and the search
+/// index's fields in `index.rs`.
 ///
-/// **Bump it with any change to either**, in the PR that makes the change.
-/// Everything in the read model but `last_used`, `blob_last_used` and `alone_since` is derived from
-/// the document and replayed in full at a start that follows no clean stop (C7, 6g-8b2), so a
-/// read model of another version is not migrated: it is thrown away, its clean stop with it,
-/// and the replay refills it. The three are lost with it, which leaves the cache equally old and
-/// starts each item's time alone over once.
-/// A phase-3 read model has no version at all, which reads as 0.
+/// **Bump it with any change to either**, in the PR that makes the change. A
+/// read model of another version is thrown away, its clean stop with it, and a
+/// replay refills it (C7, 6g-8b2). Only `last_used`, `blob_last_used` and
+/// `alone_since` are not derived from the document, and are lost: the cache is
+/// then equally old, and each item's time alone starts over.
 ///
 /// Kept in SQLite's `PRAGMA user_version` and in the index directory's
-/// `VERSION` file, because each half can be opened, and so has to be judged,
-/// on its own.
+/// `VERSION` file, since each half is opened on its own.
 pub const READ_MODEL_VERSION: u32 = 13;
 
 /// Run on every connection, before anything else.
 ///
-/// `foreign_keys` is off by default in SQLite, so the `REFERENCES` clause below
-/// would otherwise be documentation rather than a constraint — and the cascade
-/// that keeps `item_files` from outliving its item would never fire.
-///
-/// `synchronous = NORMAL` under WAL is the one place this file trades a
-/// guarantee for speed, and it is the right trade here and nowhere else in the
-/// system: everything in these tables is derived from the document, so the
-/// worst a lost transaction costs is that the next start replays it.
+/// `foreign_keys` is off by default, and the cascade that removes an item's
+/// files needs it. `synchronous = NORMAL` under WAL may lose the last
+/// transactions, which the next start's replay makes good.
 pub(crate) const PRAGMAS: &str = "\
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;

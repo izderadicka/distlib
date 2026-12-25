@@ -21,13 +21,10 @@ pub enum NetError {
     #[error("could not bind the endpoint")]
     Bind(#[from] Box<BindError>),
 
-    /// Talking to a member failed.
-    ///
-    /// Deliberately not split by which call failed — connecting, opening a
-    /// stream and reading a reply are all "we could not complete an exchange
-    /// with this peer", and no caller can act differently on the distinction.
-    /// The one that matters, [`Self::Rejected`], is separate. The underlying
-    /// cause stays reachable through [`std::error::Error::source`].
+    /// Talking to a member failed: connecting, opening a stream or reading a
+    /// reply. No caller acts differently on which. The difference that matters,
+    /// [`Self::Rejected`], is separate, and the cause stays reachable through
+    /// [`std::error::Error::source`].
     #[error("communication with {peer} failed")]
     Peer {
         peer: MemberId,
@@ -218,19 +215,13 @@ impl NetError {
     }
 }
 
-/// Whether a transport failure means "refused by an allowlist".
+/// Whether a transport failure means "refused by an allowlist": this node's own
+/// hook refusing to dial, or the remote's closing the connection, which may
+/// show only on the first stream. `is_rejection` covers both; whether the
+/// remote refused is `is_remote_rejection`.
 ///
-/// Two shapes mean that, and which one surfaces is not fixed. Our own
-/// `before_connect` hook refuses to dial before a packet leaves the machine; a
-/// remote's `after_handshake` hook closes the connection *after* it looks
-/// established, so the initiator may well see `connect` succeed and fail on its
-/// first stream operation instead. `is_rejection` covers both; callers deciding
-/// whether the remote expelled them must use `is_remote_rejection` instead.
-///
-/// Implemented per concrete error type rather than by downcasting an
-/// `Error` chain, so that a change in iroh's error shape breaks the build
-/// instead of silently ceasing to recognise rejections — a failure that would
-/// leave enforcement working while its reporting quietly degraded.
+/// Implemented per error type rather than by downcasting, so a change in iroh's
+/// errors breaks the build instead of the recognition.
 pub trait IsRejection {
     fn is_rejection(&self) -> bool;
 

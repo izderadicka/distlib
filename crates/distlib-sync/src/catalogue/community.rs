@@ -298,17 +298,15 @@ impl Catalogue {
     /// Reads the community entries under `prefix` that count, decoding each
     /// value with `decode`.
     ///
-    /// **An entry counts only if its author is the member its key names**
-    /// (D9). iroh-docs checks that an entry is signed by its author and
-    /// nothing more, so carol can write `rating/X/bob`; read the way the
-    /// item's own fields are, with `single_latest_per_key`, her newer entry
-    /// would hide bob's real one (ground truth 9). So this reads every
-    /// author's entry — a flat query, one per author and key — and keeps
-    /// the one the key's own member wrote.
+    /// **An entry counts only if its author is the member its key names** (D9):
+    /// iroh-docs checks an entry's signature, not whose key it is under, so
+    /// carol can write `rating/X/bob`. This reads every author's entry and
+    /// keeps the one the key's own member wrote; `single_latest_per_key` would
+    /// let hers hide his.
     ///
-    /// Not filtered by who is still a member: that is the read model's
-    /// business, and it re-projects when the membership changes. An entry
-    /// whose content has not arrived, or which does not `decode`, is left out.
+    /// Whether the author is still a member is the read model's business. An
+    /// entry whose content has not arrived, or which does not `decode`, is left
+    /// out.
     pub(super) async fn read_community_entries<T>(
         &self,
         prefix: String,

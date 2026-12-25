@@ -1,33 +1,21 @@
-//! Following the membership log without voting on it.
+//! Following the membership log without voting on it (§4.2).
 //!
-//! §4.2's other kind of member: it holds the whole log and derives the same
-//! things a core node does — the allowlist, the pledge table — but takes no
-//! part in consensus. It pulls rather than being pushed to, which is what makes
-//! thousands of members possible: Raft would have the leader replicate to every
-//! one of them.
+//! A follower holds the whole log and derives what a core node does. It fetches
+//! the log rather than having it replicated to it, which is what lets a group
+//! have thousands of members.
 //!
-//! The cost of pulling is that **a follower is eventually consistent, and
-//! nothing here promises otherwise**. Raft's guarantee stops at the voters. A
-//! follower's staleness is bounded by its own liveness and by how often it
-//! asks, and it can be arbitrarily stale after being offline. That matters
-//! because it *enforces* the allowlist from its copy: a stale follower keeps
-//! talking to somebody expelled, and refuses somebody newly admitted.
+//! So **a follower is eventually consistent**: it enforces the allowlist from
+//! its copy, and a stale one still talks to somebody expelled and refuses
+//! somebody new. What it can count on:
 //!
-//! What is guaranteed instead:
+//! * its cursor only advances, and entries apply in order;
+//! * every event is signed and folded with [`crate::MembershipState::apply`],
+//!   so a source can withhold entries but not make any up;
+//! * a proposal carries the membership it was made against, so a follower that
+//!   has fallen behind learns it when it proposes.
 //!
-//! * **Monotonicity.** The cursor only advances, entries apply in order.
-//! * **Integrity.** Every event is signed, and folded with the same
-//!   [`crate::MembershipState::apply`] a core node uses — so no source can talk a
-//!   follower into a membership no core node would accept. A source can still
-//!   *withhold*, which is a different thing and not defended against here.
-//! * **It announces itself.** A proposal carries the membership it was made
-//!   against, so a follower that has fallen behind finds out the moment it
-//!   tries to act rather than proposing into a group that has moved on.
-//!
-//! Deliberately not done: failing closed. A follower that has not heard for
-//! some time could refuse everything, but a network blip would then take a node
-//! off the air, and §4.4 already sets the precedent the other way — an expelled
-//! member keeps what they downloaded, by design.
+//! A follower that has heard nothing for a while does not refuse everybody: a
+//! network blip would take it off the air.
 
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -193,14 +181,10 @@ pub async fn follow(following: Following, mut hints: Hints) {
             return;
         }
 
-        // Not before the first answer: until then `sources` holds what
-        // configuration named, and a node that has not been admitted yet is
-        // refused by every core node anyway. After one, it holds the core group
-        // the log itself named, with addresses.
-        //
-        // `UpToDate` counts as well as `Fetched`, and that is not a detail: a
-        // node that restarts with its log already current never sees `Fetched`,
-        // and a restart is the case this matters most for — see P2-17.
+        // Not before the first answer: until then `sources` is what the
+        // configuration names, and a node not admitted yet is refused by
+        // everybody. `UpToDate` counts too: a node restarted with its log
+        // current never sees `Fetched` (P2-17).
         if !addresses_asked_for && matches!(progress, Progress::Fetched { .. } | Progress::UpToDate)
         {
             addresses_asked_for = ask_for_the_directory(me, &client, &sources).await;
@@ -294,13 +278,9 @@ pub(crate) fn stop_until_upgraded(
     upgrade_required.send_replace(Some(why));
 }
 
-/// Waits until there is something worth asking about.
-///
-/// The timer is the guarantee — gossip is best-effort, and a node that missed
-/// an announcement must not wait for the next change. An announcement is what
-/// makes the common case prompt, and it carries an index: one that this node
-/// has already reached is not a reason to do anything, so it goes back to
-/// waiting rather than spending a round trip to be told it is up to date.
+/// Waits until there is something worth asking about: the timer, or an
+/// announcement of an index this node has not reached. Gossip is best-effort,
+/// so the timer is what makes sure.
 async fn wait_for_a_reason(delay: Duration, hints: &mut Hints, cursor: u64) {
     // A deadline rather than a fresh sleep each time round, so a stream of
     // announcements this node already has cannot hold the timer off forever.
@@ -368,23 +348,13 @@ enum Progress {
 
 /// Asks the core group where the rest of the group said it can be reached.
 ///
-/// **Why a node cannot work this out for itself.** An address is announced on
-/// the gossip topic, once, to whoever was listening at that moment — there is
-/// no timer behind it and there must not be one, because every node announcing
-/// on a schedule is a group that never goes quiet (see `Directory::learned`).
-/// So a node that joins late, or restarts, has simply missed what was said, and
-/// nothing will say it again: a member restating an address its neighbours
-/// already hold is not news to them, so it wakes nothing and provokes no
-/// reply.
+/// An address is announced once, to whoever listens at the time, so a node that
+/// joins late or restarts has missed it. A core node has listened all along. It
+/// is not trusted: it hands over the members' own signed statements, each
+/// checked by [`MemberlogClient::directory`].
 ///
-/// A core node has been listening the whole time, which is the only reason it
-/// can answer. It is **not trusted** for it: what it hands over is the members'
-/// own signatures, checked one at a time by [`MemberlogClient::directory`], so
-/// the worst a dishonest core node can do is be ignored.
-///
-/// Answers whether anybody replied. One answer is enough — every core node
-/// hears the same topic — so this stops at the first, and a caller that gets
-/// `false` asks again after the next fetch rather than retrying here.
+/// Answers whether anybody replied, and stops at the first who does, since
+/// every core node hears the same topic.
 pub(crate) async fn ask_for_the_directory(
     me: MemberId,
     client: &MemberlogClient,
@@ -416,12 +386,9 @@ async fn fetch_log_from_core_nodes(
     client: &MemberlogClient,
     sources: &SharedSources,
 ) -> Progress {
-    // Bandwidth and noise, not correctness: asking from zero every time would
-    // still converge, because the fold refuses a replayed event — the founding
-    // one as `AlreadyFounded`, the rest as proposals against a membership that
-    // has moved on — and refusals are skipped. It would just re-transfer the
-    // whole log every poll and log a refusal for each entry. Worth saying
-    // because mutating this to zero breaks no test.
+    // From where it stopped, for bandwidth and log noise, not correctness: from
+    // zero it would still converge, as the fold refuses replayed events. No
+    // test fails if this is zero.
     let cursor = state_machine.followed_upto();
     let mut candidates: VecDeque<_> = read(sources).candidates(me).into();
     candidates.extend(

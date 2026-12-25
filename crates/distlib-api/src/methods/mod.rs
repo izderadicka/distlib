@@ -1,8 +1,4 @@
-//! What each JSON-RPC method does.
-//!
-//! Method names come from §7.1 verbatim, so phase 3 extends this set rather
-//! than renaming it: `library.*` and the SSE stream land beside these, and a
-//! caller written against `group.members` today keeps working.
+//! What each JSON-RPC method does. The names are §7.1's.
 
 mod add;
 mod community;

@@ -1,35 +1,14 @@
-//! Where the *rest* of the group can be reached.
+//! Where the rest of the group can be reached, as each member said on the
+//! group's gossip topic: a follower's address is recorded nowhere (P2-14). iroh
+//! reads it, as it does [`crate::AddressBook`], to dial a bare id.
 //!
-//! [`crate::AddressBook`] holds the core group, because those are the only
-//! addresses anything writes down: a `MemberRecord` carries an id, a name and a
-//! pledge, and Raft's node map holds voters. A follower's address is recorded
-//! nowhere, and the consequence was measured rather than guessed — a follower
-//! asked to dial another follower by bare id answers `No addressing
-//! information available`, with the group converging normally at the time
-//! (P2-14). Everything the catalogue does between two followers was therefore
-//! going through a core node.
+//! Apart from the book, which holds what the log committed: a member's latest
+//! statement **replaces** the one before, where the book merges. A laptop that
+//! changes networks would otherwise leave every address it had to be tried on
+//! each dial.
 //!
-//! This is the other half: what members *say* about themselves, heard on the
-//! group's gossip topic. Installed on the endpoint the same way and read by
-//! iroh the same way — we write, iroh reads, and protocols we did not author
-//! get to dial a bare id.
-//!
-//! **Kept apart from [`crate::AddressBook`] on purpose**, rather than widening
-//! it. The two differ in both provenance and lifetime:
-//!
-//! * the book holds what the *log* committed — durable, agreed, and true for as
-//!   long as the entry stands;
-//! * this holds what a member *said a moment ago* — self-reported, and only the
-//!   latest statement is wanted.
-//!
-//! Which is why this one **replaces** a member's addresses and the book merges
-//! them. `MemoryLookup::add_endpoint_info` merges, so a laptop that moves
-//! between networks would otherwise leave every address it ever had behind, to
-//! be raced on every dial for the life of the process.
-//!
-//! Not a security boundary, any more than the book is. Being resolvable is not
-//! being admitted: [`crate::hooks::AllowlistHooks`] refuses a non-member in
-//! both directions and reads the log rather than this.
+//! Not a security boundary either: [`crate::hooks::AllowlistHooks`] refuses
+//! whoever is not a member.
 
 use std::{
     collections::BTreeMap,
@@ -52,37 +31,20 @@ use crate::error::{NetError, Result};
 #[derive(Debug, Clone)]
 pub struct Directory {
     lookup: MemoryLookup,
-    /// The latest statement held for each member.
+    /// The latest statement held for each member, replaced in place.
     ///
-    /// Beside the lookup rather than in it: `MemoryLookup` answers iroh's
-    /// question — "where is this id" — and this is the bookkeeping that decides
-    /// which answers belong there, plus what this node can say about itself
-    /// when asked who it can reach.
-    ///
-    /// **The whole statement, not just the position it carries.** A core node
-    /// answers [`Self::everything`] for the group (2a-5), and what it hands over
-    /// has to be checkable by whoever asked — a signature the asker verifies
-    /// itself, not a claim it has to take on trust. Keeping only `applied` here
-    /// would mean a core node could only relay bare addresses, and believing a
-    /// core node about where a *follower* is is precisely the trust this design
-    /// does not ask for. Still O(members): one statement each, replaced in
-    /// place.
+    /// Whole, signature included: a core node hands them on
+    /// ([`Self::everything`], 2a-5), and whoever asked checks each for itself
+    /// rather than trust the core node.
     signed_addresses: Arc<RwLock<BTreeMap<MemberId, SignedAddress>>>,
-    /// Bumped whenever an answer here *changes* — never when one is restated.
+    /// Bumped whenever an answer here changes, never when one is repeated: the
+    /// signal to offer a document's peers again, since iroh-docs does not retry
+    /// one it could not resolve, and to say where this node is to whoever is
+    /// new.
     ///
-    /// Because knowing where somebody is only matters to whoever wanted to
-    /// reach them, and they have usually already given up: iroh-docs hands its
-    /// document's peers to gossip once, and a peer that could not be resolved
-    /// at that moment is not retried. So this is the signal to offer the peer
-    /// set again, and to say where this node is to somebody who has evidently
-    /// only just heard of it.
-    ///
-    /// **Both of those are expensive enough that "we already knew that" must
-    /// not fire them.** One offer dials every peer in the set, and one
-    /// announcement is a broadcast that every neighbour receives whether or not
-    /// it is worth anything. Restating an address we hold is news to nobody, and
-    /// a node that took it as news would give its neighbours a reason to restate
-    /// theirs — which is a group that never stops talking.
+    /// Both reach every neighbour, so a repeated address must not set them off:
+    /// each announcement would provoke others, and the group would never fall
+    /// silent.
     learned: Arc<watch::Sender<u64>>,
 }
 
@@ -112,23 +74,13 @@ impl Directory {
         Ok(directory)
     }
 
-    /// Records what `announced` says, if it is not older than what is held.
+    /// Records what `announced` says, if it is not older than what is held, and
+    /// answers whether that changed anything: a member repeating a held address
+    /// is accepted, and is no news. One arriving out of order is no error
+    /// either, on a best-effort broadcast.
     ///
-    /// Answers whether this node's picture of the group **changed** — not
-    /// whether the statement was acceptable. Those differ for the commonest
-    /// statement there is: a member restating an address we already hold, which
-    /// is accepted (it must be — see [`SignedAddress::applied`], where an equal
-    /// position ties rather than losing) and tells us nothing. Saying "changed"
-    /// to that would wake everything waiting on [`Self::learned`] for no reason.
-    ///
-    /// Not an error either way: a statement arriving out of order is ordinary on
-    /// a best-effort broadcast rather than a fault.
-    ///
-    /// **Verification happens here**, so there is no way into the directory
-    /// that skips it: the address is only reachable through
-    /// [`SignedAddress::addr`], which checks the signature first. Gossip
-    /// relays these, so the peer that handed one over is almost never the
-    /// member it is about.
+    /// **Verified here**, the only way in: [`SignedAddress::addr`] checks the
+    /// signature, and gossip passes these on through other members.
     pub fn learn(&self, announced: &SignedAddress) -> Result<bool> {
         let member = announced.member();
         let addr = announced
@@ -166,16 +118,9 @@ impl Directory {
             return Ok(false);
         }
 
-        // **Is this actually news?** Compared as `EndpointAddr`s — the form the
-        // lookup stores and the form iroh resolves — rather than as `NodeAddr`s:
-        // a relay url that went in as a string and came back through `RelayUrl`
-        // can be normalised on the way, and an address that compared unequal to
-        // itself would defeat the whole point of asking. `EndpointAddr` is `Eq`
-        // over a `BTreeSet`, so this is exact and does not care about order.
-        //
-        // Read back out of the lookup for the reason `address_of` is: that is
-        // what iroh would answer, and bookkeeping kept beside it would agree
-        // with itself while the lookup held something else.
+        // Is this news? Compared as `EndpointAddr`s, the form iroh resolves,
+        // since a relay url may be normalised on the way in, and read back out
+        // of the lookup, since that is what iroh would answer.
         let held = self
             .lookup
             .get_endpoint_info(member.endpoint_id())
@@ -221,18 +166,9 @@ impl Directory {
             .map(SignedAddress::applied)
     }
 
-    /// Every statement this node currently holds, for relaying to somebody who
-    /// has none.
-    ///
-    /// The statements themselves, so the answer stands on its own: whoever
-    /// receives this verifies each signature and is believing the member, not
-    /// the node that passed it along. See the memberlog protocol's
-    /// `Request::Directory`, which is the only caller — a core node answering
-    /// for the group.
-    ///
-    /// Everything held, unfiltered. Who is still a member is a question about
-    /// the log, and the log is not this type's business: the caller intersects
-    /// this with the allowlist it already has open.
+    /// Every statement this node holds, for relaying to somebody who has none:
+    /// they verify each signature themselves. Unfiltered; the caller leaves out
+    /// who is no longer a member.
     pub fn everything(&self) -> Vec<SignedAddress> {
         self.signed_addresses
             .read()
@@ -242,14 +178,8 @@ impl Directory {
             .collect()
     }
 
-    /// Where `member` was last heard to be — **read back out of the lookup**,
-    /// not out of this type's own bookkeeping.
-    ///
-    /// Deliberately: this is what iroh would resolve `member` to, which is the
-    /// only thing worth reporting and the only thing worth asserting. Answering
-    /// from a copy beside the lookup would agree with itself while the lookup
-    /// held something else entirely — which is exactly the bug the replace rule
-    /// exists to prevent.
+    /// Where `member` was last heard to be, **read back out of the lookup**, so
+    /// it is what iroh would dial.
     pub fn address_of(&self, member: MemberId) -> Option<NodeAddr> {
         let held = iroh::EndpointAddr::from(self.lookup.get_endpoint_info(member.endpoint_id())?);
         Some(NodeAddr::from(&held))

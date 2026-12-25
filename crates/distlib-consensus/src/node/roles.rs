@@ -21,17 +21,13 @@ use crate::{
     state::MembershipState,
 };
 
-/// Whether this node votes from the start.
+/// Whether this node votes from the start: as the log says, once there is one,
+/// and before that as the configuration does.
 ///
-/// The log decides, once there is one. Before that, configuration does — the
-/// same rule the allowlist follows, and for the same reason: a node cannot
-/// read a log it has no way to reach.
-///
-/// **The projection alone is not enough (#194).** A follower that crashed
-/// after following its promotion and before preparing it has a projection
-/// naming it core, and no Raft that knows it: seated so, it would refuse
-/// every leader for good. Unless Raft's own membership lists it, it starts
-/// as a follower, and its first pass prepares the promotion.
+/// Raft's own membership has to name it too (#194). A follower that crashed
+/// after its promotion reached it and before it prepared for it would otherwise
+/// sit with a Raft that knows no voters and refuse every leader. It starts as a
+/// follower instead, and its first pass prepares the promotion.
 pub(super) fn starts_as_core(
     state_machine: &StateMachineStore,
     me: MemberId,
@@ -98,7 +94,7 @@ pub(super) fn start_first_role(role: &Role) {
 /// Shared and replaceable, because a role now changes while the node runs: a
 /// promoted follower stops following and starts reconciling the core group,
 /// and both handles have to be reachable from the task that does the promoting
-/// *and* from [`MembershipNode::shutdown`].
+/// *and* from [`MembershipNode::shutdown`](super::MembershipNode::shutdown).
 pub(super) type RoleTask = Arc<Mutex<Option<JoinHandle<()>>>>;
 
 /// Stops and forgets a role's task, if it is running.
@@ -201,28 +197,12 @@ async fn report_when_raft_stops(
     stopped.send_replace(Some(RaftStopped(fatal)));
 }
 
-/// Follows the log's answer to "does this node vote", for the life of the node.
+/// Follows the log's answer to "does this node vote", for the life of the node:
+/// takes the seat when the log says it does, and stands down when it says it
+/// does not, as often as that changes.
 ///
-/// One task rather than two because the two directions are mutually exclusive
-/// and strictly alternating: a node is never waiting to be promoted and to be
-/// demoted at the same time, and each transition is what makes the other one
-/// reachable. Writing it as a sequence is also what keeps the ordering
-/// guarantees each half needs — nothing can promote a node midway through
-/// standing it down.
-///
-/// **As many times as the log says**, which was C12: this used to promote at
-/// most once and demote at most once, and a node demoted and promoted again
-/// stayed a follower while the log called it a voter. Going round again is
-/// sound because promotion puts the node back exactly where a follower that
-/// never voted starts for projection replay. Its existing Raft log is kept,
-/// and the seating boundary protects the new seat during historical replay.
-///
-/// **Either half giving up ends the task**, so the loop never goes round on a
-/// transition that did not happen. Today neither half can see its channel
-/// close — the sender lives in the store this task holds a clone of, and
-/// shutdown aborts the task rather than closing anything — but a `stand_down`
-/// that returned without emptying the seat would otherwise be called again at
-/// once, for ever.
+/// One task, so the two cannot overlap. If either gives up the task ends, since
+/// going round again without the change having happened could spin for ever.
 pub(super) async fn serve_role(role: Role) {
     if role.seat.raft().is_none() && retired_and_expelled(&role.state_machine, role.me) {
         finish_expulsion(&role).await;
@@ -249,46 +229,28 @@ pub(super) async fn serve_role(role: Role) {
     }
 }
 
-/// Waits for both application intent and a durable, uniform Raft removal
-/// before standing down. Until then the old quorum still needs this node.
+/// Waits until the log no longer names this node as core and Raft has durably
+/// removed it, since the old quorum needs it until then, and stands down:
 ///
-/// **Ordered, like its mirror, and for the same kind of reason:**
+/// 1. **stops reconciling**, before the Raft it reconciles goes away;
+/// 2. **empties the seat, then shuts the Raft down**, so a peer is refused
+///    rather than answered with errors. A Raft left running would campaign for
+///    a group that no longer counts its vote. No test can tell a Raft that was
+///    shut down from one merely dropped;
+/// 3. **points the follow cursor at what is applied**, so the loop goes on from
+///    there;
+/// 4. **starts following**, or the node would enforce its old allowlist for
+///    good.
 ///
-/// 1. **Stop reconciling**, before the Raft it reconciles goes away.
-/// 2. **Empty the seat, then shut the Raft down.** In that order, so that the
-///    moment a peer can no longer be answered is the moment this node stops
-///    being a voter, rather than a window in which it answers with errors.
-///    Shutting down matters on its own: a Raft left running campaigns for a
-///    group that no longer counts its vote. **Not mutation-checked, and it
-///    cannot be**: the handle is gone from the seat either way, so a Raft
-///    that was shut down and one that was merely dropped look identical from
-///    anywhere a test can stand. Deleting the call breaks nothing visible,
-///    which is the reason to say so here rather than to delete it.
-/// 3. **Point the follow cursor at what is already applied**, so the loop
-///    picks up where the Raft left off instead of re-fetching the whole log.
-/// 4. **Start following**, which is the part that matters — a demoted node
-///    that does not follow freezes at the membership it held and goes on
-///    enforcing that allowlist indefinitely.
+/// The projection stays, being built from the same log. The new follow loop
+/// first hears of a change when its timer fires: gossip gives this node only
+/// the half it had as a voter.
 ///
-/// The projection is *not* blanked, which is the asymmetry with promotion. It
-/// is right already, having been built from the same log, and there is no
-/// P1-22 window to climb back out of: a follower needs no consensus served to
-/// it.
+/// Only a membership at least as new as `seated_at`, the one that seated this
+/// node, unseats it: catching up after a promotion passes through older ones
+/// that do not name it, and so does a founder until it has founded.
 ///
-/// Expect this to take up to `follower::POLL` to have visible effect, because
-/// gossip does not change sides — a demoted node keeps the announcing half it
-/// had as a voter, so nothing pokes its new follow loop and the timer is what
-/// it waits on.
-///
-/// Only a membership at least as new as `seated_at`, the one that seated this node,
-/// can unseat it. A node catching up after promotion passes through older
-/// ones — from a snapshot, or entries applied in more than one batch — and
-/// those do not name it as core. Acting on one would stand it down, follow,
-/// be promoted again and loop. It also covers a founder, which is not core
-/// until it has founded.
-///
-/// Returns `true` once it has done it; `false` if the state machine went away,
-/// as its mirror does.
+/// Returns `true` once done, `false` if the state machine went away.
 async fn stand_down(role: &Role, seated_at: u64) -> bool {
     let mut memberships = role.state_machine.subscribe();
     let mut applied = role.state_machine.raft_membership();
@@ -316,10 +278,8 @@ async fn stand_down(role: &Role, seated_at: u64) -> bool {
     if let Some(raft) = role.seat.vacate()
         && let Err(error) = raft.shutdown().await
     {
-        // Kept going deliberately. The seat is already empty, so this node has
-        // stopped being reachable as a voter whatever openraft's own task did
-        // on the way out; refusing to start following on top of that would
-        // leave it frozen, which is the failure being fixed.
+        // Kept going: the seat is already empty, so nobody reaches this node as
+        // a voter, and not following would leave it frozen.
         tracing::warn!(%error, "consensus did not shut down cleanly after demotion");
     }
     if let Err(error) = role.state_machine.resume_following().await {
@@ -417,34 +377,22 @@ pub(super) async fn new_raft(
     .map_err(Box::new)
 }
 
-/// Waits for the log to say this node votes, and then makes that true.
+/// Waits for the log to say this node votes, and makes that true. The leader
+/// does the other half on the same entry ([`crate::raft::core_group`]): it adds
+/// this node as a learner, and as a voter once it has caught up.
 ///
-/// The other half of promotion; the first is [`crate::raft::core_group`] on
-/// the leader, which adds this node as a learner and then as a voter. Neither
-/// half can go first: openraft will not make a node a voter until it is a
-/// learner it can replicate to, and this node cannot be replicated to until it
-/// has a Raft. So the *log* is the rendezvous — the leader enacts what the
-/// committed `CoreGroupChanged` says, and this node reads the same entry and
-/// sits down.
+/// The order matters:
 ///
-/// **Ordered, and the order is the whole of it:**
-///
-/// 1. **Stop following.** The follow loop and a Raft both write the state
-///    machine; leaving both running would interleave two pictures of the log.
-/// 2. **Persist who to trust during replay**, from the signed desired core and
-///    the core immediately before this node was promoted — step 3 resets that
-///    projection, and step 4
-///    leaves a node with no voters of its own for as long as it takes to be
-///    caught up. See [`TrustedCore`].
-/// 3. **Blank the state machine, preserving the Raft log.** The leader may
-///    still track this node as a retained learner, so acknowledged entries
-///    cannot disappear. The projection is replayed from the preserved log and
-///    subsequent replication. `seated_at` prevents historical demotions from
-///    unseating this promotion. See [`StateMachineStore::reset_for_promotion`].
-/// 4. **Build the Raft and sit down.** `Raft::new` reads the applied state
-///    once, at construction, which is why step 3 cannot come after it.
-/// 5. **Start reconciling**, so this node does its share of putting later
-///    core-group changes into effect once it is leader material.
+/// 1. **stop following**: the follow loop and a Raft both write the state
+///    machine;
+/// 2. **save whom to trust during the replay** ([`TrustedCore`]), from the
+///    projection the next step resets;
+/// 3. **blank the state machine, but keep the Raft log**, whose entries the
+///    leader may count as acknowledged. `seated_at` keeps an old demotion in it
+///    from unseating this node. See [`StateMachineStore::reset_for_promotion`];
+/// 4. **build the Raft and sit down**, after the reset, since `Raft::new` reads
+///    the applied state once;
+/// 5. **start reconciling**, for when this node leads.
 ///
 /// Returns the `changed_at` of the membership that seated it; `None` if it
 /// could not, or if the state machine went away.
@@ -482,12 +430,9 @@ async fn take_the_seat(role: &Role) -> Option<u64> {
     let promotion = match state_machine.prepare_promotion(*me).await {
         Ok(promotion) => promotion,
         Err(error) => {
-            // Left a follower, and a working one: the seat stays empty, so the
-            // protocols go on refusing and the projection is whatever was last
-            // written. What is lost is the follow loop, which has already been
-            // stopped — so this node is frozen at the membership it holds until it
-            // is restarted, which is the honest outcome of a disk that will not
-            // take a write.
+            // Still a follower, with its seat empty, but its follow loop has
+            // been stopped: it is frozen at the membership it holds until it is
+            // restarted.
             tracing::error!(%error, "could not clear this node's state to be promoted");
             return None;
         }

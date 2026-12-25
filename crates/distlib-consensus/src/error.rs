@@ -6,16 +6,11 @@ use thiserror::Error;
 /// The result of any fallible operation in this crate.
 pub type Result<T> = std::result::Result<T, ConsensusError>;
 
-/// Why an event could not be produced or applied.
+/// Why an event could not be produced or applied. Serialisable, since the state
+/// machine reports it to whoever proposed the event, who may be another node.
 ///
-/// Serialisable because it is what the state machine reports back to whoever
-/// proposed the event, which may be another node.
-///
-/// Every variant here means "this entry does not belong in the state", and a
-/// node that sees one has been handed something invalid. They are worth
-/// distinguishing because they say very different things about *who* is at
-/// fault — a bad signature implicates whoever served it, a rule violation
-/// implicates the proposer.
+/// A bad signature is the fault of whoever served the entry, a broken rule its
+/// proposer's.
 #[derive(Debug, Error, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ConsensusError {
     /// The signature does not match the proposer's key.
@@ -82,14 +77,12 @@ pub enum ConsensusError {
     #[error("{proposer} is not a core member and cannot change the core group")]
     NotCoreMember { proposer: MemberId },
 
-    /// A change was proposed about something that already has a proposal
-    /// waiting.
+    /// A change was proposed about something that has a proposal waiting
+    /// already.
     ///
-    /// Refused rather than superseded, and rather than allowed alongside. Two
-    /// proposals about one subject split the approvals they need and neither
-    /// reaches its threshold; letting a new one replace the old would let
-    /// anybody reset the approvals it had gathered simply by proposing again.
-    /// Names the one already waiting, so the answer is to approve that.
+    /// Refused, since two would split the approvals they need, and replacing
+    /// the first would let anybody discard its approvals. Names the one
+    /// waiting, to approve instead.
     #[error("a change is already waiting for approval at index {proposal}")]
     AlreadyPending { proposal: u64 },
 
@@ -107,14 +100,8 @@ pub enum ConsensusError {
     #[error("the proposal at index {proposal} expired before index {index}")]
     ProposalExpired { proposal: u64, index: u64 },
 
-    /// Somebody outside the core group tried to approve a proposal.
-    ///
-    /// §4.4 gives the decision to a quorum of core nodes; any member may
-    /// *submit* one, which is [`MembershipEvent::MemberAdded`] and
-    /// [`MembershipEvent::MemberExpelled`]'s own rule.
-    ///
-    /// [`MembershipEvent::MemberAdded`]: crate::MembershipEvent::MemberAdded
-    /// [`MembershipEvent::MemberExpelled`]: crate::MembershipEvent::MemberExpelled
+    /// Somebody outside the core group tried to approve a proposal: any member
+    /// may submit one, but §4.4 leaves the decision to the core.
     #[error("{approver} is not a core member and cannot approve proposals")]
     ApproverNotCore { approver: MemberId },
 
@@ -140,9 +127,8 @@ pub enum ConsensusError {
     /// changes.
     ///
     /// Unreachable: [`MembershipState::apply`] dispatches both before that
-    /// point, and neither ever becomes a pending proposal. Spelled out rather
-    /// than swallowed, so a future routing mistake surfaces as a refused entry
-    /// instead of a silent no-op.
+    /// point. A refused entry would show a mistake there, where a silent no-op
+    /// would not.
     ///
     /// [`MembershipState::apply`]: crate::MembershipState::apply
     #[error("an approval or a withdrawal is not itself a membership change")]

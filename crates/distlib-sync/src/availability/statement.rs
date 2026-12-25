@@ -1,11 +1,10 @@
 //! What a beat says about the items this node holds: the last list it
 //! published, and what has changed since (phase 4's D3 and D5).
 //!
-//! The list — the base — is a blob in this node's own store, which receivers
-//! fetch once per base; the change since — the delta — rides in every beat,
-//! counted from the base rather than from the beat before, so a beat that is
-//! lost costs nothing. A new base is published when the delta would no longer
-//! fit, and once the set has been quiet a while with a delta to fold in.
+//! The list, the base, is a blob receivers fetch once. The change, the delta,
+//! rides in every beat, counted from the base, so a lost beat costs nothing. A
+//! new base is published when the delta would no longer fit, and once the set
+//! has been quiet a while with a delta to fold in.
 
 use std::{collections::HashSet, time::Duration};
 
@@ -51,11 +50,10 @@ impl Statement {
     /// The holdings a beat sent at `now` states for `held`, a set unchanged
     /// since `changed_at`.
     ///
-    /// Publishes `held` as the new base first when the delta would overflow
-    /// the beat, or when it is not empty and the set has been quiet for ten
-    /// minutes. A failure to publish is returned rather than worked around:
-    /// with no base to count from, an overflowing delta has nothing true to
-    /// say.
+    /// Publishes `held` as the new base first when the delta would overflow the
+    /// beat, or once the set has been quiet for ten minutes with a delta. A
+    /// failure to publish is returned: with no base to count from there is
+    /// nothing true to say.
     pub(super) async fn holdings(
         &mut self,
         held: &HashSet<ItemId>,

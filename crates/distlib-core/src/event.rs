@@ -1,15 +1,11 @@
 //! What a node tells whoever is watching it: §7.2's event stream.
 //!
-//! **Ids, never values** (phase 3's D2). An event says *what* changed, and a
-//! page that cares asks the API for the new state. That is one extra round
-//! trip against a loopback listener, and it buys three things: a new event
-//! type cannot break a page written before it, a page that missed events
-//! recovers by the same refetch as everything else, and nothing here has to
-//! decide how much of a record is worth sending.
+//! **Ids, never values** (phase 3's D2): an event says what changed, and a page
+//! asks the API for the new state. So a new event type breaks no older page,
+//! and a page that missed some recovers by asking again.
 //!
-//! Here rather than in `distlib-api` because the producers are elsewhere — the
-//! read model's projection will publish catalogue events, and it sits below the
-//! API in the dependency graph.
+//! Here rather than in `distlib-api`, since the read model below it publishes
+//! them too.
 
 use serde::{Deserialize, Serialize};
 
@@ -59,11 +55,9 @@ pub enum Event {
     ItemAdded { item_id: ItemId },
 
     /// An item this node already held was re-read and written again: a field
-    /// changed, or content it was waiting for arrived.
-    ///
-    /// Occasionally about a write that changed nothing a page shows. The read
-    /// model re-reads whole items rather than diffing them, and a spare
-    /// refetch is the whole cost of that.
+    /// changed, or content it was waiting for arrived. Now and then nothing a
+    /// page shows has changed, as the read model re-reads whole items rather
+    /// than comparing them.
     #[serde(rename = "catalogue.item_changed")]
     ItemChanged { item_id: ItemId },
 
@@ -87,14 +81,13 @@ pub enum Event {
     #[serde(rename = "wish.changed")]
     WishChanged { wish_id: WishId },
 
-    /// How far a download has got, in bytes and in files, across all of the
-    /// files it is fetching.
+    /// How far a download has got, in bytes and in files, across all it is
+    /// fetching.
     ///
-    /// **The one event that carries values**, against the rule above. Progress
-    /// *is* the news, and a page that refetched on every tick would be asking
-    /// several times a second for what the event could simply have said. The
-    /// byte count is not monotonic — a provider failover starts a file again —
-    /// so a page keeps its own high-water mark.
+    /// **The one event that carries values**, since a page would otherwise ask
+    /// several times a second. The byte count is not monotonic, as a file
+    /// starts again with another provider, so a page keeps its own high-water
+    /// mark.
     #[serde(rename = "download.progress")]
     DownloadProgress {
         task_id: TaskId,
@@ -127,10 +120,10 @@ pub struct Progress {
     pub files_total: u64,
 }
 
-/// Names one piece of work in progress on this node — a download, today.
+/// Names one piece of work in progress on this node: a download.
 ///
-/// Counted from one when the node starts, and meaningful only to the node
-/// that handed it out: nothing outlives a restart, so neither does the id.
+/// Counted from one when the node starts, and meaningful only to the node that
+/// handed it out, until it restarts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct TaskId(pub u64);

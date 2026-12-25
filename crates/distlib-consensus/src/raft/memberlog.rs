@@ -1,21 +1,9 @@
-//! `distlib/memberlog/0` — what a member says to a core node about the log.
+//! `distlib/memberlog/0`: what any member asks of a core node about the log, to
+//! commit a proposal (§4.3), to fetch entries, or to say where members are.
 //!
-//! Split from `distlib/raft/0` deliberately, and the split is a security
-//! boundary rather than tidiness. Raft's own RPCs — `AppendEntries`, `Vote`,
-//! `InstallSnapshot` — are a conversation *between voters*, and a node that
-//! processes them from a non-voter can have its consensus disrupted by any
-//! member who happens to be in the allowlist. Submitting a proposal is a
-//! different conversation, held between *any* member and a core node: §4.3 has
-//! a member submit a proposal to any core node, and §4.4 the same for
-//! expulsion.
-//!
-//! Keeping both on one ALPN meant a node serving proposals was also serving
-//! Raft to whoever asked. Now `distlib/raft/0` is voters-only and refuses
-//! everyone else, while this protocol is open to every member and can do
-//! nothing but ask.
-//!
-//! Phase 1b adds the other half — fetching the log — on this same ALPN, which
-//! is where §4.2's non-core followers get their copy.
+//! Apart from `distlib/raft/0` for safety: Raft's own requests from a non-voter
+//! could disrupt consensus, so that protocol is for voters only, and this one,
+//! open to every member, can only ask.
 
 use distlib_core::{MemberId, NodeAddr, RawMemberId, SignedAddress};
 use distlib_net::{
@@ -64,29 +52,15 @@ const COMMIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// before this fires and reports it as unreachable.
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(45);
 
-/// How long to spend establishing a connection before giving up on a peer.
-///
-/// Separate from [`EXCHANGE_TIMEOUT`], and much shorter, because the two answer
-/// different questions. Waiting for a peer to *reply* means waiting for a
-/// commit, which can legitimately take most of [`COMMIT_TIMEOUT`]. Waiting to
-/// *reach* it does not: a peer that cannot be connected to in a few seconds is
-/// one that has gone, and every second spent on it is a second not spent asking
-/// somebody who is there.
-///
-/// This is what makes forwarding to a leader that has died recoverable. The
-/// retry loop in `MembershipNode::propose` exists to re-ask who the leader is
-/// after a stale hint, and the whole point of it is lost if each attempt spends
-/// forty-five seconds discovering that the last leader is not answering.
+/// How long to wait for a connection to a peer. Much shorter than
+/// [`EXCHANGE_TIMEOUT`], which covers a commit: a peer not reached in a few
+/// seconds is gone, and `MembershipNode::propose` has to find that out soon
+/// enough to ask who leads now.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// How long a follower waits for the log before asking somebody else.
-///
-/// Much shorter than [`EXCHANGE_TIMEOUT`], and for a different question. A
-/// proposal has one place to go and waiting is better than failing; a fetch has
-/// as many places to go as there are core nodes, and the log is small, so a
-/// source that has not answered in this long is one to move on from. Waiting
-/// the propose timeout here would leave a follower stuck on a dead source for
-/// most of a minute, still enforcing a membership it knows may have moved.
+/// How long a follower waits for the log before it asks another core node.
+/// Shorter than [`EXCHANGE_TIMEOUT`]: a fetch can go to any of them, and a
+/// follower waiting on a dead one enforces an old membership meanwhile.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What a member asks a core node.
@@ -107,15 +81,10 @@ enum Request {
 
     /// Where the rest of the group said it can be reached.
     ///
-    /// A core node hears every member's announcement on the gossip topic, so it
-    /// accumulates what a node that has just arrived — or has just restarted —
-    /// has no way to hear: an announcement is made once, to whoever was
-    /// listening at the time (P2-14, 2a-5).
-    ///
-    /// **Asking a core node places no new trust in it.** What comes back is the
-    /// members' own signed statements, verified one by one by whoever asked, so
-    /// a core node that made something up is a core node whose answer is
-    /// discarded. It relays; it is not believed.
+    /// A core node has heard every announcement on the gossip topic, each made
+    /// only once (P2-14); a node that has just arrived has not. The answer is
+    /// the members' own signed statements, which the asker verifies one by one,
+    /// so it trusts the core node with nothing.
     Directory,
 }
 
@@ -127,13 +96,8 @@ enum Response {
     /// Every address the answering node has heard, minus anyone the log no
     /// longer admits.
     ///
-    /// Unpaged, unlike [`Fetched`]: this is one statement per *member* rather
-    /// than one per log entry, so it is bounded by the group's size and not by
-    /// its age. A statement measures 139 bytes with one direct socket and no
-    /// relay url, and the unit test holds it under 320 so a real one has room
-    /// for both — at which [`MAX_RPC_BYTES`] is reached somewhere past fifty
-    /// thousand members, an order beyond the thousands §2 allows for. A cursor
-    /// here would be machinery for a limit nothing is near.
+    /// Unpaged: there is one per member, and at under 320 bytes each,
+    /// [`MAX_RPC_BYTES`] holds over fifty thousand.
     Directory(Vec<SignedAddress>),
 }
 
@@ -197,14 +161,9 @@ pub struct Source {
 /// What became of a forwarded proposal.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ProposeOutcome {
-    /// Committed and applied, as the log entry at `index`.
-    ///
-    /// The index is what the proposer needs to say anything further about their
-    /// own proposal: whether it took effect or is waiting for approvals is a
-    /// question about [`crate::MembershipState::pending`], and this is its key.
-    /// Deliberately *not* a third variant saying "pending" — that is a fact
-    /// about the state, not about what became of the entry, and putting it here
-    /// would be the same fact in two places, free to disagree.
+    /// Committed and applied, as the log entry at `index`: the key by which
+    /// [`crate::MembershipState::pending`] tells whether it still waits for
+    /// approvals.
     Applied { index: u64 },
     /// Committed, then refused by the rules — the log has it, the state does not.
     Rejected(ConsensusError),
@@ -230,12 +189,9 @@ pub enum Failure {
     /// It could not be completed: try somebody else, or this one again later.
     Unreachable,
 
-    /// The peer refused us at the allowlist rather than failing to answer.
-    ///
-    /// The difference is the whole difference to a follower. Unreachable means
-    /// try somebody else; refused means that node's copy of the log does not
-    /// have this one in the group, and no amount of retrying will change its
-    /// mind — only being re-admitted will.
+    /// The peer refused us at the allowlist, rather than failing to answer: in
+    /// its copy of the log this node is not in the group, so only being
+    /// re-admitted helps, not retrying.
     Refused,
 
     /// The peer answered in an encoding this build cannot read: it speaks a
@@ -274,17 +230,9 @@ pub enum ProposeError {
     Rejected(ConsensusError),
 }
 
-/// The **answering** side of `distlib/memberlog/0`.
-///
-/// Only this half needs a Raft, and that is the whole shape of the protocol:
-/// any member may *ask* — that is [`MemberlogClient`], which needs nothing but
-/// a connection — and only a core node can answer, because answering means
-/// committing through consensus.
-///
-/// It belongs on core nodes alone, and phase 1b's roles are what will put it
-/// there: until then [`crate::MembershipNode`] installs it on every node, and a
-/// node with no group of its own accepts a proposal only to fail it with
-/// [`ProposeOutcome::NotCommitted`] — harmless, but not the intended shape.
+/// The answering side of `distlib/memberlog/0`. Every node serves it, but only
+/// one with a Raft can commit a proposal; asking takes no more than a
+/// connection ([`MemberlogClient`]).
 #[derive(Clone)]
 pub struct MemberlogProtocol {
     /// The Raft that commits what is proposed here — if this node has one.
@@ -294,11 +242,9 @@ pub struct MemberlogProtocol {
     /// spawns: a node that may be promoted has to be listening before it has
     /// anything to answer with. See [`Seat`].
     seat: Seat,
-    /// A second handle on the same database openraft writes through.
-    ///
-    /// Reading it here rather than going through openraft is deliberate: redb
-    /// gives readers a consistent snapshot without blocking the writer, so
-    /// serving a follower cannot slow consensus down.
+    /// A second handle on the database openraft writes through. redb gives
+    /// readers a consistent snapshot without blocking the writer, so serving a
+    /// follower cannot slow consensus down.
     log: LogStore,
     state_machine: StateMachineStore,
     /// What this node has heard members say about where they are.
@@ -351,17 +297,10 @@ impl MemberlogProtocol {
 
     /// What this node has heard, minus anyone the log no longer admits.
     ///
-    /// The filter is how an expelled member stops being findable through a core
-    /// node, and it is applied **here rather than by forgetting**: the directory
-    /// holds what was *said*, the log holds who is *admitted*, and letting the
-    /// second edit the first would put an eviction race into a type whose whole
-    /// job is to record statements. Read at serve time, so it is current by
-    /// construction.
-    ///
-    /// Being resolvable was never admission anyway — `AllowlistHooks` refuses a
-    /// non-member in both directions and reads the log, not this. What the
-    /// filter buys is that a core node does not *hand out* an address the group
-    /// has voted to be rid of.
+    /// Filtered here, when it is served, and not in the directory, which holds
+    /// what was said and not who is admitted. A stale address would admit
+    /// nobody, since `AllowlistHooks` reads the log, but a core node should not
+    /// hand it out.
     fn serve_directory(&self) -> Vec<SignedAddress> {
         let membership = self.state_machine.membership();
         self.directory
@@ -431,14 +370,11 @@ impl MemberlogProtocol {
         sender: MemberId,
         event: SignedEvent,
     ) -> ProposeOutcome {
-        // The other door into the log, and the one that is not this node's own
-        // caller: a follower forwards an already-signed event here. Reading it
-        // verifies the signature, so a refusal is attributable; see
-        // [`MembershipEvent::within_limits`] for why this is not in the fold.
-        //
-        // A raise the leader's voters cannot all speak yet is refused here too,
-        // before it is written (#183): every forwarded proposal reaches the
-        // leader through this door, and only the leader judges it.
+        // The other way into the log beside this node's own caller: a follower
+        // forwards a signed event here. So it is held to
+        // [`MembershipEvent::within_limits`], and a raise the voters cannot all speak
+        // is refused before it is written (#183), as every forwarded proposal
+        // reaches the leader here.
         let refused = event.event().and_then(|decoded| {
             decoded.within_limits()?;
             core_group::raise_waits_for_voters(
@@ -539,10 +475,9 @@ fn source(raft: &Raft<TypeConfig>) -> Source {
 
 impl ProtocolHandler for MemberlogProtocol {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-        // No authorisation here on purpose. Every member may propose — §4.3 and
-        // §4.4 both say so — and *what* they may propose is decided by
-        // `MembershipState::apply`, which every node runs identically. A check
-        // here would be a second opinion that only this node holds.
+        // No authorisation here: every member may propose (§4.3, §4.4), and
+        // what they may propose is decided by `MembershipState::apply`, which
+        // every node runs identically.
         loop {
             let Ok((mut send, mut recv)) = connection.accept_bi().await else {
                 // The peer closed the connection: the normal way this ends.
@@ -596,10 +531,6 @@ impl ProtocolHandler for MemberlogProtocol {
 }
 
 /// Talks `distlib/memberlog/0` to one core node.
-///
-/// Deliberately free of openraft's error types, unlike
-/// [`crate::raft::RaftClient`]: those exist because openraft's traits dictate
-/// them, and nothing here implements one.
 #[derive(Debug, Clone)]
 pub struct MemberlogClient {
     endpoint: Endpoint,
@@ -725,16 +656,9 @@ impl MemberlogClient {
         }
     }
 
-    /// Asks `member` where the rest of the group is, and records what it says.
-    ///
-    /// Answers how many statements were *news* — the count `Directory::learn`
-    /// reports, so a node that already knew everything gets zero. Worth
-    /// returning rather than logging: it is the difference between "a core node
-    /// answered and had nothing" and "a core node answered and we were behind",
-    /// and only the caller can tell which one it was expecting.
-    ///
-    /// Failure is per-source, like [`Self::fetch`]: a core node that refuses or
-    /// is unreachable is one to move on from, not an error to hand upwards.
+    /// Asks `member` where the rest of the group is, and records what it says;
+    /// answers with how many statements were new. A core node that refuses or
+    /// is not reached is one to move on from, as in [`Self::fetch`].
     pub async fn directory(&self, member: MemberId, addr: &NodeAddr) -> Result<usize, FetchFailed> {
         let failed = |message: String| FetchFailed {
             member,
@@ -822,17 +746,8 @@ impl MemberlogClient {
 }
 
 /// Verifies and records each relayed statement, and answers how many changed
-/// anything.
-///
-/// **One bad entry costs only itself.** The point of relaying signed statements
-/// is that the relaying node cannot forge one — but it *can* slip a forgery
-/// into an otherwise honest batch, and a loop that gave up at the first bad
-/// signature would let one forgery cost the asker every address behind it. So
-/// each is judged alone and the rest still land.
-///
-/// A free function rather than a method because that is all it needs: it is the
-/// only part of asking that has no network in it, which is what makes the
-/// paragraph above testable.
+/// anything. Each is judged alone: a forged one must not cost the asker those
+/// after it.
 fn learn_all(directory: &Directory, from: MemberId, addresses: Vec<SignedAddress>) -> usize {
     addresses
         .into_iter()
@@ -854,15 +769,9 @@ fn learn_all(directory: &Directory, from: MemberId, addresses: Vec<SignedAddress
         .count()
 }
 
-/// Why an exchange failed, and whether the peer refused us outright.
-///
-/// Everything but a refusal is one thing — "we could not complete this" — and
-/// the caller cannot act differently on which step it was. A refusal is
-/// different in kind: it is an answer, and the answer is that this node is not
-/// in the group as far as that peer's log is concerned.
-///
-/// The message is already written for a reader — each constructor names the
-/// step it failed at — so the `Display` is that message and nothing else.
+/// Why an exchange failed, and whether the peer refused this node outright,
+/// which says it is not in the group by that peer's log. Any other failure is
+/// the same to a caller, and the message names the step that failed.
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
 struct Rebuffed {
@@ -983,11 +892,10 @@ mod tests {
             SignedAddress::sign(&bob, somewhere(7103), 1).expect("signing must work"),
         ];
 
-        // The arithmetic behind serving these unpaged, pinned rather than
-        // estimated. Measured at 139 bytes for one direct socket and no relay
-        // url; the bound leaves room for a real address, which carries both.
-        // Even at this bound `MAX_RPC_BYTES` is reached somewhere past fifty
-        // thousand members — an order beyond the thousands §2 allows for.
+        // An address with one direct socket and no relay url takes 139 bytes;
+        // the bound leaves room for both. Even at the bound, `MAX_RPC_BYTES` is
+        // enough for more than fifty thousand members, and §2 allows for
+        // thousands.
         for signed in &batch {
             let encoded = postcard::to_stdvec(signed).expect("encoding must work");
             assert!(

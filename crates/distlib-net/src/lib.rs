@@ -1,16 +1,11 @@
 //! Transport layer: the iroh endpoint, the gossip over it, the ALPN registry
 //! and the protocols spoken between members.
 //!
-//! From phase 2 a process has more than one subsystem on the wire, so what
-//! they share is defined here rather than in whichever of them needed it
-//! first: [`Transport`] is the endpoint and gossip they all speak on, and
-//! [`serve`] is how each one's handlers reach a single router.
+//! [`Transport`] is the endpoint and gossip every subsystem speaks on, and
+//! [`serve`] brings their handlers together on one router.
 //!
-//! Membership is enforced at a single choke point — [`hooks::AllowlistHooks`],
-//! an `iroh::endpoint::EndpointHooks` implementation installed on the endpoint
-//! itself. That placement is deliberate: later phases register protocol
-//! handlers this crate does not author (iroh-blobs, iroh-docs, iroh-gossip),
-//! and a check inside any single handler would not cover them.
+//! Membership is enforced in one place, [`hooks::AllowlistHooks`] on the
+//! endpoint itself, so it covers the protocols of other crates too.
 
 pub mod addresses;
 pub mod allowlist;

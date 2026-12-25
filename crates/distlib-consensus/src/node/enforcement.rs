@@ -85,16 +85,9 @@ pub(super) async fn follow_membership(
             .promotion()
             .is_some_and(|promotion| membership.changed_at() < promotion.at);
         if membership.group_id().is_some() && !replaying {
-            // Where the voters are, from the same source that decides who they
-            // are. Empty on a follower, which holds no `StoredMembership` of
-            // its own — it learns the same addresses from the core nodes that
-            // serve it the log.
-            //
-            // Before the allowlist, deliberately: publishing *who* this node
-            // will talk to while it still cannot say *where* they are leaves a
-            // window in which anything reacting to the allowlist dials an id
-            // that resolves to nothing. Doing it in this order means one
-            // observable event — the allowlist changing — implies both.
+            // Where the voters are; empty on a follower, which learns their
+            // addresses with the log. Before the allowlist, so whoever reacts
+            // to that can already dial them.
             let core: BTreeMap<MemberId, NodeAddr> =
                 state_machine.core_addresses().into_iter().collect();
             addresses.learn_all(core.iter().map(|(member, addr)| (*member, addr)));
@@ -131,33 +124,15 @@ pub(super) async fn follow_membership(
 
 /// Closes every connection to a core node the log has just moved.
 ///
-/// Knowing the new address is not enough, and this is the half of P1-23 that
-/// only an end-to-end test could have found. A node that is killed — which is
-/// what a machine being renumbered looks like from outside — sends no close
-/// frame, so its peers keep a connection that still reads as open to a socket
-/// with nothing behind it. While they do, iroh will not reach that endpoint id
-/// anywhere else: the dial goes to the pinned path and times out, forever,
-/// however often it is retried and whatever address is handed to it. Measured
-/// on the real thing: the leader dialled the correct new address every 52
-/// milliseconds for thirty seconds and never once connected. With this, the
-/// same test converges in about a second.
+/// A node that was killed or renumbered sends no close, and while a connection
+/// to its old address looks open, iroh dials its id nowhere else, however often
+/// it is retried (P1-23, shown by `distlib-net`'s `tests/moved.rs`). So the
+/// move is what lets go of it. On every node, not only the leader: a follower
+/// fetching the log holds such a connection too.
 ///
-/// So the log moving a member is the signal to let go of what we hold — and it
-/// goes through [`AllowlistHooks`] rather than [`Connections`] because that map
-/// holds only the connections this codebase opened. The one that pins the path
-/// is usually iroh-gossip's, which we have no handle on at all; every
-/// connection the endpoint makes or accepts passes through the hooks, so they
-/// are the only place that can reach it. `distlib-net`'s `tests/moved.rs` is
-/// the demonstration, down at the level where the behaviour lives.
-///
-/// Nothing tells [`Connections`] separately. Closing a connection is enough:
-/// its cache drops one that is no longer live and dials a fresh one, which is
-/// what that check is for. Removing the entry as well passed every test with
-/// the line deleted, which is the definition of code nothing is holding up.
-///
-/// On every node, not only the leader. A follower fetching the log over
-/// `distlib/memberlog/0` holds exactly the same stale handle, and it has no
-/// [`crate::raft::core_group`] loop to notice.
+/// Through [`AllowlistHooks`], which see every connection the endpoint has;
+/// [`Connections`](distlib_net::Connections) knows only this code's own, and not
+/// iroh-gossip's.
 fn let_go_of_the_moved(
     published: &BTreeMap<MemberId, NodeAddr>,
     core: &BTreeMap<MemberId, NodeAddr>,

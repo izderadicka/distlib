@@ -1,19 +1,12 @@
-//! What somebody needs to join a group they have been admitted to.
+//! What somebody needs to join a group they have been admitted to (§4.3 step
+//! 4): which group, whom to ask, and how to reach them.
 //!
-//! §4.3 step 4: "New member receives a join ticket (group ID + core node
-//! addresses + relay config), connects, fetches the log, starts syncing." This
-//! is that ticket.
+//! **Not a credential**: admission is a committed `MemberAdded`, and until then
+//! the allowlist refuses a ticket-holder like anybody else. So it can be sent
+//! in a chat.
 //!
-//! It is **not** a credential, and holding one grants nothing. Admission
-//! happens in the log — somebody proposes a `MemberAdded` and the group commits
-//! it — and until that entry exists, a ticket-holder is refused at the
-//! allowlist like anybody else. What a ticket carries is *directions*: which
-//! group, which nodes to ask, and how to reach them. That is why it can be
-//! pasted into a chat window without ceremony.
-//!
-//! One line rather than a block of TOML, because it is sent to a person: a
-//! postcard encoding in base32, which survives being wrapped, quoted and
-//! retyped in a way a nested table does not.
+//! One line, postcard in base32, which survives being wrapped, quoted and
+//! retyped.
 
 use std::str::FromStr;
 

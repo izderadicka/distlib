@@ -13,17 +13,11 @@ use crate::error::CoreError;
 /// so it is versioned rather than edited.
 const ITEM_FINGERPRINT_TAG: &[u8] = b"distlib.item.v1";
 
-/// A member of the group.
+/// A member of the group: an ed25519 public key, the one iroh uses as its
+/// endpoint identity, as v1 runs one node per member.
 ///
-/// A member *is* an ed25519 public key — the same key iroh uses as its
-/// endpoint identity — so there is nothing to steal server-side and nothing to
-/// revoke except group membership itself.
-///
-/// Note that `iroh::EndpointId` is a type alias for `iroh::PublicKey`, not a
-/// separate type, so [`Self::endpoint_id`] buys readability at the call site
-/// and nothing more; the compiler cannot tell the two roles apart. The newtype
-/// here is what actually keeps a member id from being mistaken for any other
-/// key, and v1 runs one node per member, so the two roles coincide anyway.
+/// `iroh::EndpointId` is only an alias of `iroh::PublicKey`; this newtype is
+/// what keeps a member id from being taken for any other key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MemberId(PublicKey);
 
@@ -135,23 +129,12 @@ macro_rules! hex_id {
     };
 }
 
-/// A member id as plain bytes, before anyone has checked it is a real key.
+/// A member id as plain bytes, before anyone has checked it is a real key: for
+/// openraft, whose `NodeId` requires `Default`.
 ///
-/// Exists for framework boundaries that will not accept [`MemberId`]. openraft's
-/// `NodeId` is the first: it requires `Default`, which an ed25519 public key
-/// cannot sensibly have — `PublicKey` validates that its bytes decompress to a
-/// point on the curve, so there is no "default key" to return.
-///
-/// Deliberately *not* solved by giving `MemberId` a `Default`. A `MemberId` is
-/// somebody, and a type whose default value is a member is a hazard in a system
-/// where membership is the security boundary: `#[serde(default)]` on any config
-/// or wire struct would then silently produce a member instead of an error.
-/// openraft needs the bound only so its own storage conformance suite can build
-/// placeholder log ids, which is not a reason to weaken the domain vocabulary.
-///
-/// This is the workspace's one unvalidated representation, and
-/// [`MemberId::try_from`] is its single validation point — so bytes arriving
-/// from any framework or off any wire are checked in exactly one place.
+/// `MemberId` has none on purpose. With `#[serde(default)]` a missing field
+/// would silently become a member. [`MemberId::try_from`] is the one place such
+/// bytes are checked.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
@@ -165,17 +148,9 @@ impl RawMemberId {
     }
 }
 
-/// Builds a `RawMemberId` from a small integer, for test harnesses only.
-///
-/// openraft's storage conformance suite requires `NodeId: From<u64>` so it can
-/// mint node ids in its fixtures. That is meaningless in this domain — an
-/// integer is not a member — so it is behind a feature and never exists in a
-/// production build.
-///
-/// Contrast the `Default` question, where a feature flag would *not* have been
-/// enough: `MemberId` refuses `Default` because `#[serde(default)]` could then
-/// silently invent a member in real code. This impl carries no such risk,
-/// because it cannot be reached unless something explicitly turns it on.
+/// Builds a `RawMemberId` from a small integer, which openraft's storage
+/// conformance suite needs for its fixtures. Behind a feature, so it is never
+/// in a production build.
 #[cfg(feature = "testing")]
 impl From<u64> for RawMemberId {
     fn from(id: u64) -> Self {
@@ -194,18 +169,11 @@ impl From<MemberId> for RawMemberId {
 impl TryFrom<RawMemberId> for MemberId {
     type Error = CoreError;
 
-    /// Checks the bytes really are an ed25519 public key.
+    /// Checks the bytes really are an ed25519 public key, which about half of
+    /// all 32-byte values are not.
     ///
-    /// Fallible on purpose: this is the boundary where unvalidated bytes become
-    /// an identity, and roughly half of all 32-byte values do not decompress to
-    /// a point on the curve.
-    ///
-    /// The all-zeros [`Default`] is *not* one of them — it is a valid low-order
-    /// point and converts happily. That is harmless for a different reason: no
-    /// usable secret key exists for it, so it can never sign a membership event
-    /// and therefore can never propose its way into a log or be admitted by a
-    /// valid one. It only ever arises where openraft asks for a `Default`, which
-    /// is inside openraft's own test suite.
+    /// The all-zeros [`Default`] passes, and is harmless: it has no usable
+    /// secret key, so it can never sign an event.
     fn try_from(raw: RawMemberId) -> Result<Self, Self::Error> {
         PublicKey::from_bytes(&raw.0)
             .map(Self)
@@ -248,19 +216,12 @@ impl ItemId {
     /// BLAKE3( "distlib.item.v1" || n || sorted[ h_i ] )
     /// ```
     ///
-    /// * **Sorted** so filename and insertion order cannot affect identity.
-    /// * **Counted** so the pre-image describes its own shape.
-    /// * **Domain separated** so an item id can never equal a blob hash.
+    /// Sorted, so the files' names and order do not matter, and tagged, so an
+    /// item id never equals a blob hash. §5.2 also prefixes each element with
+    /// its length, which fixed-length hashes do not need (P0-7).
     ///
-    /// §5.2 of the design plan also length-prefixes each element. Every `h_i`
-    /// is a 32-byte BLAKE3 hash, so the concatenation is already unambiguous
-    /// and the prefix cannot distinguish anything. A future scheme admitting
-    /// variable-length elements would carry its own tag, which is what
-    /// prevents cross-version collisions — the length prefix never was.
-    /// Recorded as P0-7 in `docs/plan-deltas.md`.
-    ///
-    /// A hash given twice is hashed twice: an item's two files may share
-    /// their bytes (C63), and are still two files.
+    /// A hash given twice is hashed twice: two files with the same bytes (C63)
+    /// are still two files.
     pub fn from_content_hashes(hashes: &[[u8; 32]]) -> Self {
         let mut sorted: Vec<&[u8; 32]> = hashes.iter().collect();
         sorted.sort_unstable();

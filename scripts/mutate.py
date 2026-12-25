@@ -7,7 +7,7 @@ Each mutation replaces one piece of text in one file:
 
     [[mutation]]
     name = "uploads deleted before hashing"
-    file = "crates/distlib-api/src/methods.rs"
+    file = "crates/distlib-api/src/methods/add.rs"
     find = "let (uploaded, _staged) ="
     replace = "let (uploaded, _) ="
     tests = ["rpc", "library"]
@@ -32,7 +32,7 @@ is not a test. Comments and imports do not count. A block that has no
 mutation worth making is listed, with why, instead:
 
     [[unmutated]]
-    file = "crates/distlib-api/src/methods.rs"
+    file = "crates/distlib-api/src/methods/download.rs"
     find = "struct Download {"
     reason = "a params struct: serde's own tests cover it"
 

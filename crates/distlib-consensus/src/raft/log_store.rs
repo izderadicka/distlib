@@ -1,19 +1,10 @@
-//! The Raft log, persisted in redb.
+//! The Raft log, persisted in redb: one table of entries by index, and one of
+//! what else Raft has to remember, its vote, the committed pointer and the last
+//! purged id.
 //!
-//! Two tables and nothing clever. The log is a `u64 -> postcard(Entry)` map, and
-//! everything else Raft needs to remember across a restart — its vote, the
-//! committed pointer, the last purged id — lives in a small metadata table under
-//! fixed keys.
-//!
-//! Durability is what this file exists for. openraft's contract is explicit that
-//! a vote must be on disk before `save_vote` returns and that entries must be on
-//! disk before the `append` callback fires; redb's `commit()` is the point where
-//! that becomes true, so every write commits before it returns or reports.
-//!
-//! That commit fsyncs, which is why the write paths run on the blocking pool
-//! rather than inline. They are called from openraft's core loop, and an fsync
-//! that takes tens of milliseconds on a loaded disk would stall Raft processing
-//! for its duration — which the `append` docs ask implementations to avoid.
+//! openraft wants a vote on disk before `save_vote` returns, and entries before
+//! `append`'s callback, so every write commits first. A commit fsyncs, so
+//! writes run on the blocking pool, not in openraft's core loop.
 
 // Every signature here is fixed by openraft's traits, and `StorageError` is its
 // type: 280 bytes, which clippy objects to and we cannot box without breaking
@@ -135,18 +126,13 @@ impl LogStore {
         .await
     }
 
-    /// The first membership events in `(after, up_to]`, with their log
-    /// indices: at most `at_most` of them, and no more than `at_most_bytes` as
-    /// stored, but always one if there is one.
+    /// The first membership events in `(after, up_to]`, with their log indices:
+    /// at most `at_most` of them, and no more than `at_most_bytes` as stored,
+    /// but always one if there is one.
     ///
-    /// The serving half of `distlib/memberlog/0`. Raft's blank entries are left
-    /// out — they carry no membership event, and a follower folds events rather
-    /// than replaying Raft — which is why the caller is given `up_to`
-    /// separately rather than inferring a cursor from the last index returned.
-    ///
-    /// `up_to` is the caller's business, not this method's: only entries the
-    /// state machine has *applied* may be served, and the log does not know
-    /// what has been applied.
+    /// Raft's own entries are left out, so the caller cannot take the last
+    /// index returned as its cursor. `up_to` has to be what the state machine
+    /// applied, which the log does not know.
     pub fn events_after(
         &self,
         after: u64,

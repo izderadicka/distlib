@@ -1,14 +1,6 @@
-//! JSON-RPC 2.0, the parts of it this API uses.
-//!
-//! Hand-rolled rather than pulled from a crate: the envelope is three structs
-//! and a handful of error codes, and every crate that offers it also offers a
-//! transport, a router and a macro layer we would then be fitting axum around.
-//!
-//! Deliberately not implemented: batch requests and notifications. Nothing here
-//! is chatty enough to need batching, and every method this API has is one a
-//! caller wants an answer to. A batch arrives as an array where an object is
-//! expected and is refused as an invalid request, which is the honest answer —
-//! better than accepting one and silently running only its first element.
+//! JSON-RPC 2.0, the parts of it this API uses: the envelope and a few error
+//! codes. No batches, which are refused as an invalid request, and no
+//! notifications, as every method here has an answer.
 
 use distlib_consensus::{ConsensusError, node::NodeError};
 use distlib_core::{CoreError, with_causes};

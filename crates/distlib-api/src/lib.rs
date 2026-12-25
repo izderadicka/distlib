@@ -1,34 +1,19 @@
-//! The node's local control API: JSON-RPC 2.0 over HTTP.
+//! The node's local control API (§7.1): `POST /rpc` for JSON-RPC 2.0 calls,
+//! `GET /events` for §7.2's stream, `POST /upload` for files, and everything
+//! else the web UI (§7.3).
 //!
-//! §7.1's API, arriving early. Phase 1b needs *some* way to commit a
-//! `MemberAdded` from outside a test — the running node holds the redb lock and
-//! the Raft, so nothing else in the process tree can — and building a bespoke
-//! control channel for that would be a second thing to throw away when the
-//! specified one arrives. This is the specified one: `POST /rpc` for calls,
-//! `GET /events` for §7.2's stream, and everything else the web UI (§7.3).
-//!
-//! **Every answer is JSON, on every path but the UI's own** (phase 3's D9). A
-//! refused token, an unknown route and a body that is not text all answer
-//! with a JSON-RPC error object, so a caller has one parser. The exceptions
-//! are the pages and files of the web UI, which a browser asks for by `GET`
-//! and which are what they are — see `distlib_ui`. The HTTP status is kept as it would
-//! have been — 401 is still 401 — because browsers and proxies read it, and
-//! the JSON-RPC code beside it is for the caller.
+//! **Every answer is JSON, on every path but the UI's own** (phase 3's D9): a
+//! refused token, an unknown route and a body that is not text all answer with
+//! a JSON-RPC error object. The HTTP status is still the usual one, for
+//! browsers and proxies.
 //!
 //! **A bearer token always; loopback by default.** Whoever can call this can
-//! make the node propose membership changes as itself. That is a narrower power
-//! than the node's key — it cannot sign anything the group's rules refuse, and
-//! every proposal is attributed — but it is not nothing, so every request must
+//! make the node propose membership changes as itself, so every request must
 //! carry the token from `<data-dir>/api.token`.
 //!
-//! The default listener is `127.0.0.1`, which is a default rather than a
-//! promise: a node on a server or in a container has to be reachable from
-//! somewhere else. Nothing here refuses to bind elsewhere, and nothing here
-//! offers TLS either: **a node reached from another machine goes behind a
-//! reverse proxy that terminates TLS**, which is the README's "Behind a reverse
-//! proxy" — including why `/events` must not be buffered on the way through.
-//! Serving TLS here would mean certificates to issue, renew and trust for
-//! every node, which a proxy in front of it already knows how to do.
+//! There is no TLS: **a node reached from another machine goes behind a reverse
+//! proxy that terminates it**, as the README's "Behind a reverse proxy" says,
+//! including why `/events` must not be buffered there.
 
 pub mod answers;
 mod availability;
@@ -109,16 +94,15 @@ struct Shared {
 }
 
 /// Binds `addr` and serves the API until the returned [`Server`] is dropped.
+/// Returns once the listener is bound.
 ///
-/// The event bus is `api.tasks`' — see [`events::bus`]. The server subscribes
-/// a receiver per watcher, and publishes the membership's, the catalogue
-/// swarm's, an upgrade required's and the probe failures' changes into it
-/// itself, since all are already in `api`.
+/// The event bus is `api.tasks`' (see [`events::bus`]); this publishes the
+/// changes of the membership, the catalogue's swarm, a required upgrade and the
+/// probe failures into it.
 ///
-/// Returns once the listener is bound, so a caller that immediately connects
-/// will not race the server into existence. First it lists the own items,
-/// before any add is in flight to look like one; which of them the catalogue
-/// lacks is read after, since that reads each back (6g-8f).
+/// The own items are listed first, before any add is in flight to look like
+/// one; which of them the catalogue lacks is read after, as that takes a while
+/// (6g-8f).
 pub async fn serve(addr: SocketAddr, api: Api, token: SecretString) -> std::io::Result<Server> {
     let own = api.list_own().await;
     let listener = TcpListener::bind(addr).await?;
@@ -224,21 +208,15 @@ async fn page(method: Method, uri: Uri) -> HttpResponse {
     })
 }
 
-/// `GET /events`: one watcher's stream.
-///
-/// Subscribed before the response starts, so a caller that has its headers
-/// back is already receiving — nothing published after that point is missed.
+/// `GET /events`: one watcher's stream. Subscribed before the response starts,
+/// so nothing published once a caller has its headers is missed.
 ///
 /// **Downloads already running come first**, as the progress each has got to
-/// (3a-5): a page reloaded in the middle of a download gets its bar back
-/// straight away rather than at the next report. Snapshotted *after*
-/// subscribing, so a download cannot end in between unheard — at worst it is
-/// reported twice, once here and once live, and a page keeps a high-water
-/// mark anyway.
+/// (3a-5), so a reloaded page has its bar back at once. Read after subscribing,
+/// so none can end in between unheard; one may be reported twice.
 ///
-/// The keep-alive is a comment line every [`events::KEEP_ALIVE`], which keeps
-/// an idle connection from being closed by whatever sits in between — and
-/// tells a watcher that a stream gone quiet for longer is broken.
+/// The keep-alive is a comment every [`events::KEEP_ALIVE`]: it keeps the
+/// connection open, and a stream quiet for longer is broken.
 async fn watch(State(shared): State<Arc<Shared>>) -> impl IntoResponse {
     let live = shared.api.tasks.events().subscribe();
     let running = shared.api.tasks.running();
@@ -252,15 +230,13 @@ struct UploadQuery {
     filename: String,
 }
 
-/// `POST /upload?filename=…`: one file, as the raw request body (D5).
+/// `POST /upload?filename=…`: one file, as the raw request body (D5). Answers
+/// with the upload's id, for `library.add`.
 ///
-/// Streamed to disk rather than read into memory, so axum's default body
-/// limit, which applies to the extractors that buffer, is not what bounds it:
-/// `[api] max_upload_bytes` is, checked against the declared length before
-/// anything is read. The length is required, because it is what the free
-/// space is reserved for (6e-1c, #280): a body sent in chunks, declaring none,
-/// is refused with 411. Answers with the upload's id, for
-/// `library.add`; every refusal is JSON, like the rest of the API (D9).
+/// Streamed to disk, and limited by `[api] max_upload_bytes`, checked against
+/// the declared length before anything is read. The length is required, as the
+/// free space is reserved by it (6e-1c, #280): without one it is refused with
+/// 411.
 async fn upload(
     State(shared): State<Arc<Shared>>,
     query: Result<Query<UploadQuery>, QueryRejection>,

@@ -1,17 +1,10 @@
-//! Raft RPC over iroh connections.
+//! Raft's requests over iroh connections: one per bidirectional stream, encoded
+//! with postcard, on `distlib/raft/0`.
 //!
-//! One request per bidirectional stream, postcard on the wire — the same shape
-//! as `distlib/ping/0`, on the `distlib/raft/0` ALPN reserved for it in Phase 0.
-//!
-//! **Voters only.** `AllowlistHooks` gets a connection this far only if the
-//! peer is a member, but membership is not enough here: these are Raft's own
-//! RPCs, and a node that processes a `Vote` or an `AppendEntries` from a
-//! non-voter can have its consensus disrupted by any member in the allowlist.
-//! §4.2 makes the core group the only voters, so this handler checks that the
-//! peer is one before answering anything.
-//!
-//! A member who is not a voter has [`crate::raft::memberlog`] instead: that is
-//! where proposals go, and it is open to everyone.
+//! **Voters only.** A connection from any member gets this far, but a `Vote` or
+//! an `AppendEntries` from a non-voter could disrupt consensus, so the handler
+//! checks that the peer votes before it answers. Any other member has
+//! [`crate::raft::memberlog`].
 
 // `RPCError` is openraft's type and appears in signatures openraft dictates, so
 // it cannot be boxed without breaking the trait impls; the helpers below carry
@@ -100,31 +93,20 @@ enum Response {
     Forgotten(bool),
 }
 
-/// Who this node will speak consensus with while it holds no voter set of its
-/// own.
+/// Who this node speaks consensus with while it has no voter set of its own.
 ///
-/// The stand-in [`RaftProtocol::may_speak_raft`] falls back to, and shared
-/// rather than fixed because there are now two windows in which a node has no
-/// voter set, with different right answers:
+/// There are two such times:
 ///
-/// * **Founding.** Raft has not been initialised, and the only thing that can
-///   say who the voters are is `[consensus] core` — configuration, because
-///   there is no log yet.
-/// * **Promotion.** A follower taking its seat empties its state machine so
-///   the log folds exactly once
-///   ([`crate::StateMachineStore::reset_for_promotion`]), which puts it back
-///   into "no group, no voters" for as long as it takes the leader to catch it
-///   up. Configuration is the *wrong* answer there: a node that joined by
-///   ticket has whatever core group that ticket named, which may be years out
-///   of date. The right answer is the signed desired core plus the core just
-///   before this node was promoted, excluding members since expelled. Routing
-///   referrals never contribute. Persisted promotion authority keeps this
-///   trust available through historical replay until Raft reaches its boundary.
+/// * **founding**, before Raft is initialised, when only `[consensus] core`
+///   says who the voters are;
+/// * **promotion**, while the emptied state machine folds the log again
+///   ([`crate::StateMachineStore::reset_for_promotion`]). The configuration may
+///   be long out of date then, so it is the core the signed log names and the
+///   one just before this node was promoted, less anyone expelled since. Kept
+///   on disk until Raft has applied that far, and never taken from a referral.
 ///
-/// Getting this wrong is not cosmetic. The window is where a node can be
-/// talked into applying a `GroupFounded` naming somebody else and rebuilding
-/// its allowlist from it — which is the attack the narrow founding window was
-/// made narrow for.
+/// It matters because a node without a group could be made to apply a
+/// `GroupFounded` that names somebody else, and rebuild its allowlist from it.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TrustedCore(Arc<Mutex<BTreeSet<MemberId>>>);
 
@@ -204,10 +186,10 @@ impl RaftProtocol {
     /// Serves a Raft that already exists, for a caller assembling a node by
     /// hand.
     ///
-    /// The [`Seat`] is an affair between a node and its own promotion, so it
+    /// The `Seat` is an affair between a node and its own promotion, so it
     /// is not part of this crate's surface; a caller outside it has a `Raft`
     /// and wants it served. `founding_core` is who to accept from until Raft
-    /// knows its own voters — see [`Self::may_speak_raft`].
+    /// knows its own voters — see `may_speak_raft`.
     pub fn serving(
         raft: Raft<TypeConfig>,
         state_machine: StateMachineStore,
@@ -245,36 +227,18 @@ impl RaftProtocol {
 
     /// Whether `peer` may take part in this node's consensus.
     ///
-    /// During promotion, persisted replay authority also admits the voters
-    /// captured from the followed log, until an applied Raft configuration
-    /// reaches that promotion's index. Old log replay cannot close it early.
-    /// Outside that window, Raft's applied and effective voters decide, and,
-    /// while this node hears from no leader, the core the signed log names past
-    /// what it applied ([`CatchUp`]). During
-    /// founding, the configured core stands in for the missing voter set: a
-    /// founder sends `Vote` to peers whose Raft membership is still empty and
-    /// founding could never happen if they refused it.
+    /// Raft's applied and effective voters may, and, while this node hears from
+    /// no leader, the core the signed log names past what it applied
+    /// ([`CatchUp`]). During a promotion, so may the voters the followed log
+    /// named, until a Raft configuration at the promotion's index is applied;
+    /// replaying older entries does not end it early.
     ///
-    /// The stand-in is [`TrustedCore`] — the configured founding core group
-    /// while founding, and the core group the log last gave while a promotion
-    /// is being caught up — and it is narrow on purpose. "Voter set is empty" was the first answer and it was wrong:
-    /// a node that is never initialised has an empty voter set for its whole
-    /// life, so it would serve consensus to every member in its allowlist
-    /// forever. That is not hypothetical — a member could send it a `Vote`, an
-    /// `AppendEntries` carrying a `GroupFounded` naming only themselves, and
-    /// the victim would apply it, rebuild its allowlist from that log and evict
-    /// the real group. Phase 1b makes it worse: every follower runs an
-    /// uninitialised Raft with the full membership in its allowlist.
-    ///
-    /// So the window is bounded twice over — by who ([`TrustedCore`], not
-    /// "anyone we would talk to") and by when (only until the log says a group
-    /// exists, after which an empty voter set means this node is not a voter at
-    /// all and must not be talked into behaving like one).
-    ///
-    /// The second bound bites in 1b, where a member listed in a stale
-    /// `[consensus] core` that the group was founded without holds the log
-    /// through follower mode while never being a voter — and would otherwise go
-    /// on serving consensus to whoever that stale config names.
+    /// Before there is a group the voter set is empty, and [`TrustedCore`]
+    /// stands in for it, since founding needs votes between founders. An empty
+    /// voter set alone would not do: a follower has one all its life, and any
+    /// member could send it a `GroupFounded` naming only themselves. Once the
+    /// log says there is a group, an empty voter set means this node does not
+    /// vote, even if a stale `[consensus] core` names it.
     fn may_speak_raft(&self, raft: &Raft<TypeConfig>, peer: MemberId) -> bool {
         if self
             .state_machine
@@ -456,14 +420,10 @@ impl RaftNetworkFactory<TypeConfig> for RaftNetworkFactoryImpl {
     }
 }
 
-/// Labels a failure as the kind of RPC failure it is.
-///
-/// A `From` impl would be the idiomatic way to get bare `?` here, but the
-/// orphan rule forbids it: `RPCError` is openraft's and the I/O errors are
-/// quinn's, so neither is ours to implement across. This is the `.context()`
-/// shape instead — and it keeps the choice visible at each call site, which
-/// matters because the two are not interchangeable: openraft backs off before
-/// retrying an unreachable peer and retries a network failure immediately.
+/// Labels a failure as the kind of RPC failure it is, as `.context()` would: a
+/// `From` impl is ruled out by the orphan rule. The kind matters, since
+/// openraft backs off before it retries an unreachable peer, and retries a
+/// network failure at once.
 trait FailedRpc<T> {
     /// The peer could not be dialled at all.
     fn unreachable<E: std::error::Error>(self) -> Result<T, RPCError<NodeId, NodeAddr, E>>;

@@ -1,39 +1,19 @@
-//! Making Raft's voter set match the one the log says the group has.
+//! Making Raft's voter set match the core group the log names (P1-23).
 //!
-//! `CoreGroupChanged` commits like any other event and updates the projection
-//! ([`crate::MembershipState::core`]). That is a *statement*; this is what makes
-//! it true. Until it existed the two could disagree for ever — P1-23 — and the
-//! disagreement was invisible, because everything user-facing reads the
-//! projection while consensus reads openraft's own membership.
+//! It compares the two and closes the difference, rather than reacting to an
+//! event: a change interrupted by an election, a crash or a restart is a
+//! difference the next pass finds, with nothing of its own to persist. An
+//! expelled voter is one too.
 //!
-//! **A diff, not a command.** Nothing here reacts to a particular event: it
-//! compares what the log says the core group is against what openraft thinks,
-//! and closes the gap. That is what makes it recover on its own. A change
-//! interrupted by a lost election, a crash, or a restart is simply a gap the
-//! next pass finds, with nothing extra to persist and no half-finished state to
-//! resume. It also means expulsion is covered for free:
-//! [`crate::MembershipEvent::MemberExpelled`] already drops a member from the
-//! projection's core, and before this the expelled node stayed an openraft voter
-//! for ever — a vote the group could never collect.
+//! Only the leader may change Raft's membership, so this does nothing on any
+//! other node, and wakes when leadership moves.
 //!
-//! **Only the leader may.** `change_membership` is a write, so this does
-//! nothing on a follower; it wakes when leadership moves and picks up whatever
-//! the previous leader did not finish.
-//!
-//! **Promotion takes two rounds, and that is openraft's rule rather than ours.**
-//! A node has to be a learner the leader can replicate to before it can be made
-//! a voter, because a voter counts toward quorum from the moment it is one and
-//! a voter nobody has caught up cannot answer. So a member the log adds to the
-//! core group is first given a node entry ([`ChangeMembers::AddNodes`], which
-//! is what `Raft::add_learner` sends), and only promoted
-//! ([`ChangeMembers::AddVoterIds`]) once replication to it has caught up. The
-//! waiting is deliberate: `AddVoterIds` does *not* wait, and promoting a
-//! learner that is still far behind moves the quorum before there is anybody
-//! new able to contribute to it.
-//!
-//! The other half of promotion is on the node being promoted — see
-//! `MembershipNode`'s `take_the_seat`. Neither half can go first, so the log is
-//! the rendezvous: both read the same committed `CoreGroupChanged`.
+//! Promotion takes two rounds. A voter counts toward quorum from the moment it
+//! is one, so a new core member is first added as a learner
+//! ([`ChangeMembers::AddNodes`]), and made a voter
+//! ([`ChangeMembers::AddVoterIds`]) once it has caught up, which openraft does
+//! not wait for by itself. The promoted node does its own half,
+//! `take_the_seat`, on the same committed `CoreGroupChanged`.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -61,29 +41,18 @@ enum Pass {
     /// Raft already agrees with the log.
     Converged,
 
-    /// This node is not the leader, so any difference is not its to close.
-    ///
-    /// A separate answer from [`Self::Converged`] even though the loop waits
-    /// after either, because they are different facts and conflating them reads
-    /// as though the other voters are being skipped. They are not: openraft
-    /// writes a membership change as log entries, so every voter receives it by
-    /// ordinary replication. There is nothing for a non-leader to *do* here,
-    /// and nothing it *could* do — `change_membership` is a write, and a
-    /// non-leader gets `ForwardToLeader` for its trouble.
+    /// This node is not the leader, so any difference is not its to close: the
+    /// voters get a membership change by ordinary replication.
     NotOurs,
 
     /// Something was submitted; look again, in case there is more.
     Changed,
 
-    /// There is something to do, but not yet: a new core node is still being
-    /// caught up.
+    /// There is something to do, but not yet: a new core node is still catching
+    /// up.
     ///
-    /// Its own answer because it needs its own waking. The loop otherwise
-    /// sleeps until the log changes or this node's leadership does, and a
-    /// learner finishing its catch-up is neither — replication progress is not
-    /// on `server_metrics` at all. Without this the group would sit with a
-    /// committed promotion it had begun and would not finish, until something
-    /// unrelated happened to wake it.
+    /// Its own answer because nothing wakes the loop when a learner has caught
+    /// up, so it looks again after a while.
     Waiting,
 }
 
@@ -112,9 +81,9 @@ pub(crate) async fn enact(
             Ok(Pass::Changed) => continue,
             Ok(Pass::Converged | Pass::NotOurs) => {}
             // Nothing to submit yet, and nothing that will wake us when there
-            // is. Polling is the honest answer: the thing being waited for is
-            // a counter on another node moving, and openraft reports it only
-            // through metrics that change on every heartbeat.
+            // is: a counter on another node has to move, which openraft reports
+            // only through metrics that change on every heartbeat. So this
+            // polls.
             Ok(Pass::Waiting) => {
                 tokio::time::sleep(RETRY).await;
                 continue;
@@ -126,15 +95,9 @@ pub(crate) async fn enact(
             }
         }
 
-        // Wake on either side of the comparison moving: the log saying the core
-        // group is something else, or this node becoming the one that can act
-        // on it. Without the second, a node that becomes leader *after* the
-        // event applied would never look again, and the group would stay split
-        // until the next membership change — which is to say, the recovery this
-        // module promises would not exist.
-        //
-        // In particular, the surviving leader must finish a transition whose
-        // previous leader retired. The old-majority regression exercises it.
+        // Woken by the log naming another core group, or by this node becoming
+        // the leader: one that leads only after the event applied, as when the
+        // previous leader retired, still has the change to finish.
         let changed = tokio::select! {
             changed = published.changed() => changed,
             changed = server.changed() => changed,
@@ -167,23 +130,13 @@ enum Change {
 }
 
 /// What one comparison says to do, given what the log wants and what Raft has.
-///
-/// Pure, and separated from [`pass`] for exactly the reason this module is easy
-/// to get wrong: the interesting part is a set comparison, and a set comparison
-/// that needs a three-node cluster to exercise is one nobody will argue with.
-/// The tests at the bottom of this file are the argument.
-///
-/// **One change, not a plan.** [`ChangeMembers`] describes a single kind of
-/// change and each call is its own joint-consensus round, so a pass that finds
-/// two things to do submits the first and is called again. Addresses come
-/// before removals: a departing voter is not in `wanted`, so its address is
-/// never in `Readdress` anyway, and taking the half that cannot reduce the
-/// voter set first keeps addresses usable. Additions and catch-up must finish
-/// before removals: a disjoint replacement still needs the old quorum to
-/// introduce its successors.
-///
 /// `learners` is every node openraft has that is not a voter, against whether
-/// replication to it has caught up.
+/// it has caught up.
+///
+/// One change at a time, since each is a joint-consensus round of its own.
+/// Addresses come first, which cannot reduce the voters. Additions finish
+/// before removals: when the whole core is replaced, the old quorum has to
+/// introduce the new one.
 fn next_change(
     wanted: &BTreeMap<MemberId, NodeAddr>,
     voters: &BTreeMap<MemberId, NodeAddr>,
@@ -270,18 +223,10 @@ fn current_voters(
         .collect()
 }
 
-/// Every node openraft has that is not a voter, against whether replication to
-/// it has caught up.
-///
-/// "Caught up" is measured against what the leader has *committed* rather than
-/// what it has written: a learner that has everything the group has agreed on
-/// can carry its share of the next quorum, and holding out for the last
-/// uncommitted entry would mean a promotion that never happens under steady
-/// write load.
-///
-/// A learner openraft is not reporting replication for counts as behind. That
-/// is the safe reading of "no information" and it is self-correcting — the
-/// next pass asks again.
+/// Every node openraft has that is not a voter, against whether it has caught
+/// up: with what is committed, since the last uncommitted entry would never
+/// come under a steady write load. One openraft reports nothing about counts as
+/// behind, and the next pass asks again.
 fn learner_progress(
     membership: &openraft::Membership<RawMemberId, NodeAddr>,
     replication: Option<&BTreeMap<RawMemberId, Option<openraft::LogId<RawMemberId>>>>,
@@ -361,14 +306,9 @@ async fn pass(
                 count = moved.len(),
                 "the log gives a core node a new address"
             );
-            // `SetNodes` carries a warning in openraft's own documentation,
-            // because pointing a voter's address at a different node lets two
-            // quorums form. That cannot happen here: `RaftClient` dials
-            // `EndpointAddr::new(member.endpoint_id())`, so the address is a
-            // hint the QUIC handshake overrides — a wrong one reaches nobody
-            // rather than the wrong somebody. openraft names that as the
-            // `RaftNetwork`'s responsibility in the same document, and iroh
-            // discharges it.
+            // openraft warns that `SetNodes` can point a voter's address at a
+            // different node, and so form two quorums. Not here: `RaftClient`
+            // dials by endpoint id, so a wrong address reaches nobody.
             raft.change_membership(ChangeMembers::SetNodes(moved), false)
                 .await?;
             Ok(Pass::Changed)
@@ -416,17 +356,14 @@ async fn pass(
 /// Refuses `event` if it raises the group's protocol, or approves a raise,
 /// while one of Raft's voters does not speak it (#183).
 ///
-/// The fold checks the core the log asks for; Raft's voters lag it while a
-/// reconfiguration runs, and a voter on its way out still counts toward
-/// quorum. These are the leader's effective configuration's, both halves of a
-/// joint one. Node-local, so never in the fold, whose verdict every node has
-/// to reach from the log alone. Learners do not count: they are not needed
-/// for quorum, and one that is gone for good would hold every raise up.
+/// The fold checks the core the log names; Raft's voters lag it while a
+/// reconfiguration runs, and one on its way out still counts toward quorum. So
+/// this looks at the effective configuration, both halves of a joint one, but
+/// not at learners, which no quorum needs. It is node-local, so never in the
+/// fold.
 ///
-/// **Judged by the leader only.** Any other node, one with no leader yet
-/// included, forwards the write, or waits for a leader and tries again, and
-/// the check runs again there; its own state may be behind, and a refusal is
-/// final. Callers check before every write attempt, not once.
+/// **Judged by the leader only**, since another node's state may be behind and
+/// a refusal is final. Callers check before every write attempt.
 pub(crate) fn raise_waits_for_voters(
     metrics: &RaftMetrics<RawMemberId, NodeAddr>,
     membership: &MembershipState,

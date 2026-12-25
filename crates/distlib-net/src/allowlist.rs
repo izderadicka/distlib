@@ -1,31 +1,19 @@
-//! Who this node is willing to talk to.
+//! Who this node is willing to talk to: configured before there is a group, and
+//! from then on derived from the membership log.
 //!
-//! In phase 0 the set comes from configuration and changes only when the
-//! process restarts. From phase 1 it is derived from the committed membership
-//! log, and expulsion must take effect on a running node — §4.4 requires open
-//! connections to a removed member to be closed, not merely refused next time.
-//!
-//! That last requirement is why the set sits behind a [`tokio::sync::watch`]
-//! channel rather than a lock: closing live connections needs a *notification*,
-//! which a lock cannot provide. Phase 1 replaces only the producer — the Raft
-//! state machine drives [`AllowlistWriter`] — and the reading side is unchanged.
+//! Behind a [`tokio::sync::watch`] channel, because expelling a member closes
+//! the connections they have (§4.4), which takes being told of a change.
 
 use std::collections::HashSet;
 
 use distlib_core::MemberId;
 use tokio::sync::watch;
 
-/// The set of members this node will talk to.
+/// The set of members this node will talk to. Every clone sees
+/// [`AllowlistWriter`]'s updates at once.
 ///
-/// Cheap to clone: every clone observes the same set and sees updates from
-/// [`AllowlistWriter`] immediately. Cloneable is a requirement, not a
-/// convenience — `Builder::hooks` takes `impl EndpointHooks + 'static` and the
-/// hook must own its copy.
-///
-/// **Never hold the `borrow()` guard across an `.await`.** It is a read guard
-/// on the channel's internal lock, so keeping it alive across a suspension
-/// point would stall any concurrent write. Every method below borrows and drops
-/// within a single expression.
+/// **Never hold the `borrow()` guard across an `.await`**: it is a read lock on
+/// the channel, and would stall a write.
 #[derive(Debug, Clone)]
 pub struct Allowlist {
     members: watch::Receiver<HashSet<MemberId>>,
@@ -78,16 +66,9 @@ impl Allowlist {
         self.len() == 0
     }
 
-    /// Waits until the set changes.
-    ///
-    /// The reason this is a `watch` channel rather than a lock. §4.4 requires
-    /// that expelling a member close connections that are *already open*, not
-    /// merely refuse the next attempt, and that needs a signal rather than a
-    /// value someone happens to read again.
-    ///
-    /// Returns an error once the writer is gone, which means the set can never
-    /// change again — for a caller looping on this, that is the signal to stop
-    /// rather than a failure.
+    /// Waits until the set changes, for closing the connections of whoever left
+    /// it (§4.4). An error once the writer is gone: the set cannot change any
+    /// more.
     pub async fn changed(&mut self) -> Result<(), watch::error::RecvError> {
         self.members.changed().await
     }
